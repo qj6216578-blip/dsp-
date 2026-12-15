@@ -6,8 +6,10 @@
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -22,6 +24,7 @@ static std::atomic<double> gCpuLoadPct{ 0.0 };
 static std::atomic<double> gLastLatencyMs{ 0.0 };
 static std::atomic<int> gActiveInstances{ 0 };
 static std::atomic<uint64_t> gPacketsProcessed{ 0 };
+static std::string gCacheDir;
 static int gListenFd = -1;
 
 struct JsfxDeleter {
@@ -84,6 +87,12 @@ static void handleClient(int clientFd) {
             std::string source(reinterpret_cast<const char*>(payload.data() + sizeof(*lhdr)),
                                payload.size() - sizeof(*lhdr));
 
+            std::string tmpPath = gCacheDir + "/script_" + std::to_string(hdr.instance_id) + ".jsfx";
+            if (FILE* f = std::fopen(tmpPath.c_str(), "wb")) {
+                std::fwrite(source.data(), 1, source.size(), f);
+                std::fclose(f);
+            }
+
             inst.config.reset(ysfx_config_new());
             inst.fx.reset(ysfx_new(inst.config.get()));
             inst.sampleRate = lhdr->sample_rate > 0 ? lhdr->sample_rate : 44100.0;
@@ -92,7 +101,7 @@ static void handleClient(int clientFd) {
             ysfx_set_sample_rate(inst.fx.get(), inst.sampleRate);
             ysfx_set_block_size(inst.fx.get(), inst.blockSize);
 
-            if (ysfx_load_file(inst.fx.get(), source.c_str(), 0)) {
+            if (ysfx_load_file(inst.fx.get(), tmpPath.c_str(), 0)) {
                 ysfx_compile(inst.fx.get(), 0);
                 ysfx_init(inst.fx.get());
             }
@@ -172,7 +181,13 @@ static void handleClient(int clientFd) {
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv*, jobject, jint port) {
+Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject, jint port, jstring cacheDir) {
+    const char* dirChars = env->GetStringUTFChars(cacheDir, nullptr);
+    if (dirChars) {
+        gCacheDir = dirChars;
+        env->ReleaseStringUTFChars(cacheDir, dirChars);
+    }
+
     gRunning.store(true);
     gListenFd = socket(AF_INET, SOCK_STREAM, 0);
     if (gListenFd < 0) return;
