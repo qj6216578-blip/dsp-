@@ -59,7 +59,8 @@ jobs:
       - name: Fetch and patch ysfx
         run: |
           git clone --recursive --depth 1 https://github.com/jpcima/ysfx.git android/app/src/main/cpp/thirdparty/ysfx
-          sed -i 's/PROJECT_SOURCE_DIR/CMAKE_CURRENT_SOURCE_DIR/g' android/app/src/main/cpp/thirdparty/ysfx/CMakeLists.txt android/app/src/main/cpp/thirdparty/ysfx/cmake*.txt
+          ln -sfn ysfx/thirdparty/WDL android/app/src/main/cpp/thirdparty/WDL
+          ln -sfn thirdparty/ysfx/sources android/app/src/main/cpp/sources
 
       - name: Build Android APK
         working-directory: android
