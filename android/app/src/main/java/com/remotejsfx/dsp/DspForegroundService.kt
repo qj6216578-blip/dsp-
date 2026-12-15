@@ -21,7 +21,7 @@ class DspForegroundService : Service() {
         }
     }
 
-    external fun startDspServer(port: Int)
+    external fun startDspServer(port: Int, cacheDir: String)
     external fun stopDspServer()
 
     override fun onCreate() {
@@ -38,8 +38,9 @@ class DspForegroundService : Service() {
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteJSFX::DspLock")
         wakeLock?.acquire(6 * 60 * 60 * 1000L)
 
+        val dir = cacheDir.absolutePath
         serverThread = Thread {
-            startDspServer(19876)
+            startDspServer(19876, dir)
         }.apply {
             priority = Thread.MAX_PRIORITY
             start()
