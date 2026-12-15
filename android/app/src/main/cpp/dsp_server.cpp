@@ -1,0 +1,186 @@
+#include <jni.h>
+#include <android/log.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
+#include <atomic>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+#include "ysfx.h"
+#include "protocol.h"
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX", __VA_ARGS__)
+
+static std::atomic<bool> gRunning{ false };
+static int gListenFd = -1;
+
+struct JsfxDeleter {
+    void operator()(ysfx_t* p) const { if (p) ysfx_free(p); }
+};
+struct ConfigDeleter {
+    void operator()(ysfx_config_t* p) const { if (p) ysfx_config_free(p); }
+};
+
+struct InstanceState {
+    std::unique_ptr<ysfx_config_t, ConfigDeleter> config;
+    std::unique_ptr<ysfx_t, JsfxDeleter> fx;
+    double sampleRate = 44100.0;
+    uint32_t blockSize = 512;
+    std::vector<float> inL, inR, outL, outR;
+};
+
+static bool readExact(int fd, void* dst, size_t len) {
+    size_t total = 0;
+    auto* p = static_cast<uint8_t*>(dst);
+    while (total < len) {
+        ssize_t n = recv(fd, p + total, len - total, 0);
+        if (n <= 0) return false;
+        total += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool writeExact(int fd, const void* src, size_t len) {
+    size_t total = 0;
+    const auto* p = static_cast<const uint8_t*>(src);
+    while (total < len) {
+        ssize_t n = send(fd, p + total, len - total, 0);
+        if (n <= 0) return false;
+        total += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static void handleClient(int clientFd) {
+    int flag = 1;
+    setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+
+    std::unordered_map<uint32_t, InstanceState> instances;
+
+    while (gRunning.load()) {
+        remotejsfx::PacketHeader hdr{};
+        if (!readExact(clientFd, &hdr, sizeof(hdr))) break;
+        if (hdr.magic != remotejsfx::kMagic) break;
+
+        std::vector<uint8_t> payload(hdr.payload_len);
+        if (hdr.payload_len > 0 && !readExact(clientFd, payload.data(), hdr.payload_len)) break;
+
+        auto type = static_cast<remotejsfx::MsgType>(hdr.msg_type);
+        auto& inst = instances[hdr.instance_id];
+
+        if (type == remotejsfx::MsgType::LoadScript && payload.size() >= sizeof(remotejsfx::LoadScriptPayloadHeader)) {
+            auto* lhdr = reinterpret_cast<const remotejsfx::LoadScriptPayloadHeader*>(payload.data());
+            std::string source(reinterpret_cast<const char*>(payload.data() + sizeof(*lhdr)),
+                               payload.size() - sizeof(*lhdr));
+
+            inst.config.reset(ysfx_config_new());
+            inst.fx.reset(ysfx_new(inst.config.get()));
+            inst.sampleRate = lhdr->sample_rate;
+            inst.blockSize = lhdr->block_size;
+
+            ysfx_set_sample_rate(inst.fx.get(), inst.sampleRate);
+            ysfx_set_block_size(inst.fx.get(), inst.blockSize);
+
+            if (ysfx_load_file(inst.fx.get(), source.c_str(), 0)) {
+                ysfx_compile(inst.fx.get(), 0);
+                ysfx_init(inst.fx.get());
+            }
+        } else if (type == remotejsfx::MsgType::SetParam && payload.size() >= sizeof(remotejsfx::SetParamPayload)) {
+            if (inst.fx) {
+                auto* p = reinterpret_cast<const remotejsfx::SetParamPayload*>(payload.data());
+                ysfx_slider_set_value(inst.fx.get(), p->slider_index, p->value);
+            }
+        } else if (type == remotejsfx::MsgType::AudioReq && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
+            auto* ahdr = reinterpret_cast<const remotejsfx::AudioPayloadHeader*>(payload.data());
+            uint32_t n = ahdr->num_samples;
+            uint16_t ch = ahdr->num_channels;
+            const float* inInterleaved = reinterpret_cast<const float*>(payload.data() + sizeof(*ahdr));
+
+            inst.inL.resize(n);
+            inst.inR.resize(n);
+            inst.outL.resize(n);
+            inst.outR.resize(n);
+
+            for (uint32_t i = 0; i < n; ++i) {
+                inst.inL[i] = inInterleaved[i * ch];
+                inst.inR[i] = (ch > 1) ? inInterleaved[i * ch + 1] : inst.inL[i];
+            }
+
+            if (inst.fx) {
+                const float* ins[2] = { inst.inL.data(), inst.inR.data() };
+                float* outs[2] = { inst.outL.data(), inst.outR.data() };
+                ysfx_process_float(inst.fx.get(), ins, outs, 2, 2, n);
+            } else {
+                inst.outL = inst.inL;
+                inst.outR = inst.inR;
+            }
+
+            std::vector<uint8_t> respPayload(sizeof(remotejsfx::AudioPayloadHeader) + n * ch * sizeof(float));
+            auto* rhdr = reinterpret_cast<remotejsfx::AudioPayloadHeader*>(respPayload.data());
+            *rhdr = *ahdr;
+            float* outInterleaved = reinterpret_cast<float*>(respPayload.data() + sizeof(*rhdr));
+            for (uint32_t i = 0; i < n; ++i) {
+                outInterleaved[i * ch] = inst.outL[i];
+                if (ch > 1) outInterleaved[i * ch + 1] = inst.outR[i];
+            }
+
+            remotejsfx::PacketHeader respPkt{};
+            respPkt.magic = remotejsfx::kMagic;
+            respPkt.msg_type = static_cast<uint16_t>(remotejsfx::MsgType::AudioRes);
+            respPkt.instance_id = hdr.instance_id;
+            respPkt.payload_len = static_cast<uint32_t>(respPayload.size());
+
+            if (!writeExact(clientFd, &respPkt, sizeof(respPkt)) ||
+                !writeExact(clientFd, respPayload.data(), respPayload.size())) {
+                break;
+            }
+        } else if (type == remotejsfx::MsgType::Unload) {
+            instances.erase(hdr.instance_id);
+        }
+    }
+    close(clientFd);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv*, jobject, jint port) {
+    gRunning.store(true);
+    gListenFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (gListenFd < 0) return;
+
+    int opt = 1;
+    setsockopt(gListenFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+
+    if (bind(gListenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
+        listen(gListenFd, 4) < 0) {
+        close(gListenFd);
+        gListenFd = -1;
+        return;
+    }
+
+    LOGI("DSP server listening on port %d", port);
+    while (gRunning.load()) {
+        int clientFd = accept(gListenFd, nullptr, nullptr);
+        if (clientFd >= 0) {
+            handleClient(clientFd);
+        }
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_DspForegroundService_stopDspServer(JNIEnv*, jobject) {
+    gRunning.store(false);
+    if (gListenFd >= 0) {
+        shutdown(gListenFd, SHUT_RDWR);
+        close(gListenFd);
+        gListenFd = -1;
+    }
+}
