@@ -1,25 +1,112 @@
 package com.remotejsfx.dsp
 
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        init {
+            System.loadLibrary("remotejsfx_dsp")
+        }
+    }
+
+    external fun getDspStats(): DoubleArray
+
+    private val handler = Handler(Looper.getMainLooper())
+    private lateinit var statusView: TextView
+    private lateinit var statsView: TextView
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            val stats = getDspStats()
+            // stats: [running, connected, cpuLoadPct, lastLatencyMs, activeInstances, packetsProcessed]
+            if (stats.size >= 6) {
+                val running = stats[0] > 0.5
+                val connected = stats[1] > 0.5
+                val cpuLoad = stats[2]
+                val latencyMs = stats[3]
+                val instances = stats[4].toInt()
+                val packets = stats[5].toLong()
+
+                statusView.text = when {
+                    !running -> "状态：服务未启动"
+                    connected -> "状态：已连接电脑 (USB 19876)"
+                    else -> "状态：等待电脑连接 (adb forward tcp:19876 tcp:19876)"
+                }
+                statusView.setTextColor(
+                    when {
+                        connected -> Color.parseColor("#4CAF50")
+                        running -> Color.parseColor("#FFC107")
+                        else -> Color.parseColor("#B0BEC5")
+                    }
+                )
+
+                statsView.text = String.format(
+                    Locale.US,
+                    "DSP 运算占用:  %.1f %%
+" +
+                    "单块处理耗时:  %.2f ms
+" +
+                    "活跃 JSFX 数:  %d
+" +
+                    "已处理音频块:  %d",
+                    cpuLoad, latencyMs, instances, packets
+                )
+            }
+            handler.postDelayed(this, 500)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#12151A"))
             setPadding(48, 64, 48, 48)
         }
 
-        val info = TextView(this).apply {
-            text = "RemoteJSFX DSP 处理器\n端口: 19876 (请用 adb forward tcp:19876 tcp:19876 连接)"
-            textSize = 16f
+        val title = TextView(this).apply {
+            text = "RemoteJSFX 外部 DSP 处理器"
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 24)
+        }
+
+        statusView = TextView(this).apply {
+            text = "状态：服务未启动"
+            textSize = 15f
+            setTextColor(Color.parseColor("#B0BEC5"))
+            setPadding(0, 0, 0, 32)
+        }
+
+        statsView = TextView(this).apply {
+            text = "DSP 运算占用:  0.0 %
+单块处理耗时:  0.00 ms
+活跃 JSFX 数:  0
+已处理音频块:  0"
+            textSize = 17f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#E0E6ED"))
+            setBackgroundColor(Color.parseColor("#1E232B"))
+            setPadding(36, 36, 36, 36)
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 40, 0, 0)
         }
 
         val startBtn = Button(this).apply {
@@ -35,15 +122,29 @@ class MainActivity : AppCompatActivity() {
         }
 
         val stopBtn = Button(this).apply {
-            text = "停止 DSP 服务"
+            text = "停止服务"
             setOnClickListener {
                 stopService(Intent(this@MainActivity, DspForegroundService::class.java))
             }
         }
 
-        layout.addView(info)
-        layout.addView(startBtn)
-        layout.addView(stopBtn)
+        btnRow.addView(startBtn)
+        btnRow.addView(stopBtn)
+
+        layout.addView(title)
+        layout.addView(statusView)
+        layout.addView(statsView)
+        layout.addView(btnRow)
         setContentView(layout)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        handler.post(pollRunnable)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        handler.removeCallbacks(pollRunnable)
     }
 }

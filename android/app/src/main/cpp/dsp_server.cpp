@@ -5,6 +5,7 @@
 #include <netinet/tcp.h>
 #include <unistd.h>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -16,6 +17,11 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX", __VA_ARGS__)
 
 static std::atomic<bool> gRunning{ false };
+static std::atomic<bool> gConnected{ false };
+static std::atomic<double> gCpuLoadPct{ 0.0 };
+static std::atomic<double> gLastLatencyMs{ 0.0 };
+static std::atomic<int> gActiveInstances{ 0 };
+static std::atomic<uint64_t> gPacketsProcessed{ 0 };
 static int gListenFd = -1;
 
 struct JsfxDeleter {
@@ -59,6 +65,7 @@ static void handleClient(int clientFd) {
     int flag = 1;
     setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
 
+    gConnected.store(true);
     std::unordered_map<uint32_t, InstanceState> instances;
 
     while (gRunning.load()) {
@@ -79,8 +86,8 @@ static void handleClient(int clientFd) {
 
             inst.config.reset(ysfx_config_new());
             inst.fx.reset(ysfx_new(inst.config.get()));
-            inst.sampleRate = lhdr->sample_rate;
-            inst.blockSize = lhdr->block_size;
+            inst.sampleRate = lhdr->sample_rate > 0 ? lhdr->sample_rate : 44100.0;
+            inst.blockSize = lhdr->block_size > 0 ? lhdr->block_size : 512;
 
             ysfx_set_sample_rate(inst.fx.get(), inst.sampleRate);
             ysfx_set_block_size(inst.fx.get(), inst.blockSize);
@@ -89,12 +96,15 @@ static void handleClient(int clientFd) {
                 ysfx_compile(inst.fx.get(), 0);
                 ysfx_init(inst.fx.get());
             }
+            gActiveInstances.store(static_cast<int>(instances.size()));
         } else if (type == remotejsfx::MsgType::SetParam && payload.size() >= sizeof(remotejsfx::SetParamPayload)) {
             if (inst.fx) {
                 auto* p = reinterpret_cast<const remotejsfx::SetParamPayload*>(payload.data());
                 ysfx_slider_set_value(inst.fx.get(), p->slider_index, p->value);
             }
         } else if (type == remotejsfx::MsgType::AudioReq && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
+            auto t0 = std::chrono::steady_clock::now();
+
             auto* ahdr = reinterpret_cast<const remotejsfx::AudioPayloadHeader*>(payload.data());
             uint32_t n = ahdr->num_samples;
             uint16_t ch = ahdr->num_channels;
@@ -119,6 +129,16 @@ static void handleClient(int clientFd) {
                 inst.outR = inst.inR;
             }
 
+            auto t1 = std::chrono::steady_clock::now();
+            double procUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
+            double blockBudgetUs = (static_cast<double>(n) / inst.sampleRate) * 1e6;
+            double loadPct = (blockBudgetUs > 0.0) ? (procUs / blockBudgetUs) * 100.0 : 0.0;
+
+            double prevLoad = gCpuLoadPct.load();
+            gCpuLoadPct.store(prevLoad * 0.8 + loadPct * 0.2);
+            gLastLatencyMs.store(procUs / 1000.0);
+            gPacketsProcessed.fetch_add(1);
+
             std::vector<uint8_t> respPayload(sizeof(remotejsfx::AudioPayloadHeader) + n * ch * sizeof(float));
             auto* rhdr = reinterpret_cast<remotejsfx::AudioPayloadHeader*>(respPayload.data());
             *rhdr = *ahdr;
@@ -140,8 +160,14 @@ static void handleClient(int clientFd) {
             }
         } else if (type == remotejsfx::MsgType::Unload) {
             instances.erase(hdr.instance_id);
+            gActiveInstances.store(static_cast<int>(instances.size()));
         }
     }
+
+    gConnected.store(false);
+    gActiveInstances.store(0);
+    gCpuLoadPct.store(0.0);
+    gLastLatencyMs.store(0.0);
     close(clientFd);
 }
 
@@ -163,6 +189,7 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv*, jobject, ji
         listen(gListenFd, 4) < 0) {
         close(gListenFd);
         gListenFd = -1;
+        gRunning.store(false);
         return;
     }
 
@@ -178,9 +205,25 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv*, jobject, ji
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_DspForegroundService_stopDspServer(JNIEnv*, jobject) {
     gRunning.store(false);
+    gConnected.store(false);
     if (gListenFd >= 0) {
         shutdown(gListenFd, SHUT_RDWR);
         close(gListenFd);
         gListenFd = -1;
     }
+}
+
+extern "C" JNIEXPORT jdoubleArray JNICALL
+Java_com_remotejsfx_dsp_MainActivity_getDspStats(JNIEnv* env, jobject) {
+    jdouble vals[6] = {
+        gRunning.load() ? 1.0 : 0.0,
+        gConnected.load() ? 1.0 : 0.0,
+        gCpuLoadPct.load(),
+        gLastLatencyMs.load(),
+        static_cast<double>(gActiveInstances.load()),
+        static_cast<double>(gPacketsProcessed.load())
+    };
+    jdoubleArray arr = env->NewDoubleArray(6);
+    env->SetDoubleArrayRegion(arr, 0, 6, vals);
+    return arr;
 }
