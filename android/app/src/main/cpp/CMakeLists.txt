@@ -12,7 +12,7 @@ add_library(remotejsfx_dsp SHARED
 )
 
 target_include_directories(remotejsfx_dsp PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../protocol
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../protocol
 )
 
 target_link_libraries(remotejsfx_dsp PRIVATE
