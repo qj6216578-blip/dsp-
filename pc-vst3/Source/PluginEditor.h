@@ -14,11 +14,14 @@ public:
 
 private:
     void timerCallback() override;
+    void refreshLabels();
 
     RemoteJSFXProcessor& processor_;
     juce::TextButton loadButton_{ "Load .jsfx" };
     juce::Label statusLabel_;
     juce::OwnedArray<juce::Slider> sliders_;
+    juce::OwnedArray<juce::Label> sliderLabels_;
     juce::OwnedArray<juce::AudioProcessorValueTreeState::SliderAttachment> attachments_;
     std::unique_ptr<juce::FileChooser> fileChooser_;
+    juce::String lastScriptName_;
 };

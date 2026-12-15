@@ -1,14 +1,28 @@
 #pragma once
 #include <JuceHeader.h>
 #include "protocol.h"
+#include <array>
 #include <atomic>
 #include <mutex>
 #include <vector>
 
+struct SliderMeta {
+    bool active = false;
+    juce::String name;
+    float minVal = 0.0f;
+    float maxVal = 1.0f;
+    float defaultVal = 0.5f;
+    float step = 0.0f;
+};
+
 class RemoteJSFXProcessor : public juce::AudioProcessor,
-                            private juce::AudioProcessorValueTreeState::Listener
+                            private juce::AudioProcessorValueTreeState::Listener,
+                            private juce::Thread
 {
 public:
+    static constexpr int kMaxSliders = 16;
+    static constexpr int kRingCapacity = 16;
+
     RemoteJSFXProcessor();
     ~RemoteJSFXProcessor() override;
 
@@ -36,29 +50,49 @@ public:
 
     bool loadJsfxFile(const juce::File& file);
     bool isConnected() const { return connected_.load(); }
-    juce::String getLoadedScriptName() const { return loadedScriptName_; }
+    juce::String getLoadedScriptName() const;
+    std::array<SliderMeta, kMaxSliders> getSliderMetas() const;
 
     juce::AudioProcessorValueTreeState apvts;
 
 private:
+    struct AudioBlockSlot {
+        uint32_t seqId = 0;
+        int numSamples = 0;
+        int numChannels = 2;
+        std::vector<float> interleaved;
+    };
+
+    void run() override;
     void parameterChanged(const juce::String& parameterID, float newValue) override;
-    bool ensureConnected();
-    void disconnectSocket();
-    bool sendPacket(remotejsfx::MsgType type, const void* payload, uint32_t size);
-    bool readExact(void* dst, int bytes);
+    void parseJsfxSliders(const juce::String& source);
+    bool sendPacket(juce::StreamingSocket& sock, remotejsfx::MsgType type, const void* payload, uint32_t size);
+    bool readExact(juce::StreamingSocket& sock, void* dst, int bytes);
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
-    std::unique_ptr<juce::StreamingSocket> socket_;
-    std::mutex socketMutex_;
     std::atomic<bool> connected_{ false };
-
     uint32_t instanceId_ = 1;
-    uint32_t seqId_ = 0;
-    double currentSampleRate_ = 44100.0;
-    int currentBlockSize_ = 512;
+    std::atomic<uint32_t> txSeq_{ 0 };
 
+    std::atomic<double> currentSampleRate_{ 44100.0 };
+    std::atomic<int> currentBlockSize_{ 512 };
+
+    // Lock-free SPSC ring queues between audio thread and network thread
+    juce::AbstractFifo txFifo_{ kRingCapacity };
+    std::array<AudioBlockSlot, kRingCapacity> txSlots_;
+
+    juce::AbstractFifo rxFifo_{ kRingCapacity };
+    std::array<AudioBlockSlot, kRingCapacity> rxSlots_;
+    std::atomic<bool> rxPrimed_{ false };
+
+    // Pending script & param updates (GUI/Audio -> NetworkThread)
+    mutable std::mutex metaMutex_;
     juce::String loadedScriptSource_;
     juce::String loadedScriptName_{ "None" };
-    std::vector<float> ioScratch_;
+    std::atomic<bool> pendingScriptSend_{ false };
+    std::array<SliderMeta, kMaxSliders> sliderMetas_;
+
+    std::array<std::atomic<float>, kMaxSliders> pendingParamValues_;
+    std::array<std::atomic<bool>, kMaxSliders> pendingParamDirty_;
 };
