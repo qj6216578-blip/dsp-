@@ -61,6 +61,7 @@ jobs:
           git clone --recursive --depth 1 https://github.com/jpcima/ysfx.git android/app/src/main/cpp/thirdparty/ysfx
           ln -sfn ysfx/thirdparty/WDL android/app/src/main/cpp/thirdparty/WDL
           ln -sfn thirdparty/ysfx/sources android/app/src/main/cpp/sources
+          sed -i 's/pthread_mutexattr_setprotocol/\/\/ pthread_mutexattr_setprotocol/g' android/app/src/main/cpp/thirdparty/ysfx/thirdparty/WDL/source/WDL/mutex.h
 
       - name: Build Android APK
         working-directory: android
