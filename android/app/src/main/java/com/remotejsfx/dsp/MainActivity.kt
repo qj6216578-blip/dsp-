@@ -54,12 +54,9 @@ class MainActivity : AppCompatActivity() {
 
                 statsView.text = String.format(
                     Locale.US,
-                    "DSP 运算占用:  %.1f %%
-" +
-                    "单块处理耗时:  %.2f ms
-" +
-                    "活跃 JSFX 数:  %d
-" +
+                    "DSP 运算占用:  %.1f %%\n" +
+                    "单块处理耗时:  %.2f ms\n" +
+                    "活跃 JSFX 数:  %d\n" +
                     "已处理音频块:  %d",
                     cpuLoad, latencyMs, instances, packets
                 )
@@ -93,10 +90,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         statsView = TextView(this).apply {
-            text = "DSP 运算占用:  0.0 %
-单块处理耗时:  0.00 ms
-活跃 JSFX 数:  0
-已处理音频块:  0"
+            text = "DSP 运算占用:  0.0 %\n单块处理耗时:  0.00 ms\n活跃 JSFX 数:  0\n已处理音频块:  0"
             textSize = 17f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#E0E6ED"))
