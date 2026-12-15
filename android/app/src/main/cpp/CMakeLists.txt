@@ -4,14 +4,8 @@ project(remotejsfx_dsp)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-include(FetchContent)
-FetchContent_Declare(
-    ysfx
-    GIT_REPOSITORY https://github.com/jpcima/ysfx.git
-    GIT_TAG master
-)
 set(YSFX_GFX OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(ysfx)
+add_subdirectory(thirdparty/ysfx)
 
 add_library(remotejsfx_dsp SHARED
     dsp_server.cpp
