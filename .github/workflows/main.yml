@@ -29,16 +29,16 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Configure CMake
-        run: cmake -B build -G Xcode -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" pc-vst3
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" pc-vst3
 
       - name: Build VST3
-        run: cmake --build build --config Release --target RemoteJSFX_VST3
+        run: cmake --build build --target RemoteJSFX_VST3 -j4
 
       - name: Upload VST3
         uses: actions/upload-artifact@v4
         with:
           name: RemoteJSFX-macOS-VST3
-          path: build/RemoteJSFX_artefacts/Release/VST3/RemoteJSFX.vst3
+          path: build/RemoteJSFX_artefacts/**/VST3/RemoteJSFX.vst3
 
   build-android-apk:
     runs-on: ubuntu-latest
