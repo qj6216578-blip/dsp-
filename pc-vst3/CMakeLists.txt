@@ -31,6 +31,8 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(ysfx)
+file(COPY "${ysfx_SOURCE_DIR}/thirdparty/WDL/source/WDL/eel2/asm-nseel-x64-sse.asm"
+     DESTINATION "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/WDL/source/WDL/eel2")
 
 juce_add_plugin(RemoteJSFX
     COMPANY_NAME "RemoteJSFX"
