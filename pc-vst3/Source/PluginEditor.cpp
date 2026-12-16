@@ -1,4 +1,7 @@
 #include "PluginEditor.h"
+#include <cmath>
+#include <utility>
+#include <vector>
 
 static uint32_t toYsfxMods(const juce::ModifierKeys& m)
 {
@@ -131,7 +134,7 @@ int32_t RemoteJSFXEditor::onShowMenu(void* userData, const char* menuSpec, int32
     }
 
     auto screenPos = self->gfxCanvas_.localPointToGlobal(juce::Point<int>(xpos, ypos));
-    return static_cast<int32_t>(stack.front().first.showAt(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)));
+    return static_cast<int32_t>(stack.front().first.showMenu(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1))));
 }
 
 RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
@@ -170,7 +173,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
 
         auto* lbl = sliderLabels_.add(new juce::Label());
         lbl->setJustificationType(juce::Justification::centred);
-        lbl->setFont(juce::Font(12.0f));
+        lbl->setFont(juce::Font(juce::FontOptions(12.0f)));
         lbl->setText("Slider " + juce::String(i + 1), juce::dontSendNotification);
         addAndMakeVisible(lbl);
     }
