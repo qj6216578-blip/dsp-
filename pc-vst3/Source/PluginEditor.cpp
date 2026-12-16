@@ -134,7 +134,8 @@ int32_t RemoteJSFXEditor::onShowMenu(void* userData, const char* menuSpec, int32
     }
 
     auto screenPos = self->gfxCanvas_.localPointToGlobal(juce::Point<int>(xpos, ypos));
-    return static_cast<int32_t>(stack.front().first.showMenu(juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1))));
+    return static_cast<int32_t>(stack.front().first.showMenu(
+        juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1))));
 }
 
 RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
@@ -155,32 +156,27 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
                 {
                     safeThis->processor_.loadJsfxFile(file);
                     safeThis->reloadGfxEffect();
-                    safeThis->refreshLabels();
+                    safeThis->rebuildParamRows();
+                    safeThis->updateEditorLayoutSize();
                 }
             });
     };
 
     addAndMakeVisible(statusLabel_);
+    paramViewport_.setViewedComponent(&paramContainer_, false);
+    paramViewport_.setScrollBarsShown(true, false);
+    addAndMakeVisible(paramViewport_);
     addChildComponent(gfxCanvas_);
 
-    for (int i = 0; i < 8; ++i)
-    {
-        auto* s = sliders_.add(new juce::Slider(juce::Slider::RotaryHorizontalVerticalDrag,
-                                                juce::Slider::TextBoxBelow));
-        addAndMakeVisible(s);
-        attachments_.add(new juce::AudioProcessorValueTreeState::SliderAttachment(
-            processor_.apvts, "slider_" + juce::String(i), *s));
-
-        auto* lbl = sliderLabels_.add(new juce::Label());
-        lbl->setJustificationType(juce::Justification::centred);
-        lbl->setFont(juce::Font(juce::FontOptions(12.0f)));
-        lbl->setText("Slider " + juce::String(i + 1), juce::dontSendNotification);
-        addAndMakeVisible(lbl);
-    }
-
     reloadGfxEffect();
-    refreshLabels();
+    rebuildParamRows();
+    updateEditorLayoutSize();
     startTimerHz(30);
+}
+
+RemoteJSFXEditor::~RemoteJSFXEditor()
+{
+    processor_.setGfxCaptureEnabled(false);
 }
 
 void RemoteJSFXEditor::reloadGfxEffect()
@@ -192,11 +188,12 @@ void RemoteJSFXEditor::reloadGfxEffect()
     gfxFx_.reset();
     gfxConfig_.reset();
     hasGfx_ = false;
+    gfxAudioHeavy_ = false;
+    processor_.setGfxCaptureEnabled(false);
 
     if (scriptSource.isEmpty())
     {
         gfxCanvas_.setVisible(false);
-        setSize(580, 310);
         return;
     }
 
@@ -236,52 +233,123 @@ void RemoteJSFXEditor::reloadGfxEffect()
 
         uint32_t dim[2] = { 0, 0 };
         ysfx_get_gfx_dim(gfxFx_.get(), dim);
-        int w = (dim[0] > 0) ? juce::jlimit(480, 1100, static_cast<int>(dim[0])) : 640;
-        int h = (dim[1] > 0) ? juce::jlimit(320, 760, static_cast<int>(dim[1])) : 420;
+        targetGfxW_ = (dim[0] > 0) ? juce::jlimit(560, 1100, static_cast<int>(dim[0])) : 640;
+        targetGfxH_ = (dim[1] > 0) ? juce::jlimit(120, 920, static_cast<int>(dim[1])) : 260;
 
         gfxCanvas_.setVisible(true);
-        for (int i = 0; i < sliders_.size(); ++i)
-        {
-            sliders_[i]->setVisible(false);
-            sliderLabels_[i]->setVisible(false);
-        }
-        setSize(w + 24, h + 66);
+        processor_.setGfxCaptureEnabled(true);
     }
     else
     {
         gfxCanvas_.setVisible(false);
-        setSize(580, 310);
     }
 }
 
-void RemoteJSFXEditor::refreshLabels()
+void RemoteJSFXEditor::rebuildParamRows()
 {
-    if (hasGfx_)
-        return;
+    paramRows_.clear();
+    paramContainer_.removeAllChildren();
 
     auto metas = processor_.getSliderMetas();
     bool anyActive = false;
-    for (int i = 0; i < 8; ++i)
-        if (metas[static_cast<size_t>(i)].active)
+    for (const auto& m : metas)
+    {
+        if (m.active)
+        {
             anyActive = true;
+            break;
+        }
+    }
 
-    for (int i = 0; i < 8; ++i)
+    int countLimit = anyActive ? RemoteJSFXProcessor::kMaxSliders : 8;
+    for (int i = 0; i < countLimit; ++i)
     {
         const auto& m = metas[static_cast<size_t>(i)];
-        if (anyActive)
+        if (anyActive && (!m.active || m.hidden))
+            continue;
+
+        auto row = std::make_unique<ParamRow>();
+        row->sliderIndex = i;
+        row->meta = m;
+        if (!anyActive)
         {
-            sliders_[i]->setVisible(m.active);
-            sliderLabels_[i]->setVisible(m.active);
-            if (m.active)
-                sliderLabels_[i]->setText(m.name, juce::dontSendNotification);
+            row->meta.active = true;
+            row->meta.name = "Slider " + juce::String(i + 1);
+            row->meta.minVal = 0.0f;
+            row->meta.maxVal = 1.0f;
+            row->meta.step = 0.01f;
+        }
+
+        row->label = std::make_unique<juce::Label>();
+        row->label->setJustificationType(juce::Justification::centredRight);
+        row->label->setFont(juce::Font(juce::FontOptions(13.0f)));
+        row->label->setText(row->meta.name, juce::dontSendNotification);
+        paramContainer_.addAndMakeVisible(row->label.get());
+
+        if (row->meta.enumLabels.size() > 0)
+        {
+            row->combo = std::make_unique<juce::ComboBox>();
+            for (int k = 0; k < row->meta.enumLabels.size(); ++k)
+                row->combo->addItem(row->meta.enumLabels[k], k + 1);
+
+            float raw = processor_.getSliderRawValue(i);
+            int sel = juce::jlimit(0, row->meta.enumLabels.size() - 1, juce::roundToInt(raw - row->meta.minVal));
+            row->combo->setSelectedId(sel + 1, juce::dontSendNotification);
+
+            int idx = i;
+            SliderMeta metaCopy = row->meta;
+            juce::ComboBox* cbPtr = row->combo.get();
+            row->combo->onChange = [this, idx, metaCopy, cbPtr] {
+                int sIdx = cbPtr->getSelectedId() - 1;
+                if (sIdx < 0)
+                    return;
+                float denom = juce::jmax(1.0f, metaCopy.maxVal - metaCopy.minVal);
+                float norm = juce::jlimit(0.0f, 1.0f, static_cast<float>(sIdx) / denom);
+                if (auto* p = processor_.apvts.getParameter("slider_" + juce::String(idx)))
+                    p->setValueNotifyingHost(norm);
+            };
+            paramContainer_.addAndMakeVisible(row->combo.get());
         }
         else
         {
-            sliders_[i]->setVisible(true);
-            sliderLabels_[i]->setVisible(true);
-            sliderLabels_[i]->setText("Slider " + juce::String(i + 1), juce::dontSendNotification);
+            row->slider = std::make_unique<juce::Slider>(juce::Slider::LinearHorizontal,
+                                                         juce::Slider::TextBoxRight);
+            row->slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 78, 22);
+            SliderMeta metaCopy = row->meta;
+            row->slider->textFromValueFunction = [metaCopy](double norm) {
+                double raw = metaCopy.minVal + norm * (metaCopy.maxVal - metaCopy.minVal);
+                int dec = 2;
+                if (metaCopy.step >= 1.0f)
+                    dec = 0;
+                else if (metaCopy.step >= 0.1f)
+                    dec = 1;
+                return juce::String(raw, dec);
+            };
+            row->slider->valueFromTextFunction = [metaCopy](const juce::String& txt) {
+                double raw = txt.getDoubleValue();
+                if (metaCopy.maxVal > metaCopy.minVal)
+                    return juce::jlimit(0.0, 1.0, (raw - metaCopy.minVal) / (metaCopy.maxVal - metaCopy.minVal));
+                return 0.0;
+            };
+            paramContainer_.addAndMakeVisible(row->slider.get());
+            row->attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+                processor_.apvts, "slider_" + juce::String(i), *row->slider);
+            row->slider->updateText();
         }
+
+        paramRows_.push_back(std::move(row));
     }
+
+    resized();
+}
+
+void RemoteJSFXEditor::updateEditorLayoutSize()
+{
+    int rowCount = static_cast<int>(paramRows_.size());
+    int paramHeight = (rowCount > 0) ? juce::jmin(240, rowCount * 30 + 6) : 0;
+    int w = hasGfx_ ? juce::jmax(640, targetGfxW_ + 24) : 640;
+    int h = 56 + paramHeight + (hasGfx_ ? (targetGfxH_ + 10) : 0);
+    setSize(w, juce::jmax(180, h));
 }
 
 void RemoteJSFXEditor::timerCallback()
@@ -289,13 +357,25 @@ void RemoteJSFXEditor::timerCallback()
     if (processor_.getScriptVersion() != lastScriptVersion_)
     {
         reloadGfxEffect();
-        refreshLabels();
+        rebuildParamRows();
+        updateEditorLayoutSize();
     }
 
     auto scriptName = processor_.getLoadedScriptName();
     auto conn = processor_.isConnected() ? "Android Connected" : "Auto-connecting ADB (127.0.0.1:19876)";
     statusLabel_.setText(conn + juce::String(" | Script: ") + scriptName,
                          juce::dontSendNotification);
+
+    for (auto& row : paramRows_)
+    {
+        if (row->combo)
+        {
+            float raw = processor_.getSliderRawValue(row->sliderIndex);
+            int sel = juce::jlimit(0, row->meta.enumLabels.size() - 1, juce::roundToInt(raw - row->meta.minVal));
+            if (row->combo->getSelectedId() != sel + 1)
+                row->combo->setSelectedId(sel + 1, juce::dontSendNotification);
+        }
+    }
 
     if (hasGfx_ && gfxFx_ && gfxCanvas_.getWidth() > 0 && gfxCanvas_.getHeight() > 0)
     {
@@ -304,6 +384,40 @@ void RemoteJSFXEditor::timerCallback()
             ysfx_real procVal = static_cast<ysfx_real>(processor_.getSliderRawValue(i));
             if (std::abs(ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i)) - procVal) > 1e-5)
                 ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i), procVal);
+        }
+
+        int nSamples = 0;
+        int nCh = 0;
+        if (!gfxAudioHeavy_)
+        {
+            int blocksFed = 0;
+            while (blocksFed < 4 && processor_.popGfxAudioBlock(gfxInterleaved_, nSamples, nCh))
+            {
+                if (nSamples > 0 && nCh > 0)
+                {
+                    gfxInL_.resize(static_cast<size_t>(nSamples));
+                    gfxInR_.resize(static_cast<size_t>(nSamples));
+                    gfxOutL_.resize(static_cast<size_t>(nSamples));
+                    gfxOutR_.resize(static_cast<size_t>(nSamples));
+                    for (int i = 0; i < nSamples; ++i)
+                    {
+                        gfxInL_[static_cast<size_t>(i)] = gfxInterleaved_[static_cast<size_t>(i * nCh)];
+                        gfxInR_[static_cast<size_t>(i)] = (nCh > 1) ? gfxInterleaved_[static_cast<size_t>(i * nCh + 1)]
+                                                                     : gfxInL_[static_cast<size_t>(i)];
+                    }
+                    const float* ins[2] = { gfxInL_.data(), gfxInR_.data() };
+                    float* outs[2] = { gfxOutL_.data(), gfxOutR_.data() };
+                    const double t0 = juce::Time::getMillisecondCounterHiRes();
+                    ysfx_process_float(gfxFx_.get(), ins, outs, 2, 2, static_cast<uint32_t>(nSamples));
+                    if (juce::Time::getMillisecondCounterHiRes() - t0 > 6.0)
+                    {
+                        gfxAudioHeavy_ = true;
+                        processor_.setGfxCaptureEnabled(false);
+                        break;
+                    }
+                }
+                ++blocksFed;
+            }
         }
 
         double scale = 1.0;
@@ -366,20 +480,40 @@ void RemoteJSFXEditor::resized()
     statusLabel_.setBounds(top);
 
     area.removeFromTop(10);
-    if (hasGfx_)
+
+    int rowCount = static_cast<int>(paramRows_.size());
+    if (rowCount > 0)
     {
-        gfxCanvas_.setBounds(area);
-        return;
+        paramViewport_.setVisible(true);
+        int paramHeight = hasGfx_ ? juce::jmin(240, rowCount * 30 + 6) : area.getHeight();
+        auto vpArea = area.removeFromTop(paramHeight);
+        paramViewport_.setBounds(vpArea);
+
+        int contentW = vpArea.getWidth() - (rowCount * 30 + 6 > paramHeight ? 14 : 0);
+        paramContainer_.setSize(juce::jmax(300, contentW), rowCount * 30 + 4);
+
+        int y = 2;
+        for (auto& row : paramRows_)
+        {
+            auto r = juce::Rectangle<int>(0, y, paramContainer_.getWidth(), 26);
+            row->label->setBounds(r.removeFromLeft(185));
+            r.removeFromLeft(8);
+            if (row->combo)
+                row->combo->setBounds(r);
+            else if (row->slider)
+                row->slider->setBounds(r);
+            y += 30;
+        }
+    }
+    else
+    {
+        paramViewport_.setVisible(false);
     }
 
-    int w = area.getWidth() / 4;
-    int h = area.getHeight() / 2;
-    for (int i = 0; i < sliders_.size(); ++i)
+    if (hasGfx_)
     {
-        int row = i / 4;
-        int col = i % 4;
-        auto cell = juce::Rectangle<int>(area.getX() + col * w, area.getY() + row * h, w - 6, h - 6);
-        sliderLabels_[i]->setBounds(cell.removeFromTop(20));
-        sliders_[i]->setBounds(cell);
+        if (rowCount > 0)
+            area.removeFromTop(10);
+        gfxCanvas_.setBounds(area);
     }
 }

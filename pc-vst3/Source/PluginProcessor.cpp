@@ -30,6 +30,8 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
         txSlots_[static_cast<size_t>(i)].interleaved.resize(4096 * 2, 0.0f);
         rxSlots_[static_cast<size_t>(i)].interleaved.resize(4096 * 2, 0.0f);
     }
+    for (int i = 0; i < kGfxFifoCapacity; ++i)
+        gfxSlots_[static_cast<size_t>(i)].interleaved.resize(4096 * 2, 0.0f);
 
     startThread(juce::Thread::Priority::high);
 }
@@ -67,9 +69,15 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         if (rxSlots_[static_cast<size_t>(i)].interleaved.size() < needed)
             rxSlots_[static_cast<size_t>(i)].interleaved.resize(needed, 0.0f);
     }
+    for (int i = 0; i < kGfxFifoCapacity; ++i)
+    {
+        if (gfxSlots_[static_cast<size_t>(i)].interleaved.size() < needed)
+            gfxSlots_[static_cast<size_t>(i)].interleaved.resize(needed, 0.0f);
+    }
 
     txFifo_.reset();
     rxFifo_.reset();
+    gfxFifo_.reset();
     rxPrimed_.store(false);
 
     setLatencySamples(samplesPerBlock * kPrimeBlocks);
@@ -387,7 +395,18 @@ void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source)
         auto& meta = parsed[static_cast<size_t>(sliderNum - 1)];
         meta.active = true;
         meta.defaultVal = rest.substring(0, ltIdx).trim().getFloatValue();
-        auto rangeTokens = juce::StringArray::fromTokens(rest.substring(ltIdx + 1, gtIdx), ",", "");
+        auto rangeStr = rest.substring(ltIdx + 1, gtIdx);
+        int braceOpen = rangeStr.indexOfChar('{');
+        int braceClose = rangeStr.indexOfChar('}');
+        if (braceOpen >= 0 && braceClose > braceOpen)
+        {
+            auto enumStr = rangeStr.substring(braceOpen + 1, braceClose);
+            meta.enumLabels = juce::StringArray::fromTokens(enumStr, ",", "");
+            for (auto& s : meta.enumLabels)
+                s = s.trim();
+            rangeStr = rangeStr.substring(0, braceOpen).trim();
+        }
+        auto rangeTokens = juce::StringArray::fromTokens(rangeStr, ",", "");
         if (rangeTokens.size() >= 2)
         {
             meta.minVal = rangeTokens[0].trim().getFloatValue();
@@ -395,7 +414,17 @@ void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source)
             if (rangeTokens.size() >= 3)
                 meta.step = rangeTokens[2].trim().getFloatValue();
         }
+        if (meta.enumLabels.size() > 1)
+        {
+            meta.maxVal = juce::jmax(meta.maxVal, meta.minVal + static_cast<float>(meta.enumLabels.size() - 1));
+            meta.step = 1.0f;
+        }
         meta.name = rest.substring(gtIdx + 1).trim();
+        if (meta.name.startsWithChar('-'))
+        {
+            meta.hidden = true;
+            meta.name = meta.name.substring(1).trim();
+        }
         if (meta.name.isEmpty())
             meta.name = "Slider " + juce::String(sliderNum);
     }
@@ -514,7 +543,41 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     const int numSamples = buffer.getNumSamples();
     const int numChannels = juce::jmin(2, buffer.getNumChannels());
 
-    if (numSamples <= 0 || numChannels <= 0 || !connected_.load())
+    if (numSamples <= 0 || numChannels <= 0)
+        return;
+
+    if (gfxCaptureEnabled_.load(std::memory_order_relaxed))
+    {
+        int gStart1, gSize1, gStart2, gSize2;
+        gfxFifo_.prepareToWrite(1, gStart1, gSize1, gStart2, gSize2);
+        if (gSize1 > 0)
+        {
+            auto& gslot = gfxSlots_[static_cast<size_t>(gStart1)];
+            const size_t needed = static_cast<size_t>(numSamples * numChannels);
+            if (gslot.interleaved.size() >= needed)
+            {
+                gslot.numSamples = numSamples;
+                gslot.numChannels = numChannels;
+                for (int ch = 0; ch < numChannels; ++ch)
+                {
+                    const float* s = buffer.getReadPointer(ch);
+                    for (int i = 0; i < numSamples; ++i)
+                        gslot.interleaved[static_cast<size_t>(i * numChannels + ch)] = s[i];
+                }
+                gfxFifo_.finishedWrite(1);
+            }
+            else
+            {
+                gfxFifo_.finishedWrite(0);
+            }
+        }
+        else
+        {
+            gfxFifo_.finishedWrite(0);
+        }
+    }
+
+    if (!connected_.load())
         return;
 
     int wStart1, wSize1, wStart2, wSize2;
@@ -590,6 +653,27 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         rxFifo_.finishedRead(0);
         buffer.clear();
     }
+}
+
+bool RemoteJSFXProcessor::popGfxAudioBlock(std::vector<float>& interleaved, int& numSamples, int& numChannels)
+{
+    int start1, size1, start2, size2;
+    gfxFifo_.prepareToRead(1, start1, size1, start2, size2);
+    if (size1 <= 0)
+    {
+        gfxFifo_.finishedRead(0);
+        return false;
+    }
+
+    const auto& slot = gfxSlots_[static_cast<size_t>(start1)];
+    const size_t count = static_cast<size_t>(slot.numSamples * slot.numChannels);
+    if (interleaved.size() < count)
+        interleaved.resize(count);
+    std::memcpy(interleaved.data(), slot.interleaved.data(), count * sizeof(float));
+    numSamples = slot.numSamples;
+    numChannels = slot.numChannels;
+    gfxFifo_.finishedRead(1);
+    return true;
 }
 
 juce::AudioProcessorEditor* RemoteJSFXProcessor::createEditor()

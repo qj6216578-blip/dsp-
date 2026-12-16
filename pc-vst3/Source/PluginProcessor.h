@@ -8,11 +8,13 @@
 
 struct SliderMeta {
     bool active = false;
+    bool hidden = false;
     juce::String name;
     float minVal = 0.0f;
     float maxVal = 1.0f;
     float defaultVal = 0.5f;
     float step = 0.0f;
+    juce::StringArray enumLabels;
 };
 
 class RemoteJSFXProcessor : public juce::AudioProcessor,
@@ -22,6 +24,7 @@ class RemoteJSFXProcessor : public juce::AudioProcessor,
 public:
     static constexpr int kMaxSliders = 16;
     static constexpr int kRingCapacity = 16;
+    static constexpr int kGfxFifoCapacity = 8;
     static constexpr int kPrimeBlocks = 3;
 
     RemoteJSFXProcessor();
@@ -62,6 +65,9 @@ public:
     float getSliderRawValue(int sliderIndex) const;
     void setSliderRawValueFromUi(int sliderIndex, float rawValue);
 
+    void setGfxCaptureEnabled(bool enabled) { gfxCaptureEnabled_.store(enabled, std::memory_order_relaxed); }
+    bool popGfxAudioBlock(std::vector<float>& interleaved, int& numSamples, int& numChannels);
+
     juce::AudioProcessorValueTreeState apvts;
 
 private:
@@ -95,6 +101,10 @@ private:
     juce::AbstractFifo rxFifo_{ kRingCapacity };
     std::array<AudioBlockSlot, kRingCapacity> rxSlots_;
     std::atomic<bool> rxPrimed_{ false };
+
+    juce::AbstractFifo gfxFifo_{ kGfxFifoCapacity };
+    std::array<AudioBlockSlot, kGfxFifoCapacity> gfxSlots_;
+    std::atomic<bool> gfxCaptureEnabled_{ false };
 
     mutable std::mutex metaMutex_;
     juce::String loadedScriptSource_;

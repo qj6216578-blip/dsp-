@@ -2,13 +2,15 @@
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 #include "ysfx.h"
+#include <memory>
+#include <vector>
 
 class RemoteJSFXEditor : public juce::AudioProcessorEditor,
                          private juce::Timer
 {
 public:
     explicit RemoteJSFXEditor(RemoteJSFXProcessor&);
-    ~RemoteJSFXEditor() override = default;
+    ~RemoteJSFXEditor() override;
 
     void paint(juce::Graphics&) override;
     void resized() override;
@@ -35,9 +37,20 @@ private:
         RemoteJSFXEditor& owner_;
     };
 
+    struct ParamRow
+    {
+        int sliderIndex = 0;
+        SliderMeta meta;
+        std::unique_ptr<juce::Label> label;
+        std::unique_ptr<juce::Slider> slider;
+        std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+        std::unique_ptr<juce::ComboBox> combo;
+    };
+
     void timerCallback() override;
-    void refreshLabels();
+    void rebuildParamRows();
     void reloadGfxEffect();
+    void updateEditorLayoutSize();
 
     static int32_t onShowMenu(void* userData, const char* menuSpec, int32_t xpos, int32_t ypos);
 
@@ -45,15 +58,25 @@ private:
     juce::TextButton loadButton_{ "Load .jsfx" };
     juce::Label statusLabel_;
 
+    juce::Viewport paramViewport_;
+    juce::Component paramContainer_;
+    std::vector<std::unique_ptr<ParamRow>> paramRows_;
+
     GfxCanvas gfxCanvas_{ *this };
     juce::Image gfxImage_;
     ysfx_config_u gfxConfig_;
     ysfx_u gfxFx_;
     bool hasGfx_{ false };
+    bool gfxAudioHeavy_{ false };
+    int targetGfxW_{ 640 };
+    int targetGfxH_{ 180 };
 
-    juce::OwnedArray<juce::Slider> sliders_;
-    juce::OwnedArray<juce::Label> sliderLabels_;
-    juce::OwnedArray<juce::AudioProcessorValueTreeState::SliderAttachment> attachments_;
+    std::vector<float> gfxInterleaved_;
+    std::vector<float> gfxInL_;
+    std::vector<float> gfxInR_;
+    std::vector<float> gfxOutL_;
+    std::vector<float> gfxOutR_;
+
     std::unique_ptr<juce::FileChooser> fileChooser_;
     uint32_t lastScriptVersion_{ 0 };
 };
