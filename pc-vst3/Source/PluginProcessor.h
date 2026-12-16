@@ -22,6 +22,7 @@ class RemoteJSFXProcessor : public juce::AudioProcessor,
 public:
     static constexpr int kMaxSliders = 16;
     static constexpr int kRingCapacity = 16;
+    static constexpr int kPrimeBlocks = 3;
 
     RemoteJSFXProcessor();
     ~RemoteJSFXProcessor() override;
@@ -51,7 +52,15 @@ public:
     bool loadJsfxFile(const juce::File& file);
     bool isConnected() const { return connected_.load(); }
     juce::String getLoadedScriptName() const;
+    juce::String getLoadedScriptPath() const;
+    juce::String getLoadedScriptSource() const;
+    uint32_t getScriptVersion() const { return scriptVersion_.load(); }
+    double getCurrentSampleRate() const { return currentSampleRate_.load(); }
+    int getCurrentBlockSize() const { return currentBlockSize_.load(); }
+
     std::array<SliderMeta, kMaxSliders> getSliderMetas() const;
+    float getSliderRawValue(int sliderIndex) const;
+    void setSliderRawValueFromUi(int sliderIndex, float rawValue);
 
     juce::AudioProcessorValueTreeState apvts;
 
@@ -64,6 +73,7 @@ private:
     };
 
     void run() override;
+    void ensureAdbForward();
     void parameterChanged(const juce::String& parameterID, float newValue) override;
     void parseJsfxSliders(const juce::String& source);
     bool sendPacket(juce::StreamingSocket& sock, remotejsfx::MsgType type, const void* payload, uint32_t size);
@@ -74,11 +84,11 @@ private:
     std::atomic<bool> connected_{ false };
     uint32_t instanceId_ = 1;
     std::atomic<uint32_t> txSeq_{ 0 };
+    std::atomic<uint32_t> scriptVersion_{ 0 };
 
-    std::atomic<double> currentSampleRate_{ 44100.0 };
-    std::atomic<int> currentBlockSize_{ 512 };
+    std::atomic<double> currentSampleRate_{ 48000.0 };
+    std::atomic<int> currentBlockSize_{ 2048 };
 
-    // Lock-free SPSC ring queues between audio thread and network thread
     juce::AbstractFifo txFifo_{ kRingCapacity };
     std::array<AudioBlockSlot, kRingCapacity> txSlots_;
 
@@ -86,10 +96,10 @@ private:
     std::array<AudioBlockSlot, kRingCapacity> rxSlots_;
     std::atomic<bool> rxPrimed_{ false };
 
-    // Pending script & param updates (GUI/Audio -> NetworkThread)
     mutable std::mutex metaMutex_;
     juce::String loadedScriptSource_;
     juce::String loadedScriptName_{ "None" };
+    juce::String loadedScriptPath_;
     std::atomic<bool> pendingScriptSend_{ false };
     std::array<SliderMeta, kMaxSliders> sliderMetas_;
 

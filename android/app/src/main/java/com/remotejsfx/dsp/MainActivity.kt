@@ -12,6 +12,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import java.util.Locale
+import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
 
@@ -30,11 +31,11 @@ class MainActivity : AppCompatActivity() {
     private val pollRunnable = object : Runnable {
         override fun run() {
             val stats = getDspStats()
-            // stats: [running, connected, cpuLoadPct, lastLatencyMs, activeInstances, packetsProcessed]
             if (stats.size >= 6) {
                 val running = stats[0] > 0.5
                 val connected = stats[1] > 0.5
                 val cpuLoad = stats[2]
+                val headroom = max(0.0, 100.0 - cpuLoad)
                 val latencyMs = stats[3]
                 val instances = stats[4].toInt()
                 val packets = stats[5].toLong()
@@ -54,14 +55,19 @@ class MainActivity : AppCompatActivity() {
 
                 statsView.text = String.format(
                     Locale.US,
-                    "DSP 运算占用:  %.1f %%\n" +
-                    "单块处理耗时:  %.2f ms\n" +
-                    "活跃 JSFX 数:  %d\n" +
+                    "DSP 平均占用:  %.1f %%
+" +
+                    "剩余可用算力:  %.1f %%
+" +
+                    "单块处理耗时:  %.2f ms
+" +
+                    "活跃 JSFX 数:  %d
+" +
                     "已处理音频块:  %d",
-                    cpuLoad, latencyMs, instances, packets
+                    cpuLoad, headroom, latencyMs, instances, packets
                 )
             }
-            handler.postDelayed(this, 500)
+            handler.postDelayed(this, 450)
         }
     }
 
@@ -90,7 +96,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         statsView = TextView(this).apply {
-            text = "DSP 运算占用:  0.0 %\n单块处理耗时:  0.00 ms\n活跃 JSFX 数:  0\n已处理音频块:  0"
+            text = "DSP 平均占用:  0.0 %
+剩余可用算力:  100.0 %
+单块处理耗时:  0.00 ms
+活跃 JSFX 数:  0
+已处理音频块:  0"
             textSize = 17f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#E0E6ED"))

@@ -4,12 +4,13 @@ if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment version")
 endif()
 
-project(RemoteJSFX VERSION 0.1.0)
+project(RemoteJSFX VERSION 0.2.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(FetchContent)
+
 FetchContent_Declare(
     JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
@@ -17,6 +18,16 @@ FetchContent_Declare(
     GIT_SHALLOW TRUE
 )
 FetchContent_MakeAvailable(JUCE)
+
+set(YSFX_PLUGIN OFF CACHE BOOL "" FORCE)
+set(YSFX_GFX ON CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    ysfx
+    GIT_REPOSITORY https://github.com/jpcima/ysfx.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+FetchContent_MakeAvailable(ysfx)
 
 juce_add_plugin(RemoteJSFX
     COMPANY_NAME "RemoteJSFX"
@@ -50,6 +61,7 @@ target_compile_definitions(RemoteJSFX PUBLIC
 
 target_link_libraries(RemoteJSFX PRIVATE
     juce::juce_audio_utils
+    ysfx::ysfx
     juce::juce_recommended_config_flags
     juce::juce_recommended_lto_flags
     juce::juce_recommended_warning_flags

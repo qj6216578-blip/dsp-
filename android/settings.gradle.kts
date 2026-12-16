@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "RemoteJSFX"
+rootProject.name = "RemoteJSFX-DSP"
 include(":app")

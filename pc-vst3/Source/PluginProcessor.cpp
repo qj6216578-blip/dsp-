@@ -1,5 +1,7 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <cmath>
+#include <csignal>
 #include <cstring>
 
 static std::atomic<uint32_t> gNextInstanceId{ 1 };
@@ -12,6 +14,10 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
       apvts(*this, nullptr, "PARAMS", createParameterLayout()),
       instanceId_(gNextInstanceId.fetch_add(1))
 {
+#if !JUCE_WINDOWS
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+
     for (int i = 0; i < kMaxSliders; ++i)
     {
         pendingParamValues_[static_cast<size_t>(i)].store(0.5f);
@@ -66,14 +72,47 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     rxFifo_.reset();
     rxPrimed_.store(false);
 
-    // 2-block lookahead for async pipeline + PDC alignment in host
-    setLatencySamples(samplesPerBlock * 2);
+    setLatencySamples(samplesPerBlock * kPrimeBlocks);
     pendingScriptSend_.store(true);
     notify();
 }
 
 void RemoteJSFXProcessor::releaseResources()
 {
+}
+
+void RemoteJSFXProcessor::ensureAdbForward()
+{
+    juce::String adbCmd;
+#if JUCE_MAC
+    const juce::File candidates[] = {
+        juce::File::getSpecialLocation(juce::File::userHomeDirectory).getChildFile("Downloads/pt34/platform-tools/adb"),
+        juce::File("/opt/homebrew/bin/adb"),
+        juce::File("/usr/local/bin/adb")
+    };
+    for (const auto& f : candidates)
+    {
+        if (f.existsAsFile())
+        {
+            adbCmd = f.getFullPathName();
+            break;
+        }
+    }
+    if (adbCmd.isEmpty())
+        adbCmd = "adb";
+#else
+    adbCmd = "adb";
+#endif
+
+    juce::StringArray args;
+    args.add(adbCmd);
+    args.add("forward");
+    args.add("tcp:" + juce::String(remotejsfx::kDefaultPort));
+    args.add("tcp:" + juce::String(remotejsfx::kDefaultPort));
+
+    juce::ChildProcess proc;
+    if (proc.start(args))
+        proc.waitForProcessToFinish(1500);
 }
 
 bool RemoteJSFXProcessor::sendPacket(juce::StreamingSocket& sock, remotejsfx::MsgType type, const void* payload, uint32_t size)
@@ -118,6 +157,7 @@ void RemoteJSFXProcessor::run()
 {
     std::unique_ptr<juce::StreamingSocket> sock;
     std::vector<uint8_t> scratchBuf(65536);
+    int adbRetryCounter = 0;
 
     while (!threadShouldExit())
     {
@@ -136,16 +176,21 @@ void RemoteJSFXProcessor::run()
                 continue;
             }
 
+            if (adbRetryCounter % 6 == 0)
+                ensureAdbForward();
+            ++adbRetryCounter;
+
             auto candidate = std::make_unique<juce::StreamingSocket>();
-            if (candidate->connect("127.0.0.1", remotejsfx::kDefaultPort, 100))
+            if (candidate->connect("127.0.0.1", remotejsfx::kDefaultPort, 150))
             {
                 sock = std::move(candidate);
                 connected_.store(true);
                 pendingScriptSend_.store(true);
+                adbRetryCounter = 0;
             }
             else
             {
-                wait(250);
+                wait(300);
                 continue;
             }
         }
@@ -177,8 +222,12 @@ void RemoteJSFXProcessor::run()
                     continue;
                 }
 
+                std::lock_guard<std::mutex> lock(metaMutex_);
                 for (int i = 0; i < kMaxSliders; ++i)
-                    pendingParamDirty_[static_cast<size_t>(i)].store(true);
+                {
+                    if (sliderMetas_[static_cast<size_t>(i)].active)
+                        pendingParamDirty_[static_cast<size_t>(i)].store(true);
+                }
             }
         }
 
@@ -188,12 +237,16 @@ void RemoteJSFXProcessor::run()
             {
                 float norm = pendingParamValues_[static_cast<size_t>(i)].load();
                 float mappedVal = norm;
+                bool isActive = false;
                 {
                     std::lock_guard<std::mutex> lock(metaMutex_);
                     const auto& m = sliderMetas_[static_cast<size_t>(i)];
-                    if (m.active)
+                    isActive = m.active;
+                    if (isActive)
                         mappedVal = m.minVal + norm * (m.maxVal - m.minVal);
                 }
+                if (!isActive)
+                    continue;
 
                 remotejsfx::SetParamPayload p{};
                 p.slider_index = static_cast<uint16_t>(i);
@@ -371,14 +424,17 @@ bool RemoteJSFXProcessor::loadJsfxFile(const juce::File& file)
 
     auto src = file.loadFileAsString();
     auto fname = file.getFileName();
+    auto fpath = file.getFullPathName();
 
     {
         std::lock_guard<std::mutex> lock(metaMutex_);
         loadedScriptSource_ = src;
         loadedScriptName_ = fname;
+        loadedScriptPath_ = fpath;
     }
 
     parseJsfxSliders(src);
+    scriptVersion_.fetch_add(1);
     pendingScriptSend_.store(true);
     notify();
     return true;
@@ -390,10 +446,52 @@ juce::String RemoteJSFXProcessor::getLoadedScriptName() const
     return loadedScriptName_;
 }
 
+juce::String RemoteJSFXProcessor::getLoadedScriptPath() const
+{
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return loadedScriptPath_;
+}
+
+juce::String RemoteJSFXProcessor::getLoadedScriptSource() const
+{
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    return loadedScriptSource_;
+}
+
 std::array<SliderMeta, RemoteJSFXProcessor::kMaxSliders> RemoteJSFXProcessor::getSliderMetas() const
 {
     std::lock_guard<std::mutex> lock(metaMutex_);
     return sliderMetas_;
+}
+
+float RemoteJSFXProcessor::getSliderRawValue(int sliderIndex) const
+{
+    if (sliderIndex < 0 || sliderIndex >= kMaxSliders)
+        return 0.0f;
+
+    float norm = pendingParamValues_[static_cast<size_t>(sliderIndex)].load();
+    std::lock_guard<std::mutex> lock(metaMutex_);
+    const auto& m = sliderMetas_[static_cast<size_t>(sliderIndex)];
+    if (m.active && m.maxVal > m.minVal)
+        return m.minVal + norm * (m.maxVal - m.minVal);
+    return norm;
+}
+
+void RemoteJSFXProcessor::setSliderRawValueFromUi(int sliderIndex, float rawValue)
+{
+    if (sliderIndex < 0 || sliderIndex >= kMaxSliders)
+        return;
+
+    float norm = rawValue;
+    {
+        std::lock_guard<std::mutex> lock(metaMutex_);
+        const auto& m = sliderMetas_[static_cast<size_t>(sliderIndex)];
+        if (m.active && m.maxVal > m.minVal)
+            norm = juce::jlimit(0.0f, 1.0f, (rawValue - m.minVal) / (m.maxVal - m.minVal));
+    }
+
+    if (auto* param = apvts.getParameter("slider_" + juce::String(sliderIndex)))
+        param->setValueNotifyingHost(norm);
 }
 
 void RemoteJSFXProcessor::parameterChanged(const juce::String& parameterID, float newValue)
@@ -419,7 +517,6 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     if (numSamples <= 0 || numChannels <= 0 || !connected_.load())
         return;
 
-    // 1. Push input block to async TX ring buffer (zero blocking, zero allocation)
     int wStart1, wSize1, wStart2, wSize2;
     txFifo_.prepareToWrite(1, wStart1, wSize1, wStart2, wSize2);
     if (wSize1 > 0)
@@ -450,16 +547,19 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         txFifo_.finishedWrite(0);
     }
 
-    // 2. Wait until 2 blocks are cushioned in RX ring buffer for jitter absorption
     if (!rxPrimed_.load())
     {
-        if (rxFifo_.getNumReady() >= 2)
+        if (rxFifo_.getNumReady() >= kPrimeBlocks)
+        {
             rxPrimed_.store(true);
+        }
         else
+        {
+            buffer.clear();
             return;
+        }
     }
 
-    // 3. Pop processed audio from RX ring buffer
     int rStart1, rSize1, rStart2, rSize2;
     rxFifo_.prepareToRead(1, rStart1, rSize1, rStart2, rSize2);
     if (rSize1 > 0)
@@ -473,7 +573,14 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             {
                 float* dst = buffer.getWritePointer(ch);
                 for (int i = 0; i < copySamples; ++i)
-                    dst[i] = outSlot.interleaved[static_cast<size_t>(i * outSlot.numChannels + ch)];
+                {
+                    float s = outSlot.interleaved[static_cast<size_t>(i * outSlot.numChannels + ch)];
+                    if (!std::isfinite(s))
+                        s = 0.0f;
+                    dst[i] = juce::jlimit(-2.0f, 2.0f, s);
+                }
+                for (int i = copySamples; i < numSamples; ++i)
+                    dst[i] = 0.0f;
             }
         }
         rxFifo_.finishedRead(1);
@@ -481,6 +588,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     else
     {
         rxFifo_.finishedRead(0);
+        buffer.clear();
     }
 }
 
@@ -495,6 +603,7 @@ void RemoteJSFXProcessor::getStateInformation(juce::MemoryBlock& destData)
     {
         std::lock_guard<std::mutex> lock(metaMutex_);
         state.setProperty("scriptName", loadedScriptName_, nullptr);
+        state.setProperty("scriptPath", loadedScriptPath_, nullptr);
         state.setProperty("scriptSource", loadedScriptSource_, nullptr);
     }
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
@@ -508,16 +617,19 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
     {
         auto tree = juce::ValueTree::fromXml(*xmlState);
         auto sName = tree.getProperty("scriptName", "None").toString();
+        auto sPath = tree.getProperty("scriptPath", "").toString();
         auto sSource = tree.getProperty("scriptSource", "").toString();
         {
             std::lock_guard<std::mutex> lock(metaMutex_);
             loadedScriptName_ = sName;
+            loadedScriptPath_ = sPath;
             loadedScriptSource_ = sSource;
         }
         apvts.replaceState(tree);
         if (sSource.isNotEmpty())
         {
             parseJsfxSliders(sSource);
+            scriptVersion_.fetch_add(1);
             pendingScriptSend_.store(true);
             notify();
         }

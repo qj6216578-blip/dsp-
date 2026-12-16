@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -19,7 +20,7 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX", __VA_ARGS__)
 
 static std::atomic<bool> gRunning{ false };
-static std::atomic<bool> gConnected{ false };
+static std::atomic<int> gActiveClients{ 0 };
 static std::atomic<double> gCpuLoadPct{ 0.0 };
 static std::atomic<double> gLastLatencyMs{ 0.0 };
 static std::atomic<int> gActiveInstances{ 0 };
@@ -37,8 +38,8 @@ struct ConfigDeleter {
 struct InstanceState {
     std::unique_ptr<ysfx_config_t, ConfigDeleter> config;
     std::unique_ptr<ysfx_t, JsfxDeleter> fx;
-    double sampleRate = 44100.0;
-    uint32_t blockSize = 512;
+    double sampleRate = 48000.0;
+    uint32_t blockSize = 2048;
     std::vector<float> inL, inR, outL, outR;
 };
 
@@ -68,7 +69,7 @@ static void handleClient(int clientFd) {
     int flag = 1;
     setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
 
-    gConnected.store(true);
+    gActiveClients.fetch_add(1);
     std::unordered_map<uint32_t, InstanceState> instances;
 
     while (gRunning.load()) {
@@ -80,7 +81,11 @@ static void handleClient(int clientFd) {
         if (hdr.payload_len > 0 && !readExact(clientFd, payload.data(), hdr.payload_len)) break;
 
         auto type = static_cast<remotejsfx::MsgType>(hdr.msg_type);
+        bool isNew = (instances.find(hdr.instance_id) == instances.end());
         auto& inst = instances[hdr.instance_id];
+        if (isNew) {
+            gActiveInstances.fetch_add(1);
+        }
 
         if (type == remotejsfx::MsgType::LoadScript && payload.size() >= sizeof(remotejsfx::LoadScriptPayloadHeader)) {
             auto* lhdr = reinterpret_cast<const remotejsfx::LoadScriptPayloadHeader*>(payload.data());
@@ -95,17 +100,16 @@ static void handleClient(int clientFd) {
 
             inst.config.reset(ysfx_config_new());
             inst.fx.reset(ysfx_new(inst.config.get()));
-            inst.sampleRate = lhdr->sample_rate > 0 ? lhdr->sample_rate : 44100.0;
-            inst.blockSize = lhdr->block_size > 0 ? lhdr->block_size : 512;
+            inst.sampleRate = lhdr->sample_rate > 0 ? lhdr->sample_rate : 48000.0;
+            inst.blockSize = lhdr->block_size > 0 ? lhdr->block_size : 2048;
 
             ysfx_set_sample_rate(inst.fx.get(), inst.sampleRate);
             ysfx_set_block_size(inst.fx.get(), inst.blockSize);
 
             if (ysfx_load_file(inst.fx.get(), tmpPath.c_str(), 0)) {
-                ysfx_compile(inst.fx.get(), 0);
+                ysfx_compile(inst.fx.get(), ysfx_compile_no_gfx);
                 ysfx_init(inst.fx.get());
             }
-            gActiveInstances.store(static_cast<int>(instances.size()));
         } else if (type == remotejsfx::MsgType::SetParam && payload.size() >= sizeof(remotejsfx::SetParamPayload)) {
             if (inst.fx) {
                 auto* p = reinterpret_cast<const remotejsfx::SetParamPayload*>(payload.data());
@@ -144,8 +148,9 @@ static void handleClient(int clientFd) {
             double loadPct = (blockBudgetUs > 0.0) ? (procUs / blockBudgetUs) * 100.0 : 0.0;
 
             double prevLoad = gCpuLoadPct.load();
-            gCpuLoadPct.store(prevLoad * 0.8 + loadPct * 0.2);
-            gLastLatencyMs.store(procUs / 1000.0);
+            gCpuLoadPct.store(prevLoad * 0.95 + loadPct * 0.05);
+            double prevMs = gLastLatencyMs.load();
+            gLastLatencyMs.store(prevMs * 0.9 + (procUs / 1000.0) * 0.1);
             gPacketsProcessed.fetch_add(1);
 
             std::vector<uint8_t> respPayload(sizeof(remotejsfx::AudioPayloadHeader) + n * ch * sizeof(float));
@@ -169,14 +174,19 @@ static void handleClient(int clientFd) {
             }
         } else if (type == remotejsfx::MsgType::Unload) {
             instances.erase(hdr.instance_id);
-            gActiveInstances.store(static_cast<int>(instances.size()));
+            gActiveInstances.fetch_sub(1);
         }
     }
 
-    gConnected.store(false);
-    gActiveInstances.store(0);
-    gCpuLoadPct.store(0.0);
-    gLastLatencyMs.store(0.0);
+    int erased = static_cast<int>(instances.size());
+    if (erased > 0) {
+        gActiveInstances.fetch_sub(erased);
+    }
+    int rem = gActiveClients.fetch_sub(1) - 1;
+    if (rem <= 0) {
+        gCpuLoadPct.store(0.0);
+        gLastLatencyMs.store(0.0);
+    }
     close(clientFd);
 }
 
@@ -201,7 +211,7 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
     addr.sin_port = htons(static_cast<uint16_t>(port));
 
     if (bind(gListenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
-        listen(gListenFd, 4) < 0) {
+        listen(gListenFd, 16) < 0) {
         close(gListenFd);
         gListenFd = -1;
         gRunning.store(false);
@@ -212,7 +222,7 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
     while (gRunning.load()) {
         int clientFd = accept(gListenFd, nullptr, nullptr);
         if (clientFd >= 0) {
-            handleClient(clientFd);
+            std::thread(handleClient, clientFd).detach();
         }
     }
 }
@@ -220,7 +230,6 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_DspForegroundService_stopDspServer(JNIEnv*, jobject) {
     gRunning.store(false);
-    gConnected.store(false);
     if (gListenFd >= 0) {
         shutdown(gListenFd, SHUT_RDWR);
         close(gListenFd);
@@ -232,10 +241,10 @@ extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_remotejsfx_dsp_MainActivity_getDspStats(JNIEnv* env, jobject) {
     jdouble vals[6] = {
         gRunning.load() ? 1.0 : 0.0,
-        gConnected.load() ? 1.0 : 0.0,
+        gActiveClients.load() > 0 ? 1.0 : 0.0,
         gCpuLoadPct.load(),
         gLastLatencyMs.load(),
-        static_cast<double>(gActiveInstances.load()),
+        static_cast<double>(gActiveInstances.load() > 0 ? gActiveInstances.load() : 0),
         static_cast<double>(gPacketsProcessed.load())
     };
     jdoubleArray arr = env->NewDoubleArray(6);
