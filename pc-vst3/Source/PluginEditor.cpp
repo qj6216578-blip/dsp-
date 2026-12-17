@@ -202,8 +202,6 @@ void RemoteJSFXEditor::reloadGfxEffect()
     gfxFx_.reset();
     gfxConfig_.reset();
     hasGfx_ = false;
-    gfxAudioHeavy_ = false;
-    gfxSlowStreak_ = 0;
     processor_.setGfxCaptureEnabled(false);
 
     if (scriptSource.isEmpty())
@@ -415,7 +413,12 @@ void RemoteJSFXEditor::timerCallback()
     // Focus-aware @gfx FPS throttling (30fps when focused/visible, ~10fps when unfocused)
     ++gfxTickCounter_;
     if (!isShowing())
+    {
+        processor_.setGfxCaptureEnabled(false);
         return;
+    }
+    if (hasGfx_)
+        processor_.setGfxCaptureEnabled(true);
     const bool isActiveWin = (juce::Process::isForegroundProcess());
     if (!isActiveWin && (gfxTickCounter_ % 3 != 0))
         return;
@@ -431,44 +434,30 @@ void RemoteJSFXEditor::timerCallback()
 
         int nSamples = 0;
         int nCh = 0;
-        if (!gfxAudioHeavy_)
+        // Never permanently stop the meter while open; only cap time spent per UI tick
+        const double tickStartMs = juce::Time::getMillisecondCounterHiRes();
+        int blocksFed = 0;
+        while (blocksFed < 4 && processor_.popGfxAudioBlock(gfxInterleaved_, nSamples, nCh))
         {
-            int blocksFed = 0;
-            while (blocksFed < 4 && processor_.popGfxAudioBlock(gfxInterleaved_, nSamples, nCh))
+            if (nSamples > 0 && nCh > 0)
             {
-                if (nSamples > 0 && nCh > 0)
+                gfxInL_.resize(static_cast<size_t>(nSamples));
+                gfxInR_.resize(static_cast<size_t>(nSamples));
+                gfxOutL_.resize(static_cast<size_t>(nSamples));
+                gfxOutR_.resize(static_cast<size_t>(nSamples));
+                for (int i = 0; i < nSamples; ++i)
                 {
-                    gfxInL_.resize(static_cast<size_t>(nSamples));
-                    gfxInR_.resize(static_cast<size_t>(nSamples));
-                    gfxOutL_.resize(static_cast<size_t>(nSamples));
-                    gfxOutR_.resize(static_cast<size_t>(nSamples));
-                    for (int i = 0; i < nSamples; ++i)
-                    {
-                        gfxInL_[static_cast<size_t>(i)] = gfxInterleaved_[static_cast<size_t>(i * nCh)];
-                        gfxInR_[static_cast<size_t>(i)] = (nCh > 1) ? gfxInterleaved_[static_cast<size_t>(i * nCh + 1)]
-                                                                     : gfxInL_[static_cast<size_t>(i)];
-                    }
-                    const float* ins[2] = { gfxInL_.data(), gfxInR_.data() };
-                    float* outs[2] = { gfxOutL_.data(), gfxOutR_.data() };
-                    const double t0 = juce::Time::getMillisecondCounterHiRes();
-                    ysfx_process_float(gfxFx_.get(), ins, outs, 2, 2, static_cast<uint32_t>(nSamples));
-                    const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - t0;
-                    if (elapsedMs > 18.0)
-                    {
-                        if (++gfxSlowStreak_ >= 8)
-                        {
-                            gfxAudioHeavy_ = true;
-                            processor_.setGfxCaptureEnabled(false);
-                            break;
-                        }
-                    }
-                    else
-                    {
-                        gfxSlowStreak_ = 0;
-                    }
+                    gfxInL_[static_cast<size_t>(i)] = gfxInterleaved_[static_cast<size_t>(i * nCh)];
+                    gfxInR_[static_cast<size_t>(i)] = (nCh > 1) ? gfxInterleaved_[static_cast<size_t>(i * nCh + 1)]
+                                                                 : gfxInL_[static_cast<size_t>(i)];
                 }
-                ++blocksFed;
+                const float* ins[2] = { gfxInL_.data(), gfxInR_.data() };
+                float* outs[2] = { gfxOutL_.data(), gfxOutR_.data() };
+                ysfx_process_float(gfxFx_.get(), ins, outs, 2, 2, static_cast<uint32_t>(nSamples));
             }
+            ++blocksFed;
+            if (juce::Time::getMillisecondCounterHiRes() - tickStartMs > 12.0)
+                break;
         }
 
         double scale = 1.0;

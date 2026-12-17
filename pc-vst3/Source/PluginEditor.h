@@ -69,8 +69,6 @@ private:
     ysfx_config_u gfxConfig_;
     ysfx_u gfxFx_;
     bool hasGfx_{ false };
-    bool gfxAudioHeavy_{ false };
-    int gfxSlowStreak_{ 0 };
     int gfxTickCounter_{ 0 };
     int targetGfxW_{ 640 };
     int targetGfxH_{ 180 };
