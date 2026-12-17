@@ -71,7 +71,7 @@ public:
         auto& dev = phones_[t.port];
         if (t.deviceId.isNotEmpty() && dev.deviceId != t.deviceId)
         {
-            dev.deviceId = t.deviceId.replaceCharacters("/\: *?"<>|", "__________");
+            dev.deviceId = t.deviceId.replaceCharacters("/\\: *?\"<>|", "__________");
             loadProfileLocked(dev);
         }
 
@@ -389,10 +389,8 @@ private:
     {
         auto f = getProfileFile(dev.deviceId);
         juce::String txt;
-        txt << "safeLoad=" << juce::String(dev.safeLoadCeiling, 2) << "
-"
-            << "safeThermal=" << juce::String(dev.safeThermalCeiling, 3) << "
-";
+        txt << "safeLoad=" << juce::String(dev.safeLoadCeiling, 2) << "\n"
+            << "safeThermal=" << juce::String(dev.safeThermalCeiling, 3) << "\n";
         f.replaceWithText(txt);
     }
 
