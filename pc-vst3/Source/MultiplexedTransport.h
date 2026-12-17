@@ -2,6 +2,7 @@
 #include <JuceHeader.h>
 #include "protocol.h"
 #include "AiCoordinator.h"
+#include "DiagnosticLog.h"
 #include <atomic>
 #include <cstring>
 #include <functional>
@@ -143,8 +144,12 @@ private:
 
     void setLastError(const char* tag)
     {
-        std::lock_guard<std::mutex> lock(errMutex_);
-        lastErrTag_ = tag;
+        {
+            std::lock_guard<std::mutex> lock(errMutex_);
+            lastErrTag_ = tag;
+        }
+        if (tag && tag[0])
+            RJ_LOG("CONN_ERR", juce::String(tag));
     }
 
     static void tuneSocket(juce::StreamingSocket& sock)
@@ -425,7 +430,8 @@ private:
                     tuneSocket(*cand);
                     sock_ = cand;
                     stopReader_.store(false);
-                    connectionEpoch_.fetch_add(1, std::memory_order_release);
+                    auto ep = connectionEpoch_.fetch_add(1, std::memory_order_release) + 1;
+                    RJ_LOG("CONN_OK", "epoch=" + juce::String(ep));
                     connected_.store(true);
                     lastHbMs = 0;
                     readerThread_ = std::thread([this, cand]() { readerLoop(cand); });

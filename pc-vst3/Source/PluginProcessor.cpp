@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "DiagnosticLog.h"
 #include <cmath>
 #include <csignal>
 #include <cstring>
@@ -59,6 +60,7 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
         },
         [this](bool ok) {
             scriptConfirmedOnPhone_.store(ok);
+            RJ_LOG("SCRIPT_ACK", "inst=" + juce::String(instanceId_) + " ok=" + juce::String(ok ? 1 : 0));
             if (!ok)
             {
                 scriptSyncedOnConn_.store(false);
@@ -705,7 +707,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     }
 
     const float targetMix = remoteReady ? 1.0f : 0.0f;
-    activeRouteAndroid_.store(remoteReady);
+    bool prevRoute = activeRouteAndroid_.exchange(remoteReady);
+    if (prevRoute != remoteReady)
+        RJ_LOG("ROUTE", "inst=" + juce::String(instanceId_) + (remoteReady ? " PC->Android" : " Android->PC") + " drops=" + juce::String(mux.getDropCount()));
 
     const float startMix = crossfadeMix_;
     const float endMix = (std::abs(targetMix - startMix) > 0.001f) ? targetMix : startMix;

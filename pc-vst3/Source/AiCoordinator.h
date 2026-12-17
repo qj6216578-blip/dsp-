@@ -1,5 +1,6 @@
 #pragma once
 #include <JuceHeader.h>
+#include "DiagnosticLog.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -142,6 +143,10 @@ public:
         dev.reclaimHoldUntilMs = nowMs + kHoldMs[std::min(dev.tripStreak - 1, 4)];
         dev.peakTracksBeforeTrip = 0;
         dev.peakLoadBeforeTrip = 0.0f;
+        RJ_LOG("AI_DROP_LEARN", "peakTracks=" + juce::String(dev.learnedMaxTracks)
+            + " safeLoad=" + juce::String(dev.safeLoadCeiling, 1)
+            + "% holdMs=" + juce::String(kHoldMs[std::min(dev.tripStreak - 1, 4)])
+            + " streak=" + juce::String(dev.tripStreak));
         saveProfileLocked(dev);
     }
 
@@ -225,11 +230,14 @@ public:
             const bool usbRelaxed  = (dev.ewmaRttMs < tr.blockBudgetMs * 0.48f);
             if (usbTooTight)
             {
+                if (dev.useDoubleMode)
+                    RJ_LOG("PREC", "64b->32b rtt=" + juce::String(dev.ewmaRttMs, 1) + "ms budget=" + juce::String(tr.blockBudgetMs, 1) + "ms");
                 dev.useDoubleMode = false;
                 dev.doubleCooldownUntilMs = snap.nowMs + 8000;
             }
             else if (!dev.useDoubleMode && snap.nowMs >= dev.doubleCooldownUntilMs && usbRelaxed)
             {
+                RJ_LOG("PREC", "32b->64b rtt=" + juce::String(dev.ewmaRttMs, 1) + "ms budget=" + juce::String(tr.blockBudgetMs, 1) + "ms");
                 dev.useDoubleMode = true;
             }
             d.useDoublePrecision = dev.useDoubleMode;
@@ -388,6 +396,11 @@ private:
                     dev.reclaimHoldUntilMs = nowMs + kShedHoldMs[std::min(dev.tripStreak - 1, 4)];
                     dev.lastShedMs = nowMs;
                     ++dev.totalSheds;
+                    RJ_LOG("AI_SHED", "inst=" + juce::String(victim->id)
+                        + " load=" + juce::String(dev.ewmaLoad, 1)
+                        + "% pred=" + juce::String(predictedLoad, 1)
+                        + "% onPhone=" + juce::String(curOnPhone)
+                        + " cap=" + juce::String(dev.learnedMaxTracks));
                 }
             }
             else if (!thermalDanger && !memDanger && nowMs - dev.lastReclaimMs >= 650)
@@ -421,6 +434,10 @@ private:
                     {
                         best->targetAndroid = true;
                         dev.lastReclaimMs = nowMs;
+                        RJ_LOG("AI_RECLAIM", "inst=" + juce::String(best->id)
+                            + " load=" + juce::String(dev.ewmaLoad, 1)
+                            + "% onPhone=" + juce::String(curOnPhone + 1)
+                            + " cap=" + juce::String(dev.learnedMaxTracks));
                     }
                 }
             }
