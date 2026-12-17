@@ -278,18 +278,36 @@ void workerLoop(bool isBig) {
     pinWorkerToPool(isBig);
     std::vector<uint8_t> respPayload;
     auto& myMutex = isBig ? gBigQMutex : gLittleQMutex;
-    auto& myCV = isBig ? gBigQCV : gLittleQCV;
-    auto& myQ = isBig ? gBigQueue : gLittleQueue;
+    auto& myCV    = isBig ? gBigQCV    : gLittleQCV;
+    auto& myQ     = isBig ? gBigQueue  : gLittleQueue;
+    auto& otMutex = isBig ? gLittleQMutex : gBigQMutex;
+    auto& otQ     = isBig ? gLittleQueue  : gBigQueue;
 
     while (gRunning.load()) {
         DspJob job;
+        bool gotJob = false;
         {
             std::unique_lock<std::mutex> lock(myMutex);
-            myCV.wait_for(lock, std::chrono::milliseconds(50), [&] { return !gRunning.load() || !myQ.empty(); });
+            if (!myQ.empty()) {
+                job = std::move(myQ.front());
+                myQ.pop_front();
+                gotJob = true;
+            }
+        }
+        if (!gotJob) {
+            // Work-stealing: little cores help drain heavy big-core backlog immediately
+            std::lock_guard<std::mutex> olock(otMutex);
+            if (!otQ.empty()) {
+                job = std::move(otQ.front());
+                otQ.pop_front();
+                gotJob = true;
+            }
+        }
+        if (!gotJob) {
+            std::unique_lock<std::mutex> lock(myMutex);
+            myCV.wait_for(lock, std::chrono::milliseconds(5), [&] { return !gRunning.load() || !myQ.empty(); });
             if (!gRunning.load()) break;
-            if (myQ.empty()) continue;
-            job = std::move(myQ.front());
-            myQ.pop_front();
+            continue;
         }
         if (job.inst && job.fd >= 0) {
             processJob(job, respPayload);
@@ -327,6 +345,9 @@ std::shared_ptr<InstanceState> getOrCreateInstance(uint32_t id) {
 void handleMuxConnection(int fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int bufSz = 1024 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSz, sizeof(bufSz));
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSz, sizeof(bufSz));
     gActiveClientFd.store(fd);
     gActiveClients.fetch_add(1);
 
@@ -425,8 +446,10 @@ void handleMuxConnection(int fd) {
 
             const bool heavy = (hdr.flags & remotejsfx::kFlagHeavyCore) != 0;
             if (heavy) {
-                { std::lock_guard<std::mutex> lock(gBigQMutex); gBigQueue.push_back(std::move(job)); }
+                size_t qLen = 0;
+                { std::lock_guard<std::mutex> lock(gBigQMutex); gBigQueue.push_back(std::move(job)); qLen = gBigQueue.size(); }
                 gBigQCV.notify_one();
+                if (qLen >= 1) gLittleQCV.notify_one();
             } else {
                 { std::lock_guard<std::mutex> lock(gLittleQMutex); gLittleQueue.push_back(std::move(job)); }
                 gLittleQCV.notify_one();

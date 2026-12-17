@@ -712,11 +712,16 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     const float step = (endMix - startMix) / static_cast<float>(juce::jmax(1, numSamples));
     const int dLen = juce::jmax(1, localDelayLen_);
 
+    const bool isCrossfading = (startMix != endMix);
     for (int i = 0; i < numSamples; ++i)
     {
-        const float mix = startMix + step * static_cast<float>(i);
-        const double gLocal = std::cos(mix * kPiHalf);
-        const double gRemote = std::sin(mix * kPiHalf);
+        double gLocal = 1.0, gRemote = 0.0;
+        if (isCrossfading)
+        {
+            const float mix = startMix + step * static_cast<float>(i);
+            gLocal = std::cos(mix * kPiHalf);
+            gRemote = std::sin(mix * kPiHalf);
+        }
         const int readPos = (localDelayWritePos_ + 1) % dLen;
         for (int ch = 0; ch < numOut; ++ch)
         {
@@ -727,9 +732,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             else
                 localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(localDelayWritePos_)] = remoteSample;
 
-            double out = (startMix == endMix)
-                ? (remoteReady ? remoteSample : localSample)
-                : (localSample * gLocal + remoteSample * gRemote);
+            double out = isCrossfading
+                ? (localSample * gLocal + remoteSample * gRemote)
+                : (remoteReady ? remoteSample : localSample);
             if (!std::isfinite(out)) out = 0.0;
             buffer.getWritePointer(ch)[i] = juce::jlimit(-2.0, 2.0, out);
         }

@@ -7,8 +7,14 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if !JUCE_WINDOWS
+#include <sys/socket.h>
+#include <netinet/tcp.h>
+#endif
 
 namespace remotejsfx {
 
@@ -56,16 +62,24 @@ public:
     bool sendPacket(MsgType type, uint16_t flags, uint32_t instanceId, const void* payload, uint32_t size)
     {
         if (!connected_.load()) return false;
-        PacketHeader hdr{};
-        hdr.magic = kMagic;
-        hdr.msg_type = static_cast<uint16_t>(type);
-        hdr.flags = flags;
-        hdr.instance_id = instanceId;
-        hdr.payload_len = size;
-        std::lock_guard<std::mutex> lock(writeMutex_);
-        if (!sock_ || !sock_->isConnected()) return false;
-        if (sock_->write(&hdr, sizeof(hdr)) != sizeof(hdr)) return false;
-        if (size > 0 && sock_->write(payload, static_cast<int>(size)) != static_cast<int>(size)) return false;
+        std::vector<uint8_t> pkt(sizeof(PacketHeader) + size);
+        auto* hdr = reinterpret_cast<PacketHeader*>(pkt.data());
+        hdr->magic = kMagic;
+        hdr->msg_type = static_cast<uint16_t>(type);
+        hdr->flags = flags;
+        hdr->instance_id = instanceId;
+        hdr->payload_len = size;
+        if (size > 0 && payload != nullptr)
+            std::memcpy(pkt.data() + sizeof(PacketHeader), payload, size);
+
+        {
+            std::lock_guard<std::mutex> lock(txMutex_);
+            if (txQueue_.size() < 4096)
+                txQueue_.push_back(std::move(pkt));
+            else
+                return false;
+        }
+        notify();
         return true;
     }
 
@@ -94,10 +108,14 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(txMutex_);
-            if (txQueue_.size() < 1024)
+            if (txQueue_.size() < 4096)
             {
                 txQueue_.push_back(std::move(pkt));
                 sendTimes_[(static_cast<uint64_t>(instanceId) << 32) | seqId] = juce::Time::getMillisecondCounterHiRes();
+            }
+            else
+            {
+                dropCount_.fetch_add(1, std::memory_order_relaxed);
             }
         }
         notify();
@@ -106,12 +124,29 @@ public:
 private:
     struct Client { AudioCallback onAudio; EventCallback onGoingOffline; ScriptAckCallback onScriptAck; };
 
-    MultiplexedTransport() : Thread("RemoteJSFXMux") {}
+    MultiplexedTransport() : Thread("RemoteJSFXMuxTx") {}
     ~MultiplexedTransport() override
     {
         signalThreadShouldExit();
+        stopReader_.store(true);
         notify();
-        stopThread(1000);
+        stopThread(1200);
+        if (readerThread_.joinable()) readerThread_.join();
+    }
+
+    static void tuneSocket(juce::StreamingSocket& sock)
+    {
+#if !JUCE_WINDOWS
+        auto fd = sock.getRawSocketHandle();
+        if (fd < 0) return;
+        int bufSz = 1024 * 1024; // 1 MB send/recv buffer for high-track-count bursts
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSz, sizeof(bufSz));
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSz, sizeof(bufSz));
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#else
+        juce::ignoreUnused(sock);
+#endif
     }
 
     void ensureAdbForward()
@@ -139,11 +174,33 @@ private:
             proc.waitForProcessToFinish(1500);
     }
 
+    bool writeAll(juce::StreamingSocket& sock, const void* src, int bytes)
+    {
+        int total = 0;
+        const auto* ptr = static_cast<const uint8_t*>(src);
+        int retries = 0;
+        while (total < bytes && !threadShouldExit())
+        {
+            int ready = sock.waitUntilReady(false, 250);
+            if (ready < 0) return false;
+            if (ready == 0)
+            {
+                if (++retries > 8) return false; // 2s completely stalled
+                continue;
+            }
+            retries = 0;
+            int n = sock.write(ptr + total, bytes - total);
+            if (n <= 0) return false;
+            total += n;
+        }
+        return total == bytes;
+    }
+
     bool readExact(juce::StreamingSocket& sock, void* dst, int bytes)
     {
         int total = 0;
         auto* ptr = static_cast<uint8_t*>(dst);
-        while (total < bytes && !threadShouldExit())
+        while (total < bytes && !stopReader_.load() && !threadShouldExit())
         {
             int ready = sock.waitUntilReady(true, 100);
             if (ready < 0) return false;
@@ -155,21 +212,30 @@ private:
         return total == bytes;
     }
 
-    void drainReaders(juce::StreamingSocket& sock, std::vector<uint8_t>& rxBuf)
+    void readerLoop(std::shared_ptr<juce::StreamingSocket> sock)
     {
-        while (sock.waitUntilReady(true, 0) > 0 && !threadShouldExit())
+        std::vector<uint8_t> rxBuf(131072);
+        while (!stopReader_.load() && !threadShouldExit() && connected_.load())
         {
-            PacketHeader hdr{};
-            if (!readExact(sock, &hdr, sizeof(hdr)) || hdr.magic != kMagic || hdr.payload_len > 2 * 1024 * 1024)
+            int ready = sock->waitUntilReady(true, 100);
+            if (ready < 0)
             {
                 connected_.store(false);
-                return;
+                break;
+            }
+            if (ready == 0) continue;
+
+            PacketHeader hdr{};
+            if (!readExact(*sock, &hdr, sizeof(hdr)) || hdr.magic != kMagic || hdr.payload_len > 4 * 1024 * 1024)
+            {
+                connected_.store(false);
+                break;
             }
             if (rxBuf.size() < hdr.payload_len) rxBuf.resize(hdr.payload_len);
-            if (hdr.payload_len > 0 && !readExact(sock, rxBuf.data(), static_cast<int>(hdr.payload_len)))
+            if (hdr.payload_len > 0 && !readExact(*sock, rxBuf.data(), static_cast<int>(hdr.payload_len)))
             {
                 connected_.store(false);
-                return;
+                break;
             }
 
             const auto type = static_cast<MsgType>(hdr.msg_type);
@@ -179,7 +245,7 @@ private:
                 std::lock_guard<std::mutex> lock(clientsMutex_);
                 for (auto& kv : clients_)
                     if (kv.second.onGoingOffline) kv.second.onGoingOffline();
-                return;
+                break;
             }
             if (type == MsgType::ScriptInfo)
             {
@@ -226,7 +292,7 @@ private:
                         rtt = static_cast<float>(juce::Time::getMillisecondCounterHiRes() - it->second);
                         sendTimes_.erase(it);
                     }
-                    if (sendTimes_.size() > 2048) sendTimes_.clear();
+                    if (sendTimes_.size() > 4096) sendTimes_.clear();
                 }
                 AudioCallback cb;
                 {
@@ -243,7 +309,6 @@ private:
 
     void run() override
     {
-        std::vector<uint8_t> rxBuf(131072);
         std::vector<std::vector<uint8_t>> localBatch;
         int64_t lastHbMs = 0;
 
@@ -252,19 +317,27 @@ private:
             if (!connected_.load() || !sock_ || !sock_->isConnected())
             {
                 connected_.store(false);
+                stopReader_.store(true);
+                if (readerThread_.joinable()) readerThread_.join();
+                if (sock_) { sock_->close(); sock_.reset(); }
+
                 {
-                    std::lock_guard<std::mutex> wlock(writeMutex_);
-                    if (sock_) { sock_->close(); sock_.reset(); }
+                    std::lock_guard<std::mutex> lock(txMutex_);
+                    txQueue_.clear();
+                    sendTimes_.clear();
                 }
+
                 ensureAdbForward();
-                auto cand = std::make_unique<juce::StreamingSocket>();
-                if (cand->connect("127.0.0.1", kDefaultPort, 150))
+                auto cand = std::make_shared<juce::StreamingSocket>();
+                if (cand->connect("127.0.0.1", kDefaultPort, 200))
                 {
-                    std::lock_guard<std::mutex> wlock(writeMutex_);
-                    sock_ = std::move(cand);
+                    tuneSocket(*cand);
+                    sock_ = cand;
+                    stopReader_.store(false);
                     connectionEpoch_.fetch_add(1, std::memory_order_release);
                     connected_.store(true);
                     lastHbMs = 0;
+                    readerThread_ = std::thread([this, cand]() { readerLoop(cand); });
                 }
                 else
                 {
@@ -277,18 +350,14 @@ private:
                 std::lock_guard<std::mutex> lock(txMutex_);
                 localBatch.swap(txQueue_);
             }
-            if (!localBatch.empty())
+            if (!localBatch.empty() && sock_)
             {
-                std::lock_guard<std::mutex> wlock(writeMutex_);
-                if (sock_ && sock_->isConnected())
+                for (const auto& pkt : localBatch)
                 {
-                    for (const auto& pkt : localBatch)
+                    if (!writeAll(*sock_, pkt.data(), static_cast<int>(pkt.size())))
                     {
-                        if (sock_->write(pkt.data(), static_cast<int>(pkt.size())) != static_cast<int>(pkt.size()))
-                        {
-                            connected_.store(false);
-                            break;
-                        }
+                        connected_.store(false);
+                        break;
                     }
                 }
                 localBatch.clear();
@@ -301,15 +370,17 @@ private:
                 sendPacket(MsgType::Heartbeat, 0, 0, nullptr, 0);
             }
 
-            if (connected_.load() && sock_)
-                drainReaders(*sock_, rxBuf);
-
             wait(2);
         }
+
+        stopReader_.store(true);
+        if (sock_) { sock_->close(); sock_.reset(); }
+        if (readerThread_.joinable()) readerThread_.join();
     }
 
-    std::mutex writeMutex_;
-    std::unique_ptr<juce::StreamingSocket> sock_;
+    std::shared_ptr<juce::StreamingSocket> sock_;
+    std::thread readerThread_;
+    std::atomic<bool> stopReader_{ false };
     std::atomic<bool> connected_{ false };
     std::atomic<uint32_t> connectionEpoch_{ 0 };
 
