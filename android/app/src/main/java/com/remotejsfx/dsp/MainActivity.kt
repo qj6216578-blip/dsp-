@@ -104,7 +104,8 @@ class MainActivity : AppCompatActivity() {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     try {
                         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-                        currentThermal = pm.getThermalHeadroom(3)
+                        val t = pm.getThermalHeadroom(3)
+                        currentThermal = if (t.isNaN() || t.isInfinite()) 0.0f else t
                     } catch (_: Throwable) {
                     }
                 }

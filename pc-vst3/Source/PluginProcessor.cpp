@@ -193,8 +193,23 @@ void RemoteJSFXProcessor::reloadLocalFx()
     }
 }
 
+static std::mutex gAdbMutex;
+static std::atomic<int64_t> gLastAdbCheckMs{ 0 };
+static std::atomic<int> gAdbDeviceCount{ 1 };
+
 void RemoteJSFXProcessor::ensureAdbForward()
 {
+    const int64_t nowMs = juce::Time::currentTimeMillis();
+    if (nowMs - gLastAdbCheckMs.load() < 2500)
+    {
+        const int count = juce::jmax(1, gAdbDeviceCount.load());
+        activePort_ = remotejsfx::kDefaultPort + static_cast<int>((instanceId_ - 1) % static_cast<uint32_t>(count));
+        return;
+    }
+    std::unique_lock<std::mutex> lock(gAdbMutex, std::try_to_lock);
+    if (!lock.owns_lock())
+        return;
+    gLastAdbCheckMs.store(juce::Time::currentTimeMillis());
     juce::String adbCmd;
 #if JUCE_MAC
     const juce::File candidates[] = {
@@ -256,6 +271,7 @@ void RemoteJSFXProcessor::ensureAdbForward()
                          "tcp:" + juce::String(remotejsfx::kDefaultPort) }))
             proc.waitForProcessToFinish(1500);
     }
+    gAdbDeviceCount.store(serials.size());
     activePort_ = remotejsfx::kDefaultPort + static_cast<int>((instanceId_ - 1) % static_cast<uint32_t>(serials.size()));
 }
 
@@ -1121,9 +1137,12 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         for (int ch = 0; ch < numOut; ++ch)
         {
             double localSample = localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(readPos)];
+            double remoteSample = remoteReady ? remoteOutD_[static_cast<size_t>(ch * numSamples + i)] : localSample;
             if (needLocal)
                 localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(localDelayWritePos_)] = localOutD_[static_cast<size_t>(ch)][static_cast<size_t>(i)];
-            double remoteSample = remoteReady ? remoteOutD_[static_cast<size_t>(ch * numSamples + i)] : localSample;
+            else
+                // Keep shadow buffer fresh with live processed audio so transient 1-block misses never dip to silence
+                localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(localDelayWritePos_)] = remoteSample;
             double out = localSample * (1.0 - mix) + remoteSample * mix;
             if (!std::isfinite(out)) out = 0.0;
             buffer.getWritePointer(ch)[i] = juce::jlimit(-2.0, 2.0, out);

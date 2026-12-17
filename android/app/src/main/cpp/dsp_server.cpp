@@ -38,6 +38,9 @@ std::atomic<double>   gCpuLoadPct{ 0.0 };
 std::atomic<double>   gJitterMs{ 0.0 };
 std::atomic<double>   gLastLatencyMs{ 0.0 };
 std::atomic<uint64_t> gPacketsProcessed{ 0 };
+std::atomic<double>   gWindowProcMsSum{ 0.0 };
+std::atomic<double>   gLastBudgetMs{ 42.67 };
+std::atomic<int64_t>  gWindowStartMs{ 0 };
 
 std::atomic<float>    gThermalHeadroom{ 0.0f };
 std::atomic<int>      gMemPressure{ 0 };
@@ -72,7 +75,7 @@ void detectCpuTopology() {
         }
     }
     if (freqs.empty()) return;
-    long threshold = static_cast<long>(maxFreq * 0.85);
+    long threshold = static_cast<long>(maxFreq * 0.95);
     for (const auto& p : freqs) {
         if (p.second >= threshold) gBigCores.push_back(p.first);
         else gLittleCores.push_back(p.first);
@@ -300,10 +303,26 @@ void handleClient(int fd) {
             auto t1 = std::chrono::steady_clock::now();
             double procMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
             double budgetMs = (static_cast<double>(n) / inst.sampleRate) * 1000.0;
-            double loadPct = (budgetMs > 0.0) ? (procMs / budgetMs) * 100.0 : 0.0;
+            // Aggregate total DSP time across all concurrent tracks in a 250ms rolling window
+            // divided by (windowElapsed * totalCores) for true whole-phone CPU utilization
+            double curSum = gWindowProcMsSum.load(std::memory_order_relaxed);
+            while (!gWindowProcMsSum.compare_exchange_weak(curSum, curSum + procMs, std::memory_order_relaxed)) {}
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1.time_since_epoch()).count();
+            int64_t winStart = gWindowStartMs.load(std::memory_order_relaxed);
+            if (winStart == 0) {
+                gWindowStartMs.store(nowMs, std::memory_order_relaxed);
+            } else if (nowMs - winStart >= 250) {
+                if (gWindowStartMs.compare_exchange_strong(winStart, nowMs)) {
+                    double elapsedMs = static_cast<double>(nowMs - winStart);
+                    double totalMs = gWindowProcMsSum.exchange(0.0);
+                    int numCores = std::max(1, static_cast<int>(gBigCores.size() + gLittleCores.size()));
+                    double aggLoad = std::clamp((totalMs / (elapsedMs * numCores)) * 100.0, 0.0, 100.0);
+                    double prevLoad = gCpuLoadPct.load();
+                    gCpuLoadPct.store(prevLoad * 0.70 + aggLoad * 0.30);
+                }
+            }
+            if (budgetMs > 0.0) gLastBudgetMs.store(budgetMs, std::memory_order_relaxed);
 
-            double prevLoad = gCpuLoadPct.load();
-            gCpuLoadPct.store(prevLoad * 0.94 + loadPct * 0.06);
             double prevMs = gLastLatencyMs.load();
             gLastLatencyMs.store(prevMs * 0.9 + procMs * 0.1);
             double jit = std::abs(procMs - prevMs);
