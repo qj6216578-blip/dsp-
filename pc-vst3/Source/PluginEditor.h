@@ -56,7 +56,9 @@ private:
 
     RemoteJSFXProcessor& processor_;
     juce::TextButton loadButton_{ "Load .jsfx" };
+    juce::ToggleButton lockButton_{ "Export Lock" };
     juce::Label statusLabel_;
+    juce::Label warningLabel_;
 
     juce::Viewport paramViewport_;
     juce::Component paramContainer_;
@@ -68,6 +70,8 @@ private:
     ysfx_u gfxFx_;
     bool hasGfx_{ false };
     bool gfxAudioHeavy_{ false };
+    int gfxSlowStreak_{ 0 };
+    int gfxTickCounter_{ 0 };
     int targetGfxW_{ 640 };
     int targetGfxH_{ 180 };
 

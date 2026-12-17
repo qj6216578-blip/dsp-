@@ -1,5 +1,9 @@
 package com.remotejsfx.dsp
 
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
+import android.content.ComponentCallbacks2
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -7,6 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -20,18 +25,33 @@ class MainActivity : AppCompatActivity() {
         init {
             System.loadLibrary("remotejsfx_dsp")
         }
+        private const val PREFS_NAME = "remotejsfx_blackbox"
+        private const val KEY_CLEAN_EXIT = "clean_exit"
     }
 
     external fun getDspStats(): DoubleArray
+    external fun updateSystemTelemetry(
+        thermalHeadroom: Float,
+        memPressure: Int,
+        prevCrash: Int,
+        exitReason: Int,
+        deviceId: String
+    )
 
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var statusView: TextView
     private lateinit var statsView: TextView
+    private var memPressureLevel = 0
+    private var prevCrashDetected = 0
+    private var lastExitReasonCode = 0
+    private var thermalTick = 0
+    private var currentThermal = 0.0f
+    private var sustainedActive = false
 
     private val pollRunnable = object : Runnable {
         override fun run() {
             val stats = getDspStats()
-            if (stats.size >= 6) {
+            if (stats.size >= 9) {
                 val running = stats[0] > 0.5
                 val connected = stats[1] > 0.5
                 val cpuLoad = stats[2]
@@ -39,11 +59,19 @@ class MainActivity : AppCompatActivity() {
                 val latencyMs = stats[3]
                 val instances = stats[4].toInt()
                 val packets = stats[5].toLong()
+                val bigCores = stats[6].toInt()
+                val littleCores = stats[7].toInt()
+                val wantSustained = stats[8] > 0.5
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && wantSustained != sustainedActive) {
+                    sustainedActive = wantSustained
+                    window.setSustainedPerformanceMode(sustainedActive)
+                }
 
                 statusView.text = when {
                     !running -> "状态：服务未启动"
-                    connected -> "状态：已连接电脑 (USB 19876)"
-                    else -> "状态：等待电脑连接 (adb forward tcp:19876 tcp:19876)"
+                    connected -> "状态：已连接电脑 (v3 AI 调度)"
+                    else -> "状态：等待电脑连接 (USB 19876)"
                 }
                 statusView.setTextColor(
                     when {
@@ -58,17 +86,81 @@ class MainActivity : AppCompatActivity() {
                     "DSP 平均占用:  %.1f %%\n" +
                     "剩余可用算力:  %.1f %%\n" +
                     "单块处理耗时:  %.2f ms\n" +
+                    "大核 / 小核:   %d 大 / %d 小\n" +
+                    "热量余量指数:  %.2f\n" +
+                    "持续性能模式:  %s\n" +
                     "活跃 JSFX 数:  %d\n" +
                     "已处理音频块:  %d",
-                    cpuLoad, headroom, latencyMs, instances, packets
+                    cpuLoad, headroom, latencyMs,
+                    bigCores, littleCores, currentThermal,
+                    if (sustainedActive) "已开启" else "待机",
+                    instances, packets
                 )
             }
-            handler.postDelayed(this, 450)
+
+            // Poll thermal headroom every ~3s (very low overhead)
+            if (++thermalTick >= 6) {
+                thermalTick = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    try {
+                        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                        currentThermal = pm.getThermalHeadroom(3)
+                    } catch (_: Throwable) {
+                    }
+                }
+                updateSystemTelemetry(
+                    currentThermal,
+                    memPressureLevel,
+                    prevCrashDetected,
+                    lastExitReasonCode,
+                    Build.MODEL ?: "Android"
+                )
+            }
+
+            handler.postDelayed(this, 500)
         }
+    }
+
+    private fun checkBlackBoxExitInfo() {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val wasClean = prefs.getBoolean(KEY_CLEAN_EXIT, true)
+        prefs.edit().putBoolean(KEY_CLEAN_EXIT, false).apply()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                val list = am.getHistoricalProcessExitReasons(packageName, 0, 1)
+                if (list.isNotEmpty()) {
+                    val info = list[0]
+                    lastExitReasonCode = info.reason
+                    if (info.reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
+                        info.reason == ApplicationExitInfo.REASON_CRASH ||
+                        info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE
+                    ) {
+                        prevCrashDetected = 1
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        } else if (!wasClean) {
+            prevCrashDetected = 1
+        }
+        updateSystemTelemetry(currentThermal, memPressureLevel, prevCrashDetected, lastExitReasonCode, Build.MODEL ?: "Android")
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        memPressureLevel = when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> 2
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> 1
+            else -> 0
+        }
+        updateSystemTelemetry(currentThermal, memPressureLevel, prevCrashDetected, lastExitReasonCode, Build.MODEL ?: "Android")
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        checkBlackBoxExitInfo()
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -77,7 +169,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "RemoteJSFX 外部 DSP 处理器"
+            text = "RemoteJSFX v3 外部 DSP 处理器"
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -92,8 +184,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         statsView = TextView(this).apply {
-            text = "DSP 平均占用:  0.0 %\n剩余可用算力:  100.0 %\n单块处理耗时:  0.00 ms\n活跃 JSFX 数:  0\n已处理音频块:  0"
-            textSize = 17f
+            text = "等待服务启动..."
+            textSize = 16f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#E0E6ED"))
             setBackgroundColor(Color.parseColor("#1E232B"))
@@ -120,6 +212,7 @@ class MainActivity : AppCompatActivity() {
         val stopBtn = Button(this).apply {
             text = "停止服务"
             setOnClickListener {
+                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
                 stopService(Intent(this@MainActivity, DspForegroundService::class.java))
             }
         }
@@ -142,5 +235,10 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         handler.removeCallbacks(pollRunnable)
+    }
+
+    override fun onDestroy() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
+        super.onDestroy()
     }
 }

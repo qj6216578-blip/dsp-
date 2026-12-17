@@ -28,7 +28,7 @@ class DspForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("RemoteJSFX DSP Running")
+            .setContentTitle("RemoteJSFX v3 DSP Running")
             .setContentText("Listening on USB port 19876")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)

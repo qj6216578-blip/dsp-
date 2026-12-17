@@ -1,253 +1,437 @@
 #include <jni.h>
 #include <android/log.h>
-#include <sys/socket.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sched.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
-#include "ysfx.h"
 #include "protocol.h"
+#include "ysfx.h"
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX", __VA_ARGS__)
+#define LOG_TAG "RemoteJSFX"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
-static std::atomic<bool> gRunning{ false };
-static std::atomic<int> gActiveClients{ 0 };
-static std::atomic<double> gCpuLoadPct{ 0.0 };
-static std::atomic<double> gLastLatencyMs{ 0.0 };
-static std::atomic<int> gActiveInstances{ 0 };
-static std::atomic<uint64_t> gPacketsProcessed{ 0 };
-static std::string gCacheDir;
-static int gListenFd = -1;
+namespace {
 
-struct JsfxDeleter {
-    void operator()(ysfx_t* p) const { if (p) ysfx_free(p); }
-};
-struct ConfigDeleter {
-    void operator()(ysfx_config_t* p) const { if (p) ysfx_config_free(p); }
-};
+std::atomic<bool>     gRunning{ false };
+std::atomic<int>      gListenFd{ -1 };
+std::atomic<int>      gActiveClients{ 0 };
+std::atomic<int>      gActiveInstances{ 0 };
+std::atomic<double>   gCpuLoadPct{ 0.0 };
+std::atomic<double>   gJitterMs{ 0.0 };
+std::atomic<double>   gLastLatencyMs{ 0.0 };
+std::atomic<uint64_t> gPacketsProcessed{ 0 };
+
+std::atomic<float>    gThermalHeadroom{ 0.0f };
+std::atomic<int>      gMemPressure{ 0 };
+std::atomic<int>      gPrevCrashFlag{ 0 };
+std::atomic<int>      gLastExitReason{ 0 };
+std::atomic<int>      gWantSustainedPerf{ 0 };
+std::atomic<int>      gWantAdpf{ 0 };
+
+std::mutex            gClientsMutex;
+std::vector<int>      gClientFds;
+std::string           gCacheDir;
+std::string           gDeviceId = "AndroidDevice";
+
+std::vector<int>      gBigCores;
+std::vector<int>      gLittleCores;
+
+void detectCpuTopology() {
+    gBigCores.clear();
+    gLittleCores.clear();
+    std::vector<std::pair<int, long>> freqs;
+    long maxFreq = 0;
+    for (int cpu = 0; cpu < 16; ++cpu) {
+        char path[128];
+        std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+        std::ifstream f(path);
+        if (!f.is_open()) continue;
+        long khz = 0;
+        f >> khz;
+        if (khz > 0) {
+            freqs.emplace_back(cpu, khz);
+            if (khz > maxFreq) maxFreq = khz;
+        }
+    }
+    if (freqs.empty()) return;
+    long threshold = static_cast<long>(maxFreq * 0.85);
+    for (const auto& p : freqs) {
+        if (p.second >= threshold) gBigCores.push_back(p.first);
+        else gLittleCores.push_back(p.first);
+    }
+    if (gLittleCores.empty()) gLittleCores = gBigCores;
+    LOGI("CPU topology: %zu big cores, %zu little cores (max %ld kHz)", gBigCores.size(), gLittleCores.size(), maxFreq);
+}
+
+void applyThreadAffinity(uint8_t coreClass) {
+    setpriority(PRIO_PROCESS, 0, -16); // URGENT_AUDIO equivalent
+    const auto* pool = &gBigCores;
+    if (coreClass == 2 && !gLittleCores.empty())
+        pool = &gLittleCores;
+    if (pool->empty()) return;
+
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c : *pool) CPU_SET(c, &set);
+    sched_setaffinity(0, sizeof(set), &set);
+}
+
+void ensureDirRecursive(const std::string& path) {
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if (path[i] == '/' && cur.size() > 1) {
+            mkdir(cur.c_str(), 0755);
+        }
+    }
+    mkdir(path.c_str(), 0755);
+}
+
+bool readAll(int fd, void* dst, size_t n) {
+    size_t got = 0;
+    auto* p = static_cast<uint8_t*>(dst);
+    while (got < n) {
+        ssize_t r = recv(fd, p + got, n - got, 0);
+        if (r <= 0) return false;
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool writeAll(int fd, const void* src, size_t n) {
+    size_t sent = 0;
+    const auto* p = static_cast<const uint8_t*>(src);
+    while (sent < n) {
+        ssize_t r = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
+        if (r <= 0) return false;
+        sent += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool sendPacket(int fd, remotejsfx::MsgType type, uint16_t flags, uint32_t instanceId, const void* data, uint32_t len) {
+    remotejsfx::PacketHeader hdr{};
+    hdr.magic = remotejsfx::kMagic;
+    hdr.msg_type = static_cast<uint16_t>(type);
+    hdr.flags = flags;
+    hdr.instance_id = instanceId;
+    hdr.payload_len = len;
+    if (!writeAll(fd, &hdr, sizeof(hdr))) return false;
+    if (len > 0 && !writeAll(fd, data, len)) return false;
+    return true;
+}
 
 struct InstanceState {
-    std::unique_ptr<ysfx_config_t, ConfigDeleter> config;
-    std::unique_ptr<ysfx_t, JsfxDeleter> fx;
+    ysfx_config_u config;
+    ysfx_u fx;
     double sampleRate = 48000.0;
     uint32_t blockSize = 2048;
-    std::vector<float> inL, inR, outL, outR;
+    uint8_t currentCoreClass = 1;
+    std::vector<float> inF[4], outF[2];
+    std::vector<double> inD[4], outD[2];
 };
 
-static bool readExact(int fd, void* dst, size_t len) {
-    size_t total = 0;
-    auto* p = static_cast<uint8_t*>(dst);
-    while (total < len) {
-        ssize_t n = recv(fd, p + total, len - total, 0);
-        if (n <= 0) return false;
-        total += static_cast<size_t>(n);
+void handleClient(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    {
+        std::lock_guard<std::mutex> lock(gClientsMutex);
+        gClientFds.push_back(fd);
     }
-    return true;
-}
-
-static bool writeExact(int fd, const void* src, size_t len) {
-    size_t total = 0;
-    const auto* p = static_cast<const uint8_t*>(src);
-    while (total < len) {
-        ssize_t n = send(fd, p + total, len - total, 0);
-        if (n <= 0) return false;
-        total += static_cast<size_t>(n);
-    }
-    return true;
-}
-
-static void handleClient(int clientFd) {
-    int flag = 1;
-    setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
-
     gActiveClients.fetch_add(1);
-    std::unordered_map<uint32_t, InstanceState> instances;
+    applyThreadAffinity(1); // Start on performance cores
+
+    InstanceState inst;
+    std::vector<uint8_t> payload;
+    std::vector<uint8_t> respPayload;
 
     while (gRunning.load()) {
         remotejsfx::PacketHeader hdr{};
-        if (!readExact(clientFd, &hdr, sizeof(hdr))) break;
+        if (!readAll(fd, &hdr, sizeof(hdr))) break;
         if (hdr.magic != remotejsfx::kMagic) break;
 
-        std::vector<uint8_t> payload(hdr.payload_len);
-        if (hdr.payload_len > 0 && !readExact(clientFd, payload.data(), hdr.payload_len)) break;
+        if (hdr.payload_len > 16 * 1024 * 1024) break;
+        payload.resize(hdr.payload_len);
+        if (hdr.payload_len > 0 && !readAll(fd, payload.data(), hdr.payload_len)) break;
 
         auto type = static_cast<remotejsfx::MsgType>(hdr.msg_type);
-        bool isNew = (instances.find(hdr.instance_id) == instances.end());
-        auto& inst = instances[hdr.instance_id];
-        if (isNew) {
-            gActiveInstances.fetch_add(1);
-        }
-
-        if (type == remotejsfx::MsgType::LoadScript && payload.size() >= sizeof(remotejsfx::LoadScriptPayloadHeader)) {
-            auto* lhdr = reinterpret_cast<const remotejsfx::LoadScriptPayloadHeader*>(payload.data());
-            std::string source(reinterpret_cast<const char*>(payload.data() + sizeof(*lhdr)),
-                               payload.size() - sizeof(*lhdr));
-
-            std::string tmpPath = gCacheDir + "/script_" + std::to_string(hdr.instance_id) + ".jsfx";
-            if (FILE* f = std::fopen(tmpPath.c_str(), "wb")) {
-                std::fwrite(source.data(), 1, source.size(), f);
-                std::fclose(f);
+        if (type == remotejsfx::MsgType::LoadDepFile && payload.size() >= sizeof(remotejsfx::LoadDepFileHeader)) {
+            auto* dh = reinterpret_cast<const remotejsfx::LoadDepFileHeader*>(payload.data());
+            if (sizeof(*dh) + dh->rel_path_len + dh->data_len <= payload.size()) {
+                std::string rel(reinterpret_cast<const char*>(payload.data() + sizeof(*dh)), dh->rel_path_len);
+                std::string fullPath = gCacheDir + "/jsfx_cache/" + rel;
+                auto slash = fullPath.find_last_of('/');
+                if (slash != std::string::npos)
+                    ensureDirRecursive(fullPath.substr(0, slash));
+                std::ofstream out(fullPath, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(payload.data() + sizeof(*dh) + dh->rel_path_len), dh->data_len);
             }
-
-            inst.config.reset(ysfx_config_new());
-            inst.fx.reset(ysfx_new(inst.config.get()));
-            inst.sampleRate = lhdr->sample_rate > 0 ? lhdr->sample_rate : 48000.0;
+        } else if (type == remotejsfx::MsgType::LoadScript && payload.size() >= sizeof(remotejsfx::LoadScriptPayloadHeader)) {
+            auto* lhdr = reinterpret_cast<const remotejsfx::LoadScriptPayloadHeader*>(payload.data());
+            inst.sampleRate = lhdr->sample_rate > 0.0 ? lhdr->sample_rate : 48000.0;
             inst.blockSize = lhdr->block_size > 0 ? lhdr->block_size : 2048;
 
+            std::string cacheRoot = gCacheDir + "/jsfx_cache";
+            ensureDirRecursive(cacheRoot);
+            std::string scriptPath = cacheRoot + "/inst_" + std::to_string(hdr.instance_id) + ".jsfx";
+            std::ofstream out(scriptPath, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(payload.data() + sizeof(*lhdr)), payload.size() - sizeof(*lhdr));
+            out.close();
+
+            bool hadFx = (inst.fx != nullptr);
+            inst.config.reset(ysfx_config_new());
+            ysfx_register_builtin_audio_formats(inst.config.get());
+            ysfx_guess_file_roots(inst.config.get(), scriptPath.c_str());
+
+            inst.fx.reset(ysfx_new(inst.config.get()));
             ysfx_set_sample_rate(inst.fx.get(), inst.sampleRate);
             ysfx_set_block_size(inst.fx.get(), inst.blockSize);
-
-            if (ysfx_load_file(inst.fx.get(), tmpPath.c_str(), 0)) {
-                ysfx_compile(inst.fx.get(), ysfx_compile_no_gfx);
+            if (ysfx_load_file(inst.fx.get(), scriptPath.c_str(), 0) &&
+                ysfx_compile(inst.fx.get(), ysfx_compile_no_gfx | ysfx_compile_no_serialize)) {
                 ysfx_init(inst.fx.get());
+                if (!hadFx) gActiveInstances.fetch_add(1);
+            } else {
+                inst.fx.reset();
+                if (hadFx) gActiveInstances.fetch_sub(1);
             }
         } else if (type == remotejsfx::MsgType::SetParam && payload.size() >= sizeof(remotejsfx::SetParamPayload)) {
             if (inst.fx) {
                 auto* p = reinterpret_cast<const remotejsfx::SetParamPayload*>(payload.data());
                 ysfx_slider_set_value(inst.fx.get(), p->slider_index, p->value);
             }
+        } else if (type == remotejsfx::MsgType::Heartbeat) {
+            remotejsfx::HeartbeatResPayload hb{};
+            hb.cpu_load_pct = static_cast<float>(gCpuLoadPct.load());
+            hb.jitter_ms = static_cast<float>(gJitterMs.load());
+            hb.thermal_headroom = gThermalHeadroom.load();
+            hb.big_cores = static_cast<uint8_t>(gBigCores.size());
+            hb.little_cores = static_cast<uint8_t>(gLittleCores.size());
+            hb.mem_pressure = static_cast<uint8_t>(gMemPressure.load());
+            hb.crash_flag = static_cast<uint8_t>(gPrevCrashFlag.load());
+            hb.last_exit_reason = static_cast<uint32_t>(gLastExitReason.load());
+            std::strncpy(hb.device_id, gDeviceId.c_str(), sizeof(hb.device_id) - 1);
+            sendPacket(fd, remotejsfx::MsgType::HeartbeatRes, 0, hdr.instance_id, &hb, sizeof(hb));
+        } else if (type == remotejsfx::MsgType::ControlHint && payload.size() >= sizeof(remotejsfx::ControlHintPayload)) {
+            auto* h = reinterpret_cast<const remotejsfx::ControlHintPayload*>(payload.data());
+            gWantAdpf.store(h->adpf_enabled ? 1 : 0);
+            gWantSustainedPerf.store(h->sustained_perf ? 1 : 0);
+            if (h->core_class != inst.currentCoreClass) {
+                inst.currentCoreClass = h->core_class;
+                applyThreadAffinity(h->core_class);
+            }
         } else if (type == remotejsfx::MsgType::AudioReq && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
             auto t0 = std::chrono::steady_clock::now();
-
             auto* ahdr = reinterpret_cast<const remotejsfx::AudioPayloadHeader*>(payload.data());
             uint32_t n = ahdr->num_samples;
-            uint16_t ch = ahdr->num_channels;
-            const float* inInterleaved = reinterpret_cast<const float*>(payload.data() + sizeof(*ahdr));
+            uint16_t ch = std::min<uint16_t>(ahdr->num_channels, 4);
+            const bool isDouble = (hdr.flags & remotejsfx::kFlagDoublePrecision) != 0;
 
-            inst.inL.resize(n);
-            inst.inR.resize(n);
-            inst.outL.resize(n);
-            inst.outR.resize(n);
-
-            for (uint32_t i = 0; i < n; ++i) {
-                inst.inL[i] = inInterleaved[i * ch];
-                inst.inR[i] = (ch > 1) ? inInterleaved[i * ch + 1] : inst.inL[i];
-            }
-
-            if (inst.fx) {
-                const float* ins[2] = { inst.inL.data(), inst.inR.data() };
-                float* outs[2] = { inst.outL.data(), inst.outR.data() };
-                ysfx_process_float(inst.fx.get(), ins, outs, 2, 2, n);
+            if (isDouble) {
+                const double* inPtr = reinterpret_cast<const double*>(payload.data() + sizeof(*ahdr));
+                for (int c = 0; c < 4; ++c) inst.inD[c].resize(n);
+                for (int c = 0; c < 2; ++c) inst.outD[c].resize(n);
+                for (uint32_t i = 0; i < n; ++i) {
+                    for (uint16_t c = 0; c < ch; ++c) inst.inD[c][i] = inPtr[i * ch + c];
+                    for (uint16_t c = ch; c < 4; ++c) inst.inD[c][i] = inst.inD[c % ch][i];
+                }
+                if (inst.fx) {
+                    const double* ins[4] = { inst.inD[0].data(), inst.inD[1].data(), inst.inD[2].data(), inst.inD[3].data() };
+                    double* outs[2] = { inst.outD[0].data(), inst.outD[1].data() };
+                    ysfx_process_double(inst.fx.get(), ins, outs, ch, 2, n);
+                } else {
+                    inst.outD[0] = inst.inD[0];
+                    inst.outD[1] = inst.inD[1];
+                }
+                respPayload.resize(sizeof(remotejsfx::AudioPayloadHeader) + n * 2 * sizeof(double));
+                auto* rhdr = reinterpret_cast<remotejsfx::AudioPayloadHeader*>(respPayload.data());
+                *rhdr = *ahdr;
+                rhdr->num_channels = 2;
+                double* outPtr = reinterpret_cast<double*>(respPayload.data() + sizeof(*rhdr));
+                for (uint32_t i = 0; i < n; ++i) {
+                    outPtr[i * 2] = inst.outD[0][i];
+                    outPtr[i * 2 + 1] = inst.outD[1][i];
+                }
             } else {
-                inst.outL = inst.inL;
-                inst.outR = inst.inR;
+                const float* inPtr = reinterpret_cast<const float*>(payload.data() + sizeof(*ahdr));
+                for (int c = 0; c < 4; ++c) inst.inF[c].resize(n);
+                for (int c = 0; c < 2; ++c) inst.outF[c].resize(n);
+                for (uint32_t i = 0; i < n; ++i) {
+                    for (uint16_t c = 0; c < ch; ++c) inst.inF[c][i] = inPtr[i * ch + c];
+                    for (uint16_t c = ch; c < 4; ++c) inst.inF[c][i] = inst.inF[c % ch][i];
+                }
+                if (inst.fx) {
+                    const float* ins[4] = { inst.inF[0].data(), inst.inF[1].data(), inst.inF[2].data(), inst.inF[3].data() };
+                    float* outs[2] = { inst.outF[0].data(), inst.outF[1].data() };
+                    ysfx_process_float(inst.fx.get(), ins, outs, ch, 2, n);
+                } else {
+                    inst.outF[0] = inst.inF[0];
+                    inst.outF[1] = inst.inF[1];
+                }
+                respPayload.resize(sizeof(remotejsfx::AudioPayloadHeader) + n * 2 * sizeof(float));
+                auto* rhdr = reinterpret_cast<remotejsfx::AudioPayloadHeader*>(respPayload.data());
+                *rhdr = *ahdr;
+                rhdr->num_channels = 2;
+                float* outPtr = reinterpret_cast<float*>(respPayload.data() + sizeof(*rhdr));
+                for (uint32_t i = 0; i < n; ++i) {
+                    outPtr[i * 2] = inst.outF[0][i];
+                    outPtr[i * 2 + 1] = inst.outF[1][i];
+                }
             }
 
             auto t1 = std::chrono::steady_clock::now();
-            double procUs = std::chrono::duration<double, std::micro>(t1 - t0).count();
-            double blockBudgetUs = (static_cast<double>(n) / inst.sampleRate) * 1e6;
-            double loadPct = (blockBudgetUs > 0.0) ? (procUs / blockBudgetUs) * 100.0 : 0.0;
+            double procMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            double budgetMs = (static_cast<double>(n) / inst.sampleRate) * 1000.0;
+            double loadPct = (budgetMs > 0.0) ? (procMs / budgetMs) * 100.0 : 0.0;
 
             double prevLoad = gCpuLoadPct.load();
-            gCpuLoadPct.store(prevLoad * 0.95 + loadPct * 0.05);
+            gCpuLoadPct.store(prevLoad * 0.94 + loadPct * 0.06);
             double prevMs = gLastLatencyMs.load();
-            gLastLatencyMs.store(prevMs * 0.9 + (procUs / 1000.0) * 0.1);
+            gLastLatencyMs.store(prevMs * 0.9 + procMs * 0.1);
+            double jit = std::abs(procMs - prevMs);
+            gJitterMs.store(gJitterMs.load() * 0.85 + jit * 0.15);
             gPacketsProcessed.fetch_add(1);
 
-            std::vector<uint8_t> respPayload(sizeof(remotejsfx::AudioPayloadHeader) + n * ch * sizeof(float));
-            auto* rhdr = reinterpret_cast<remotejsfx::AudioPayloadHeader*>(respPayload.data());
-            *rhdr = *ahdr;
-            float* outInterleaved = reinterpret_cast<float*>(respPayload.data() + sizeof(*rhdr));
-            for (uint32_t i = 0; i < n; ++i) {
-                outInterleaved[i * ch] = inst.outL[i];
-                if (ch > 1) outInterleaved[i * ch + 1] = inst.outR[i];
-            }
-
-            remotejsfx::PacketHeader respPkt{};
-            respPkt.magic = remotejsfx::kMagic;
-            respPkt.msg_type = static_cast<uint16_t>(remotejsfx::MsgType::AudioRes);
-            respPkt.instance_id = hdr.instance_id;
-            respPkt.payload_len = static_cast<uint32_t>(respPayload.size());
-
-            if (!writeExact(clientFd, &respPkt, sizeof(respPkt)) ||
-                !writeExact(clientFd, respPayload.data(), respPayload.size())) {
+            uint16_t rflags = isDouble ? remotejsfx::kFlagDoublePrecision : 0;
+            if (!sendPacket(fd, remotejsfx::MsgType::AudioRes, rflags, hdr.instance_id,
+                            respPayload.data(), static_cast<uint32_t>(respPayload.size()))) {
                 break;
             }
         } else if (type == remotejsfx::MsgType::Unload) {
-            instances.erase(hdr.instance_id);
-            gActiveInstances.fetch_sub(1);
+            if (inst.fx) {
+                inst.fx.reset();
+                gActiveInstances.fetch_sub(1);
+            }
         }
     }
 
-    int erased = static_cast<int>(instances.size());
-    if (erased > 0) {
-        gActiveInstances.fetch_sub(erased);
+    if (inst.fx) {
+        inst.fx.reset();
+        gActiveInstances.fetch_sub(1);
     }
-    int rem = gActiveClients.fetch_sub(1) - 1;
-    if (rem <= 0) {
-        gCpuLoadPct.store(0.0);
-        gLastLatencyMs.store(0.0);
+    {
+        std::lock_guard<std::mutex> lock(gClientsMutex);
+        gClientFds.erase(std::remove(gClientFds.begin(), gClientFds.end(), fd), gClientFds.end());
     }
-    close(clientFd);
+    close(fd);
+    gActiveClients.fetch_sub(1);
 }
+
+} // namespace
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject, jint port, jstring cacheDir) {
-    const char* dirChars = env->GetStringUTFChars(cacheDir, nullptr);
-    if (dirChars) {
-        gCacheDir = dirChars;
-        env->ReleaseStringUTFChars(cacheDir, dirChars);
-    }
+    const char* cdir = env->GetStringUTFChars(cacheDir, nullptr);
+    gCacheDir = cdir ? cdir : "";
+    env->ReleaseStringUTFChars(cacheDir, cdir);
 
-    gRunning.store(true);
-    gListenFd = socket(AF_INET, SOCK_STREAM, 0);
-    if (gListenFd < 0) return;
+    detectCpuTopology();
+
+    int listenFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listenFd < 0) return;
 
     int opt = 1;
-    setsockopt(gListenFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(static_cast<uint16_t>(port));
 
-    if (bind(gListenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0 ||
-        listen(gListenFd, 16) < 0) {
-        close(gListenFd);
-        gListenFd = -1;
-        gRunning.store(false);
+    if (bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        close(listenFd);
         return;
     }
+    listen(listenFd, 16);
 
-    LOGI("DSP server listening on port %d", port);
+    gListenFd.store(listenFd);
+    gRunning.store(true);
+    LOGI("RemoteJSFX v3 DSP Server listening on %d", port);
+
     while (gRunning.load()) {
-        int clientFd = accept(gListenFd, nullptr, nullptr);
-        if (clientFd >= 0) {
-            std::thread(handleClient, clientFd).detach();
+        int clientFd = accept(listenFd, nullptr, nullptr);
+        if (clientFd < 0) {
+            if (!gRunning.load()) break;
+            continue;
         }
+        std::thread(handleClient, clientFd).detach();
     }
+
+    close(listenFd);
+    gListenFd.store(-1);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_DspForegroundService_stopDspServer(JNIEnv*, jobject) {
+    // Graceful notification so PC pre-warms & crossfades back without glitch
+    {
+        std::lock_guard<std::mutex> lock(gClientsMutex);
+        for (int cfd : gClientFds) {
+            sendPacket(cfd, remotejsfx::MsgType::GoingOffline, 0, 0, nullptr, 0);
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+
     gRunning.store(false);
-    if (gListenFd >= 0) {
-        shutdown(gListenFd, SHUT_RDWR);
-        close(gListenFd);
-        gListenFd = -1;
+    int lfd = gListenFd.exchange(-1);
+    if (lfd >= 0) {
+        shutdown(lfd, SHUT_RDWR);
+        close(lfd);
+    }
+    {
+        std::lock_guard<std::mutex> lock(gClientsMutex);
+        for (int cfd : gClientFds) {
+            shutdown(cfd, SHUT_RDWR);
+        }
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_updateSystemTelemetry(
+    JNIEnv* env, jobject, jfloat thermalHeadroom, jint memPressure, jint prevCrash, jint exitReason, jstring devId) {
+    gThermalHeadroom.store(thermalHeadroom);
+    gMemPressure.store(memPressure);
+    gPrevCrashFlag.store(prevCrash);
+    gLastExitReason.store(exitReason);
+    if (devId) {
+        const char* s = env->GetStringUTFChars(devId, nullptr);
+        if (s && s[0]) gDeviceId = s;
+        env->ReleaseStringUTFChars(devId, s);
     }
 }
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_remotejsfx_dsp_MainActivity_getDspStats(JNIEnv* env, jobject) {
-    jdouble vals[6] = {
+    double vals[9] = {
         gRunning.load() ? 1.0 : 0.0,
         gActiveClients.load() > 0 ? 1.0 : 0.0,
         gCpuLoadPct.load(),
         gLastLatencyMs.load(),
-        static_cast<double>(gActiveInstances.load() > 0 ? gActiveInstances.load() : 0),
-        static_cast<double>(gPacketsProcessed.load())
+        static_cast<double>(gActiveInstances.load()),
+        static_cast<double>(gPacketsProcessed.load()),
+        static_cast<double>(gBigCores.size()),
+        static_cast<double>(gLittleCores.size()),
+        gWantSustainedPerf.load() ? 1.0 : 0.0
     };
-    jdoubleArray arr = env->NewDoubleArray(6);
-    env->SetDoubleArrayRegion(arr, 0, 6, vals);
+    jdoubleArray arr = env->NewDoubleArray(9);
+    env->SetDoubleArrayRegion(arr, 0, 9, vals);
     return arr;
 }

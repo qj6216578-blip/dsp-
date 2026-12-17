@@ -162,12 +162,26 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
             });
     };
 
+    lockButton_.setToggleState(RemoteJSFXProcessor::isGlobalExportLocked(), juce::dontSendNotification);
+    lockButton_.onClick = [this] {
+        bool locked = lockButton_.getToggleState();
+        RemoteJSFXProcessor::setGlobalExportLocked(locked);
+        if (!locked)
+            processor_.clearExportWarning();
+    };
+    addAndMakeVisible(lockButton_);
+
     addAndMakeVisible(statusLabel_);
+    warningLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffff5252));
+    warningLabel_.setFont(juce::Font(juce::FontOptions(12.0f)));
+    addChildComponent(warningLabel_);
+
     paramViewport_.setViewedComponent(&paramContainer_, false);
     paramViewport_.setScrollBarsShown(true, false);
     addAndMakeVisible(paramViewport_);
     addChildComponent(gfxCanvas_);
 
+    setResizable(true, false);
     reloadGfxEffect();
     rebuildParamRows();
     updateEditorLayoutSize();
@@ -189,6 +203,7 @@ void RemoteJSFXEditor::reloadGfxEffect()
     gfxConfig_.reset();
     hasGfx_ = false;
     gfxAudioHeavy_ = false;
+    gfxSlowStreak_ = 0;
     processor_.setGfxCaptureEnabled(false);
 
     if (scriptSource.isEmpty())
@@ -314,7 +329,12 @@ void RemoteJSFXEditor::rebuildParamRows()
         {
             row->slider = std::make_unique<juce::Slider>(juce::Slider::LinearHorizontal,
                                                          juce::Slider::TextBoxRight);
-            row->slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 78, 22);
+            row->slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 82, 22);
+            paramContainer_.addAndMakeVisible(row->slider.get());
+            row->attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+                processor_.apvts, "slider_" + juce::String(i), *row->slider);
+
+            // Must be assigned AFTER SliderAttachment because JUCE overwrites these callbacks
             SliderMeta metaCopy = row->meta;
             row->slider->textFromValueFunction = [metaCopy](double norm) {
                 double raw = metaCopy.minVal + norm * (metaCopy.maxVal - metaCopy.minVal);
@@ -331,9 +351,6 @@ void RemoteJSFXEditor::rebuildParamRows()
                     return juce::jlimit(0.0, 1.0, (raw - metaCopy.minVal) / (metaCopy.maxVal - metaCopy.minVal));
                 return 0.0;
             };
-            paramContainer_.addAndMakeVisible(row->slider.get());
-            row->attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-                processor_.apvts, "slider_" + juce::String(i), *row->slider);
             row->slider->updateText();
         }
 
@@ -346,10 +363,10 @@ void RemoteJSFXEditor::rebuildParamRows()
 void RemoteJSFXEditor::updateEditorLayoutSize()
 {
     int rowCount = static_cast<int>(paramRows_.size());
-    int paramHeight = (rowCount > 0) ? juce::jmin(240, rowCount * 30 + 6) : 0;
-    int w = hasGfx_ ? juce::jmax(640, targetGfxW_ + 24) : 640;
-    int h = 56 + paramHeight + (hasGfx_ ? (targetGfxH_ + 10) : 0);
-    setSize(w, juce::jmax(180, h));
+    int paramHeight = (rowCount > 0) ? juce::jmin(450, rowCount * 30 + 16) : 0;
+    int w = hasGfx_ ? juce::jmax(680, targetGfxW_ + 24) : 680;
+    int h = 64 + paramHeight + (hasGfx_ ? (targetGfxH_ + 12) : 0);
+    setSize(w, juce::jmax(200, h));
 }
 
 void RemoteJSFXEditor::timerCallback()
@@ -361,10 +378,28 @@ void RemoteJSFXEditor::timerCallback()
         updateEditorLayoutSize();
     }
 
+    const bool locked = RemoteJSFXProcessor::isGlobalExportLocked();
+    if (lockButton_.getToggleState() != locked)
+        lockButton_.setToggleState(locked, juce::dontSendNotification);
+
+    juce::String mode;
+    if (processor_.isUsingAndroid())
+        mode = processor_.isUsingDoubleTransport() ? "Android 64b" : "Android 32b";
+    else if (processor_.isConnected())
+        mode = "PC Local (Standby)";
+    else
+        mode = "PC Local";
+
+    if (locked)
+        mode << " [LOCKED]";
+
     auto scriptName = processor_.getLoadedScriptName();
-    auto conn = processor_.isConnected() ? "Android Connected" : "Auto-connecting ADB (127.0.0.1:19876)";
-    statusLabel_.setText(conn + juce::String(" | Script: ") + scriptName,
-                         juce::dontSendNotification);
+    statusLabel_.setText(mode + juce::String(" | ") + scriptName, juce::dontSendNotification);
+
+    auto warn = processor_.getExportWarning();
+    warningLabel_.setVisible(warn.isNotEmpty());
+    if (warn.isNotEmpty())
+        warningLabel_.setText(warn, juce::dontSendNotification);
 
     for (auto& row : paramRows_)
     {
@@ -376,6 +411,14 @@ void RemoteJSFXEditor::timerCallback()
                 row->combo->setSelectedId(sel + 1, juce::dontSendNotification);
         }
     }
+
+    // Focus-aware @gfx FPS throttling (30fps when focused/visible, ~10fps when unfocused)
+    ++gfxTickCounter_;
+    if (!isShowing())
+        return;
+    const bool isActiveWin = (juce::Process::isForegroundProcess());
+    if (!isActiveWin && (gfxTickCounter_ % 3 != 0))
+        return;
 
     if (hasGfx_ && gfxFx_ && gfxCanvas_.getWidth() > 0 && gfxCanvas_.getHeight() > 0)
     {
@@ -409,11 +452,19 @@ void RemoteJSFXEditor::timerCallback()
                     float* outs[2] = { gfxOutL_.data(), gfxOutR_.data() };
                     const double t0 = juce::Time::getMillisecondCounterHiRes();
                     ysfx_process_float(gfxFx_.get(), ins, outs, 2, 2, static_cast<uint32_t>(nSamples));
-                    if (juce::Time::getMillisecondCounterHiRes() - t0 > 6.0)
+                    const double elapsedMs = juce::Time::getMillisecondCounterHiRes() - t0;
+                    if (elapsedMs > 18.0)
                     {
-                        gfxAudioHeavy_ = true;
-                        processor_.setGfxCaptureEnabled(false);
-                        break;
+                        if (++gfxSlowStreak_ >= 8)
+                        {
+                            gfxAudioHeavy_ = true;
+                            processor_.setGfxCaptureEnabled(false);
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        gfxSlowStreak_ = 0;
                     }
                 }
                 ++blocksFed;
@@ -476,8 +527,16 @@ void RemoteJSFXEditor::resized()
     auto area = getLocalBounds().reduced(12);
     auto top = area.removeFromTop(32);
     loadButton_.setBounds(top.removeFromLeft(110));
-    top.removeFromLeft(10);
+    top.removeFromLeft(8);
+    lockButton_.setBounds(top.removeFromRight(105));
+    top.removeFromRight(8);
     statusLabel_.setBounds(top);
+
+    if (warningLabel_.isVisible())
+    {
+        area.removeFromTop(4);
+        warningLabel_.setBounds(area.removeFromTop(18));
+    }
 
     area.removeFromTop(10);
 
@@ -485,18 +544,19 @@ void RemoteJSFXEditor::resized()
     if (rowCount > 0)
     {
         paramViewport_.setVisible(true);
-        int paramHeight = hasGfx_ ? juce::jmin(240, rowCount * 30 + 6) : area.getHeight();
+        int contentH = rowCount * 30 + 12;
+        int paramHeight = hasGfx_ ? juce::jmin(450, contentH) : area.getHeight();
         auto vpArea = area.removeFromTop(paramHeight);
         paramViewport_.setBounds(vpArea);
 
-        int contentW = vpArea.getWidth() - (rowCount * 30 + 6 > paramHeight ? 14 : 0);
-        paramContainer_.setSize(juce::jmax(300, contentW), rowCount * 30 + 4);
+        int contentW = vpArea.getWidth() - (contentH > paramHeight ? 14 : 0);
+        paramContainer_.setSize(juce::jmax(360, contentW), contentH);
 
-        int y = 2;
+        int y = 4;
         for (auto& row : paramRows_)
         {
             auto r = juce::Rectangle<int>(0, y, paramContainer_.getWidth(), 26);
-            row->label->setBounds(r.removeFromLeft(185));
+            row->label->setBounds(r.removeFromLeft(210));
             r.removeFromLeft(8);
             if (row->combo)
                 row->combo->setBounds(r);
