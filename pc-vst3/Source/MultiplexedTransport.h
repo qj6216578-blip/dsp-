@@ -12,8 +12,10 @@
 #include <vector>
 
 #if !JUCE_WINDOWS
-#include <sys/socket.h>
+#include <cerrno>
 #include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
 #endif
 
 namespace remotejsfx {
@@ -58,6 +60,11 @@ public:
     float getPhoneLoadPct() const { return phoneLoadPct_.load(); }
     int getDropCount() const { return dropCount_.load(); }
     void recordDrop() { dropCount_.fetch_add(1, std::memory_order_relaxed); }
+    juce::String getLastErrorTag() const
+    {
+        std::lock_guard<std::mutex> lock(errMutex_);
+        return lastErrTag_;
+    }
 
     bool sendPacket(MsgType type, uint16_t flags, uint32_t instanceId, const void* payload, uint32_t size)
     {
@@ -134,16 +141,25 @@ private:
         if (readerThread_.joinable()) readerThread_.join();
     }
 
+    void setLastError(const char* tag)
+    {
+        std::lock_guard<std::mutex> lock(errMutex_);
+        lastErrTag_ = tag;
+    }
+
     static void tuneSocket(juce::StreamingSocket& sock)
     {
 #if !JUCE_WINDOWS
         auto fd = sock.getRawSocketHandle();
         if (fd < 0) return;
-        int bufSz = 1024 * 1024; // 1 MB send/recv buffer for high-track-count bursts
+        int bufSz = 1024 * 1024;
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSz, sizeof(bufSz));
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSz, sizeof(bufSz));
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
 #else
         juce::ignoreUnused(sock);
 #endif
@@ -178,38 +194,106 @@ private:
     {
         int total = 0;
         const auto* ptr = static_cast<const uint8_t*>(src);
+#if !JUCE_WINDOWS
+        int fd = sock.getRawSocketHandle();
+        if (fd < 0) { setLastError("tx_fd"); return false; }
+        int retries = 0;
+        while (total < bytes && !threadShouldExit())
+        {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLOUT;
+            int pr = ::poll(&pfd, 1, 250);
+            if (pr < 0)
+            {
+                if (errno == EINTR) continue;
+                setLastError("tx_poll");
+                return false;
+            }
+            if (pr == 0)
+            {
+                if (++retries > 8) { setLastError("tx_to"); return false; }
+                continue;
+            }
+            retries = 0;
+#ifdef MSG_NOSIGNAL
+            ssize_t n = ::send(fd, ptr + total, static_cast<size_t>(bytes - total), MSG_NOSIGNAL);
+#else
+            ssize_t n = ::send(fd, ptr + total, static_cast<size_t>(bytes - total), 0);
+#endif
+            if (n < 0)
+            {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                setLastError("tx_err");
+                return false;
+            }
+            if (n == 0) { setLastError("tx_eof"); return false; }
+            total += static_cast<int>(n);
+        }
+        return total == bytes;
+#else
         int retries = 0;
         while (total < bytes && !threadShouldExit())
         {
             int ready = sock.waitUntilReady(false, 250);
-            if (ready < 0) return false;
+            if (ready < 0) { setLastError("tx_w"); return false; }
             if (ready == 0)
             {
-                if (++retries > 8) return false; // 2s completely stalled
+                if (++retries > 8) { setLastError("tx_to"); return false; }
                 continue;
             }
             retries = 0;
             int n = sock.write(ptr + total, bytes - total);
-            if (n <= 0) return false;
+            if (n <= 0) { setLastError("tx_err"); return false; }
             total += n;
         }
         return total == bytes;
+#endif
     }
 
-    bool readExact(juce::StreamingSocket& sock, void* dst, int bytes)
+    bool readExact(juce::StreamingSocket& sock, void* dst, int bytes, const char* stage)
     {
         int total = 0;
         auto* ptr = static_cast<uint8_t*>(dst);
+#if !JUCE_WINDOWS
+        int fd = sock.getRawSocketHandle();
+        if (fd < 0) { setLastError("rx_fd"); return false; }
+        while (total < bytes && !stopReader_.load() && !threadShouldExit())
+        {
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int pr = ::poll(&pfd, 1, 100);
+            if (pr < 0)
+            {
+                if (errno == EINTR) continue;
+                setLastError("rx_poll");
+                return false;
+            }
+            if (pr == 0) continue;
+            ssize_t n = ::recv(fd, ptr + total, static_cast<size_t>(bytes - total), 0);
+            if (n < 0)
+            {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                setLastError(stage);
+                return false;
+            }
+            if (n == 0) { setLastError("rx_eof"); return false; }
+            total += static_cast<int>(n);
+        }
+        return total == bytes;
+#else
         while (total < bytes && !stopReader_.load() && !threadShouldExit())
         {
             int ready = sock.waitUntilReady(true, 100);
-            if (ready < 0) return false;
+            if (ready < 0) { setLastError("rx_w"); return false; }
             if (ready == 0) continue;
             int n = sock.read(ptr + total, bytes - total, false);
-            if (n <= 0) return false;
+            if (n <= 0) { setLastError(stage); return false; }
             total += n;
         }
         return total == bytes;
+#endif
     }
 
     void readerLoop(std::shared_ptr<juce::StreamingSocket> sock)
@@ -217,22 +301,26 @@ private:
         std::vector<uint8_t> rxBuf(131072);
         while (!stopReader_.load() && !threadShouldExit() && connected_.load())
         {
-            int ready = sock->waitUntilReady(true, 100);
-            if (ready < 0)
+            PacketHeader hdr{};
+            if (!readExact(*sock, &hdr, sizeof(hdr), "rx_hdr"))
             {
                 connected_.store(false);
                 break;
             }
-            if (ready == 0) continue;
-
-            PacketHeader hdr{};
-            if (!readExact(*sock, &hdr, sizeof(hdr)) || hdr.magic != kMagic || hdr.payload_len > 4 * 1024 * 1024)
+            if (hdr.magic != kMagic)
             {
+                setLastError("rx_magic");
+                connected_.store(false);
+                break;
+            }
+            if (hdr.payload_len > 4 * 1024 * 1024)
+            {
+                setLastError("rx_len");
                 connected_.store(false);
                 break;
             }
             if (rxBuf.size() < hdr.payload_len) rxBuf.resize(hdr.payload_len);
-            if (hdr.payload_len > 0 && !readExact(*sock, rxBuf.data(), static_cast<int>(hdr.payload_len)))
+            if (hdr.payload_len > 0 && !readExact(*sock, rxBuf.data(), static_cast<int>(hdr.payload_len), "rx_pay"))
             {
                 connected_.store(false);
                 break;
@@ -241,6 +329,7 @@ private:
             const auto type = static_cast<MsgType>(hdr.msg_type);
             if (type == MsgType::GoingOffline)
             {
+                setLastError("offline");
                 connected_.store(false);
                 std::lock_guard<std::mutex> lock(clientsMutex_);
                 for (auto& kv : clients_)
@@ -334,6 +423,7 @@ private:
                     tuneSocket(*cand);
                     sock_ = cand;
                     stopReader_.store(false);
+                    setLastError("");
                     connectionEpoch_.fetch_add(1, std::memory_order_release);
                     connected_.store(true);
                     lastHbMs = 0;
@@ -341,6 +431,7 @@ private:
                 }
                 else
                 {
+                    setLastError("conn");
                     wait(300);
                     continue;
                 }
@@ -390,6 +481,9 @@ private:
 
     std::mutex clientsMutex_;
     std::unordered_map<uint32_t, Client> clients_;
+
+    mutable std::mutex errMutex_;
+    juce::String lastErrTag_;
 
     std::atomic<float> phoneLoadPct_{ 0.0f };
     std::atomic<int>   dropCount_{ 0 };

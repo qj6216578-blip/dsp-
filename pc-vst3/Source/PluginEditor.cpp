@@ -394,7 +394,10 @@ void RemoteJSFXEditor::timerCallback()
     else if (processor_.isConnected())
         mode = "PC Local" + fleetInfo;
     else
-        mode = "PC Local";
+    {
+        auto errTag = remotejsfx::MultiplexedTransport::instance().getLastErrorTag();
+        mode = errTag.isNotEmpty() ? ("PC Local [" + errTag + "]") : juce::String("PC Local");
+    }
 
     if (locked)
         mode << " [LOCKED]";
