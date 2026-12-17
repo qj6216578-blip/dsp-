@@ -18,6 +18,7 @@ public:
     using AudioCallback = std::function<void(uint32_t seqId, int numSamples, int numChannels,
                                              bool isDouble, const uint8_t* data, size_t bytes, float rttMs)>;
     using EventCallback = std::function<void()>;
+    using ScriptAckCallback = std::function<void(bool ok)>;
 
     static MultiplexedTransport& instance()
     {
@@ -25,13 +26,14 @@ public:
         return g;
     }
 
-    void registerClient(uint32_t instanceId, AudioCallback onAudio, EventCallback onGoingOffline)
+    void registerClient(uint32_t instanceId, AudioCallback onAudio, EventCallback onGoingOffline, ScriptAckCallback onScriptAck = nullptr)
     {
         {
             std::lock_guard<std::mutex> lock(clientsMutex_);
             Client c;
             c.onAudio = std::move(onAudio);
             c.onGoingOffline = std::move(onGoingOffline);
+            c.onScriptAck = std::move(onScriptAck);
             clients_[instanceId] = std::move(c);
         }
         if (!isThreadRunning())
@@ -46,6 +48,7 @@ public:
     }
 
     bool isConnected() const { return connected_.load(); }
+    uint32_t getConnectionEpoch() const { return connectionEpoch_.load(); }
     float getPhoneLoadPct() const { return phoneLoadPct_.load(); }
     int getDropCount() const { return dropCount_.load(); }
     void recordDrop() { dropCount_.fetch_add(1, std::memory_order_relaxed); }
@@ -101,7 +104,7 @@ public:
     }
 
 private:
-    struct Client { AudioCallback onAudio; EventCallback onGoingOffline; };
+    struct Client { AudioCallback onAudio; EventCallback onGoingOffline; ScriptAckCallback onScriptAck; };
 
     MultiplexedTransport() : Thread("RemoteJSFXMux") {}
     ~MultiplexedTransport() override
@@ -178,7 +181,17 @@ private:
                     if (kv.second.onGoingOffline) kv.second.onGoingOffline();
                 return;
             }
-            if (type == MsgType::HeartbeatRes && hdr.payload_len >= sizeof(HeartbeatResPayload))
+            if (type == MsgType::ScriptInfo)
+            {
+                ScriptAckCallback ack;
+                {
+                    std::lock_guard<std::mutex> lock(clientsMutex_);
+                    auto it = clients_.find(hdr.instance_id);
+                    if (it != clients_.end()) ack = it->second.onScriptAck;
+                }
+                if (ack) ack((hdr.flags & 1u) != 0);
+            }
+            else if (type == MsgType::HeartbeatRes && hdr.payload_len >= sizeof(HeartbeatResPayload))
             {
                 HeartbeatResPayload hb{};
                 std::memcpy(&hb, rxBuf.data(), sizeof(hb));
@@ -249,6 +262,7 @@ private:
                 {
                     std::lock_guard<std::mutex> wlock(writeMutex_);
                     sock_ = std::move(cand);
+                    connectionEpoch_.fetch_add(1, std::memory_order_release);
                     connected_.store(true);
                     lastHbMs = 0;
                 }
@@ -297,6 +311,7 @@ private:
     std::mutex writeMutex_;
     std::unique_ptr<juce::StreamingSocket> sock_;
     std::atomic<bool> connected_{ false };
+    std::atomic<uint32_t> connectionEpoch_{ 0 };
 
     std::mutex txMutex_;
     std::vector<std::vector<uint8_t>> txQueue_;

@@ -30,6 +30,7 @@
 
 #define LOG_TAG "RemoteJSFXv4"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
 namespace {
 
@@ -370,14 +371,19 @@ void handleMuxConnection(int fd) {
             inst->fx.reset(ysfx_new(inst->config.get()));
             ysfx_set_sample_rate(inst->fx.get(), inst->sampleRate);
             ysfx_set_block_size(inst->fx.get(), inst->blockSize);
+            bool ok = false;
             if (ysfx_load_file(inst->fx.get(), scriptPath.c_str(), 0) &&
                 ysfx_compile(inst->fx.get(), ysfx_compile_no_gfx | ysfx_compile_no_serialize)) {
                 ysfx_init(inst->fx.get());
+                ok = true;
                 if (!hadFx) gActiveInstances.fetch_add(1);
+                LOGI("Loaded JSFX inst=%u (active=%d)", hdr.instance_id, gActiveInstances.load());
             } else {
+                LOGE("Failed to load/compile JSFX inst=%u path=%s", hdr.instance_id, scriptPath.c_str());
                 inst->fx.reset();
                 if (hadFx) gActiveInstances.fetch_sub(1);
             }
+            sendPacket(fd, remotejsfx::MsgType::ScriptInfo, ok ? 1 : 0, hdr.instance_id, nullptr, 0);
         } else if (type == remotejsfx::MsgType::SetParam && payload.size() >= sizeof(remotejsfx::SetParamPayload)) {
             auto inst = getOrCreateInstance(hdr.instance_id);
             auto* p = reinterpret_cast<const remotejsfx::SetParamPayload*>(payload.data());
@@ -403,6 +409,13 @@ void handleMuxConnection(int fd) {
             gWantSustainedPerf.store(h->sustained_perf ? 1 : 0);
         } else if (type == remotejsfx::MsgType::AudioReq && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
             auto inst = getOrCreateInstance(hdr.instance_id);
+            {
+                std::lock_guard<std::mutex> ilock(inst->mutex);
+                if (!inst->fx) {
+                    sendPacket(fd, remotejsfx::MsgType::ScriptInfo, 0, hdr.instance_id, nullptr, 0);
+                    continue;
+                }
+            }
             DspJob job;
             job.fd = fd;
             job.instanceId = hdr.instance_id;

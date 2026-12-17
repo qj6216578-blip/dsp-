@@ -54,6 +54,16 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
         [this]() {
             wantAndroid_.store(false);
             scriptSyncedOnConn_.store(false);
+    scriptConfirmedOnPhone_.store(false);
+            scriptConfirmedOnPhone_.store(false);
+        },
+        [this](bool ok) {
+            scriptConfirmedOnPhone_.store(ok);
+            if (!ok)
+            {
+                scriptSyncedOnConn_.store(false);
+                pendingScriptSend_.store(true);
+            }
         });
 
     startTimer(350);
@@ -218,7 +228,16 @@ void RemoteJSFXProcessor::syncScriptAndParams()
     if (!mux.isConnected())
     {
         scriptSyncedOnConn_.store(false);
+        scriptConfirmedOnPhone_.store(false);
         return;
+    }
+
+    const uint32_t curEpoch = mux.getConnectionEpoch();
+    if (curEpoch != lastSyncedEpoch_)
+    {
+        lastSyncedEpoch_ = curEpoch;
+        scriptSyncedOnConn_.store(false);
+        scriptConfirmedOnPhone_.store(false);
     }
 
     if (pendingScriptSend_.exchange(false) || !scriptSyncedOnConn_.load())
@@ -302,7 +321,7 @@ void RemoteJSFXProcessor::timerCallback()
     remotejsfx::GlobalScheduler::TrackSnapshot st;
     st.instanceId = instanceId_;
     st.port = remotejsfx::kDefaultPort;
-    st.connected = mux.isConnected() && scriptSyncedOnConn_.load();
+    st.connected = mux.isConnected() && scriptConfirmedOnPhone_.load();
     st.onAndroid = activeRouteAndroid_.load();
     st.isOfflineRender = isNonRealtime();
     st.exportLocked = gGlobalExportLock.load();
@@ -595,7 +614,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
 
     auto& mux = remotejsfx::MultiplexedTransport::instance();
     const uint32_t curSeq = ++blockCounter_;
-    const bool shouldSendAndroid = mux.isConnected() && scriptSyncedOnConn_.load() && wantAndroid_.load();
+    const bool shouldSendAndroid = mux.isConnected() && scriptConfirmedOnPhone_.load() && wantAndroid_.load();
 
     if (shouldSendAndroid && !prevShouldSendAndroid_)
     {

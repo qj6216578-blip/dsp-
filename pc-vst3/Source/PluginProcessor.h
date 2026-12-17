@@ -123,6 +123,8 @@ private:
     std::atomic<bool> useDoubleTransport_{ true };
     std::atomic<bool> isHeavyTrack_{ false };
     std::atomic<bool> scriptSyncedOnConn_{ false };
+    std::atomic<bool> scriptConfirmedOnPhone_{ false };
+    uint32_t lastSyncedEpoch_ = 0;
     std::atomic<float> localCostMs_{ 0.1f };
     std::atomic<float> lastRttMs_{ 0.0f };
     std::atomic<bool> inputSilent_{ false };

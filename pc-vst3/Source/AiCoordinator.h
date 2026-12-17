@@ -183,24 +183,25 @@ public:
             return d;
         }
 
-        const bool usbTight = (dev.ewmaRttMs > tr.blockBudgetMs * 0.62f) && (dev.ewmaLoad < dev.safeLoadCeiling - 5.0f);
         if (snap.exportLocked)
         {
+            dev.useDoubleMode = true;
             d.useDoublePrecision = true;
-        }
-        else if (usbTight)
-        {
-            dev.doubleCooldownTicks = 12;
-            d.useDoublePrecision = false;
-        }
-        else if (dev.doubleCooldownTicks > 0)
-        {
-            --dev.doubleCooldownTicks;
-            d.useDoublePrecision = false;
         }
         else
         {
-            d.useDoublePrecision = true;
+            const bool usbTooTight = (dev.ewmaRttMs > tr.blockBudgetMs * 0.68f) && (dev.ewmaLoad < dev.safeLoadCeiling - 5.0f);
+            const bool usbRelaxed  = (dev.ewmaRttMs < tr.blockBudgetMs * 0.48f);
+            if (usbTooTight)
+            {
+                dev.useDoubleMode = false;
+                dev.doubleCooldownUntilMs = snap.nowMs + 8000;
+            }
+            else if (!dev.useDoubleMode && snap.nowMs >= dev.doubleCooldownUntilMs && usbRelaxed)
+            {
+                dev.useDoubleMode = true;
+            }
+            d.useDoublePrecision = dev.useDoubleMode;
         }
 
         d.coreClass = tr.isHeavy ? 1 : 2;
@@ -258,7 +259,8 @@ private:
         float        safeThermalCeiling = 0.88f;
         int          bigCores           = 2;
         int          littleCores        = 6;
-        int          doubleCooldownTicks = 0;
+        int64_t      doubleCooldownUntilMs = 0;
+        bool         useDoubleMode      = true;
         int          stableBlocks       = 0;
         int          totalSheds         = 0;
         uint32_t     activeInstances    = 0;
