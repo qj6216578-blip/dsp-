@@ -405,6 +405,8 @@ private:
         {
             if (!connected_.load() || !sock_ || !sock_->isConnected())
             {
+                if (sock_)
+                    GlobalScheduler::instance().reportConnectionDrop(kDefaultPort, juce::Time::currentTimeMillis());
                 connected_.store(false);
                 stopReader_.store(true);
                 if (readerThread_.joinable()) readerThread_.join();
@@ -423,7 +425,6 @@ private:
                     tuneSocket(*cand);
                     sock_ = cand;
                     stopReader_.store(false);
-                    setLastError("");
                     connectionEpoch_.fetch_add(1, std::memory_order_release);
                     connected_.store(true);
                     lastHbMs = 0;

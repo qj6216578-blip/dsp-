@@ -103,15 +103,46 @@ public:
         auto& dev = phones_[port];
         dev.ewmaRttMs = dev.ewmaRttMs * 0.88f + rttMs * 0.12f;
         const float margin = budgetMs - rttMs;
-        if (margin > budgetMs * 0.18f && dev.ewmaLoad > 55.0f && dev.ewmaLoad <= 96.0f)
+        if (margin > budgetMs * 0.18f && dev.ewmaLoad > 50.0f && dev.ewmaLoad <= 96.0f)
         {
-            dev.safeLoadCeiling = juce::jmin(96.0f, dev.safeLoadCeiling + 0.006f);
-            if (++dev.stableBlocks > 600)
+            if (++dev.stableBlocks > 800)
             {
                 dev.stableBlocks = 0;
+                // Only nudge ceiling upward very cautiously if we haven't tripped recently
+                if (dev.activeTracksOnPhone >= dev.learnedMaxTracks - 1 && dev.tripStreak == 0)
+                    dev.safeLoadCeiling = juce::jmin(96.0f, dev.safeLoadCeiling + 0.5f);
                 saveProfileLocked(dev);
             }
         }
+    }
+
+    void reportConnectionDrop(int port, int64_t nowMs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = phones_[port];
+        if (nowMs - dev.lastTripMs < 1500) return; // coalesce burst events into 1 trip
+        dev.lastTripMs = nowMs;
+        dev.tripStreak = std::min(dev.tripStreak + 1, 5);
+        dev.stableBlocks = 0;
+
+        // Learn the real track/load ceiling where this phone tripped so we DON'T climb right back into the cliff!
+        if (dev.peakTracksBeforeTrip > 1)
+        {
+            const int targetCap = std::max(1, dev.peakTracksBeforeTrip - 2);
+            dev.learnedMaxTracks = (dev.learnedMaxTracks <= 0)
+                ? targetCap
+                : std::min(dev.learnedMaxTracks, targetCap);
+        }
+        const float peakL = (dev.peakLoadBeforeTrip > 20.0f) ? dev.peakLoadBeforeTrip : dev.ewmaLoad;
+        if (peakL > 25.0f)
+            dev.safeLoadCeiling = juce::jlimit(50.0f, 94.0f, std::min(dev.safeLoadCeiling, peakL * 0.88f));
+
+        // Exponential hold time before probing upward again: 10s -> 20s -> 40s -> 80s -> 120s
+        static constexpr int kHoldMs[] = { 10000, 20000, 40000, 80000, 120000 };
+        dev.reclaimHoldUntilMs = nowMs + kHoldMs[std::min(dev.tripStreak - 1, 4)];
+        dev.peakTracksBeforeTrip = 0;
+        dev.peakLoadBeforeTrip = 0.0f;
+        saveProfileLocked(dev);
     }
 
     AiDecision evaluate(const TrackSnapshot& snap)
@@ -263,6 +294,13 @@ private:
         bool         useDoubleMode      = true;
         int          stableBlocks       = 0;
         int          totalSheds         = 0;
+        int          activeTracksOnPhone = 0;
+        int          peakTracksBeforeTrip = 0;
+        int          learnedMaxTracks   = 0; // 0 = not yet learned
+        float        peakLoadBeforeTrip = 0.0f;
+        int          tripStreak         = 0;
+        int64_t      lastTripMs         = 0;
+        int64_t      reclaimHoldUntilMs = 0;
         uint32_t     activeInstances    = 0;
         uint8_t      memPressure        = 0;
         bool         crashRecorded      = false;
@@ -301,6 +339,14 @@ private:
             auto& dev = pkv.second;
             if (nowMs - dev.lastSeenMs > 5000) continue;
 
+            int curOnPhone = 0;
+            for (const auto& kv : tracks_)
+                if (kv.second.port == port && kv.second.connected && kv.second.targetAndroid)
+                    ++curOnPhone;
+            dev.activeTracksOnPhone = curOnPhone;
+            if (curOnPhone > dev.peakTracksBeforeTrip) dev.peakTracksBeforeTrip = curOnPhone;
+            if (dev.ewmaLoad > dev.peakLoadBeforeTrip) dev.peakLoadBeforeTrip = dev.ewmaLoad;
+
             const float predictedLoad = dev.ewmaLoad + dev.loadSlope * 3.0f;
             const bool thermalDanger = (dev.thermalHeadroom >= dev.safeThermalCeiling);
             const bool memDanger = (dev.memPressure >= 2);
@@ -335,12 +381,27 @@ private:
                     static constexpr int kBackoffMs[] = { 2000, 3500, 6000, 12000, 25000, 25000 };
                     victim->consecutiveFallbacks = std::min(victim->consecutiveFallbacks + 1, 5);
                     victim->cooldownUntilMs = nowMs + kBackoffMs[victim->consecutiveFallbacks];
+                    if (curOnPhone > 1)
+                        dev.learnedMaxTracks = (dev.learnedMaxTracks <= 0) ? (curOnPhone - 1) : std::min(dev.learnedMaxTracks, curOnPhone - 1);
+                    dev.tripStreak = std::min(dev.tripStreak + 1, 5);
+                    static constexpr int kShedHoldMs[] = { 12000, 24000, 48000, 90000, 120000 };
+                    dev.reclaimHoldUntilMs = nowMs + kShedHoldMs[std::min(dev.tripStreak - 1, 4)];
                     dev.lastShedMs = nowMs;
                     ++dev.totalSheds;
                 }
             }
-            else if (!thermalDanger && !memDanger && nowMs - dev.lastReclaimMs >= 450)
+            else if (!thermalDanger && !memDanger && nowMs - dev.lastReclaimMs >= 650)
             {
+                // If we already learned the phone's real steady-state ceiling, stop BEFORE the cliff!
+                const bool atLearnedCap = (dev.learnedMaxTracks > 0 && curOnPhone >= dev.learnedMaxTracks);
+                if (atLearnedCap && nowMs < dev.reclaimHoldUntilMs)
+                    continue;
+                if (atLearnedCap && nowMs >= dev.reclaimHoldUntilMs)
+                {
+                    // Cautiously probe +1 track after the hold expires
+                    dev.learnedMaxTracks = curOnPhone + 1;
+                    dev.reclaimHoldUntilMs = nowMs + 25000;
+                }
                 const float headroom = (dev.safeLoadCeiling - 5.0f) - dev.ewmaLoad;
                 if (headroom > 0.5f)
                 {
