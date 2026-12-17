@@ -128,6 +128,8 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     rxFifo_.reset();
     gfxFifo_.reset();
     rxPrimed_.store(false);
+    prevShouldSendAndroid_ = false;
+    blockCounter_ = 0;
 
     // Keep constant PDC so plugging/unplugging Android never shifts REAPER timeline
     setLatencySamples(localDelayLen_);
@@ -991,7 +993,17 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             std::fill_n(localInD_[static_cast<size_t>(ch)].data(), numSamples, 0.0);
     }
 
+    const uint32_t curSeq = ++blockCounter_;
     const bool shouldSendAndroid = connected_.load() && wantAndroid_.load() && !goingOffline_.load();
+    if (shouldSendAndroid && !prevShouldSendAndroid_)
+    {
+        // Flush any stale audio from prior connection/sleep before starting fresh sync
+        txFifo_.reset();
+        rxFifo_.reset();
+        rxPrimed_.store(false);
+    }
+    prevShouldSendAndroid_ = shouldSendAndroid;
+
     if (shouldSendAndroid)
     {
         int wStart1, wSize1, wStart2, wSize2;
@@ -1001,7 +1013,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             auto& slot = txSlots_[static_cast<size_t>(wStart1)];
             const size_t needed = static_cast<size_t>(numSamples * useCh);
             const bool dbl = useDoubleTransport_.load();
-            slot.seqId = txSeq_.fetch_add(1) + 1;
+            slot.seqId = curSeq;
             slot.numSamples = numSamples;
             slot.numChannels = useCh;
             slot.isDouble = dbl;
@@ -1025,46 +1037,57 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         else txFifo_.finishedWrite(0);
     }
 
-    // Check if Android stream is ready
+    // Strict PDC alignment: remote output MUST match localDelayLen_ (curSeq - kPrimeBlocks)
+    // Any stale older block in rxFifo_ is discarded so tracks can NEVER drift behind the beat.
     bool remoteReady = false;
-    if (shouldSendAndroid)
+    if (shouldSendAndroid && curSeq > static_cast<uint32_t>(kPrimeBlocks))
     {
-        if (!rxPrimed_.load())
-        {
-            if (rxFifo_.getNumReady() >= kPrimeBlocks)
-                rxPrimed_.store(true);
-        }
-        if (rxPrimed_.load())
+        const uint32_t targetSeq = curSeq - static_cast<uint32_t>(kPrimeBlocks);
+        while (rxFifo_.getNumReady() > 0)
         {
             int rStart1, rSize1, rStart2, rSize2;
             rxFifo_.prepareToRead(1, rStart1, rSize1, rStart2, rSize2);
-            if (rSize1 > 0)
-            {
-                const auto& outSlot = rxSlots_[static_cast<size_t>(rStart1)];
-                const int copySamples = juce::jmin(numSamples, outSlot.numSamples);
-                const int copyCh = juce::jmin(2, outSlot.numChannels);
-                if (remoteOutD_.size() < static_cast<size_t>(numSamples * 2))
-                    remoteOutD_.resize(static_cast<size_t>(numSamples * 2), 0.0);
-                for (int ch = 0; ch < copyCh; ++ch)
-                {
-                    for (int i = 0; i < copySamples; ++i)
-                    {
-                        double s = outSlot.isDouble
-                            ? outSlot.interleavedD[static_cast<size_t>(i * outSlot.numChannels + ch)]
-                            : static_cast<double>(outSlot.interleavedF[static_cast<size_t>(i * outSlot.numChannels + ch)]);
-                        if (!std::isfinite(s)) s = 0.0;
-                        remoteOutD_[static_cast<size_t>(ch * numSamples + i)] = juce::jlimit(-2.0, 2.0, s);
-                    }
-                    for (int i = copySamples; i < numSamples; ++i)
-                        remoteOutD_[static_cast<size_t>(ch * numSamples + i)] = 0.0;
-                }
-                rxFifo_.finishedRead(1);
-                remoteReady = true;
-            }
-            else
+            if (rSize1 <= 0)
             {
                 rxFifo_.finishedRead(0);
+                break;
             }
+            const auto& outSlot = rxSlots_[static_cast<size_t>(rStart1)];
+            if (outSlot.seqId < targetSeq)
+            {
+                // Drop late/stale block immediately to prevent cumulative track lag
+                rxFifo_.finishedRead(1);
+                continue;
+            }
+            if (outSlot.seqId > targetSeq)
+            {
+                // Leave future block queued for its exact playback turn
+                rxFifo_.finishedRead(0);
+                break;
+            }
+
+            // Exact seq_id match! Copy Android-processed block
+            const int copySamples = juce::jmin(numSamples, outSlot.numSamples);
+            const int copyCh = juce::jmin(2, outSlot.numChannels);
+            if (remoteOutD_.size() < static_cast<size_t>(numSamples * 2))
+                remoteOutD_.resize(static_cast<size_t>(numSamples * 2), 0.0);
+            for (int ch = 0; ch < copyCh; ++ch)
+            {
+                for (int i = 0; i < copySamples; ++i)
+                {
+                    double s = outSlot.isDouble
+                        ? outSlot.interleavedD[static_cast<size_t>(i * outSlot.numChannels + ch)]
+                        : static_cast<double>(outSlot.interleavedF[static_cast<size_t>(i * outSlot.numChannels + ch)]);
+                    if (!std::isfinite(s)) s = 0.0;
+                    remoteOutD_[static_cast<size_t>(ch * numSamples + i)] = juce::jlimit(-2.0, 2.0, s);
+                }
+                for (int i = copySamples; i < numSamples; ++i)
+                    remoteOutD_[static_cast<size_t>(ch * numSamples + i)] = 0.0;
+            }
+            rxFifo_.finishedRead(1);
+            rxPrimed_.store(true);
+            remoteReady = true;
+            break;
         }
     }
     else

@@ -126,6 +126,8 @@ private:
 
     int silentBlockStreak_ = 0;
     float crossfadeMix_ = 0.0f; // 0.0 = PC Local, 1.0 = Android
+    bool prevShouldSendAndroid_ = false;
+    uint32_t blockCounter_ = 0;
     uint32_t instanceId_ = 1;
     std::atomic<uint32_t> txSeq_{ 0 };
     std::atomic<uint32_t> scriptVersion_{ 0 };
