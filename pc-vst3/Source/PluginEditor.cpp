@@ -380,11 +380,19 @@ void RemoteJSFXEditor::timerCallback()
     if (lockButton_.getToggleState() != locked)
         lockButton_.setToggleState(locked, juce::dontSendNotification);
 
+    const int onP = processor_.getTracksOnPhone();
+    const int totT = processor_.getTotalTracks();
+    const int loadInt = juce::roundToInt(processor_.getPhoneLoadPct());
+    const int drops = remotejsfx::MultiplexedTransport::instance().getDropCount();
+    juce::String fleetInfo = (totT > 0)
+        ? (" [" + juce::String(onP) + "/" + juce::String(totT) + " " + juce::String(loadInt) + "% d" + juce::String(drops) + "]")
+        : juce::String();
+
     juce::String mode;
     if (processor_.isUsingAndroid())
-        mode = processor_.isUsingDoubleTransport() ? "Android 64b" : "Android 32b";
+        mode = (processor_.isUsingDoubleTransport() ? "Android 64b" : "Android 32b") + fleetInfo;
     else if (processor_.isConnected())
-        mode = "PC Local (Standby)";
+        mode = "PC Local" + fleetInfo;
     else
         mode = "PC Local";
 

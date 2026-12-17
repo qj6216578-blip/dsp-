@@ -1,153 +1,201 @@
 #pragma once
 #include <JuceHeader.h>
 #include <algorithm>
-#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace remotejsfx {
 
 struct AiDecision {
-    bool    useAndroid          = false;
-    bool    useDoublePrecision  = true;
-    bool    adpfEnabled         = false;
-    bool    sustainedPerf       = false;
-    uint8_t coreClass           = 0; // 0=auto, 1=big, 2=little
-    int     recommendedPrime    = 3;
+    bool    useAndroid         = false;
+    bool    preWarmLocal       = false;
+    bool    useDoublePrecision = true;
+    bool    adpfEnabled        = false;
+    bool    sustainedPerf      = false;
+    uint8_t coreClass          = 0; // 1=big, 2=little
+    int     tracksOnPhone      = 0;
+    int     totalTracks        = 0;
+    int     shedCount          = 0;
 };
 
-// Lightweight on-CPU contextual bandit + EWMA trend/jitter predictor (<0.01% CPU).
-// Persists learned weights per connected Android device ID without any external ML deps.
-class AiCoordinator
+class GlobalScheduler
 {
 public:
-    struct State {
-        bool     connected        = false;
-        bool     isOfflineRender  = false;
-        bool     exportLocked     = false;
-        bool     isSilent         = false;
-        float    phoneLoadPct     = 0.0f;
-        float    jitterMs         = 0.0f;
-        float    thermalHeadroom  = 0.0f;
-        float    lastRttMs        = 0.0f;
-        float    blockBudgetMs    = 42.67f;
-        float    localCostMs      = 0.2f;
-        int      bigCores         = 2;
-        int      littleCores      = 6;
-        int      rxReadyBlocks    = 0;
-        uint8_t  memPressure      = 0;
-        uint8_t  prevCrashFlag    = 0;
-        int64_t  nowMs            = 0;
+    struct TrackSnapshot {
+        uint32_t instanceId      = 0;
+        int      port            = 19876;
+        bool     connected       = false;
+        bool     onAndroid       = false;
+        bool     isOfflineRender = false;
+        bool     exportLocked    = false;
+        bool     isSilent        = false;
+        float    localCostMs     = 0.1f;
+        float    blockBudgetMs   = 42.67f;
+        float    lastRttMs       = 0.0f;
+        int64_t  nowMs           = 0;
     };
 
-    void setDeviceProfile(const juce::String& deviceId)
+    struct PhoneTelemetry {
+        int          port            = 19876;
+        juce::String deviceId;
+        float        cpuLoadPct      = 0.0f;
+        float        jitterMs        = 0.0f;
+        float        thermalHeadroom = 0.0f;
+        int          bigCores        = 2;
+        int          littleCores     = 6;
+        uint8_t      memPressure     = 0;
+        uint8_t      crashFlag       = 0;
+        uint32_t     activeInstances = 0;
+        int64_t      nowMs           = 0;
+    };
+
+    static GlobalScheduler& instance()
     {
-        if (deviceId.isEmpty() || deviceId == deviceId_)
-            return;
-        std::lock_guard<std::mutex> lock(mutex_);
-        deviceId_ = deviceId.replaceCharacters("/\\: *?\"<>|", "__________");
-        loadProfileLocked();
+        static GlobalScheduler g;
+        return g;
     }
 
-    void recordCrashPenalty(float thermalAtCrash, float loadAtCrash)
+    void unregisterTrack(uint32_t instanceId)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        safeLoadCeiling_ = juce::jlimit(62.0f, 96.0f, std::min(safeLoadCeiling_, loadAtCrash * 0.88f));
-        safeThermalCeiling_ = juce::jlimit(0.65f, 0.98f, std::min(safeThermalCeiling_, thermalAtCrash * 0.90f));
-        saveProfileLocked();
+        tracks_.erase(instanceId);
     }
 
-    void notifyForcedFallback(int64_t nowMs)
+    void reportPhoneTelemetry(const PhoneTelemetry& t)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        consecutiveFallbacks_ = std::min(consecutiveFallbacks_ + 1, 5);
-        static constexpr int kBackoffMs[] = { 2000, 3000, 6000, 15000, 30000, 30000 };
-        cooldownUntilMs_ = nowMs + kBackoffMs[consecutiveFallbacks_];
-        // Penalize slightly aggressive load ceiling
-        safeLoadCeiling_ = juce::jmax(68.0f, safeLoadCeiling_ - 1.5f);
-        saveProfileLocked();
-    }
-
-    void notifyStableRemoteBlock(float loadPct, float rttMs, float budgetMs)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const float margin = budgetMs - rttMs;
-        if (margin > budgetMs * 0.15f && loadPct > 55.0f && loadPct <= 97.0f)
+        auto& dev = phones_[t.port];
+        if (t.deviceId.isNotEmpty() && dev.deviceId != t.deviceId)
         {
-            // Slowly relax ceiling when stably handling high load with zero dropouts
-            safeLoadCeiling_ = juce::jmin(96.0f, safeLoadCeiling_ + 0.015f);
-            if (++stableCount_ > 240)
+            dev.deviceId = t.deviceId.replaceCharacters("/\: *?"<>|", "__________");
+            loadProfileLocked(dev);
+        }
+
+        const float prevLoad = dev.ewmaLoad;
+        dev.ewmaLoad = dev.ewmaLoad * 0.72f + t.cpuLoadPct * 0.28f;
+        dev.loadSlope = dev.loadSlope * 0.70f + (dev.ewmaLoad - prevLoad) * 0.30f;
+        dev.jitterMs = dev.jitterMs * 0.78f + t.jitterMs * 0.22f;
+        dev.thermalHeadroom = std::isfinite(t.thermalHeadroom) ? t.thermalHeadroom : 0.0f;
+        dev.bigCores = std::max(1, t.bigCores);
+        dev.littleCores = std::max(0, t.littleCores);
+        dev.memPressure = t.memPressure;
+        dev.activeInstances = t.activeInstances;
+        dev.lastSeenMs = t.nowMs;
+
+        if (t.crashFlag && !dev.crashRecorded)
+        {
+            dev.crashRecorded = true;
+            const float crashLoad = (t.cpuLoadPct > 20.0f) ? t.cpuLoadPct : 85.0f;
+            const float crashTherm = (dev.thermalHeadroom > 0.1f) ? dev.thermalHeadroom : 0.85f;
+            dev.safeLoadCeiling = juce::jlimit(62.0f, 96.0f, std::min(dev.safeLoadCeiling, crashLoad * 0.88f));
+            dev.safeThermalCeiling = juce::jlimit(0.65f, 0.98f, std::min(dev.safeThermalCeiling, crashTherm * 0.90f));
+            saveProfileLocked(dev);
+        }
+    }
+
+    void reportStableBlock(int port, float rttMs, float budgetMs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = phones_[port];
+        dev.ewmaRttMs = dev.ewmaRttMs * 0.88f + rttMs * 0.12f;
+        const float margin = budgetMs - rttMs;
+        if (margin > budgetMs * 0.18f && dev.ewmaLoad > 55.0f && dev.ewmaLoad <= 96.0f)
+        {
+            dev.safeLoadCeiling = juce::jmin(96.0f, dev.safeLoadCeiling + 0.006f);
+            if (++dev.stableBlocks > 600)
             {
-                consecutiveFallbacks_ = std::max(0, consecutiveFallbacks_ - 1);
-                stableCount_ = 0;
+                dev.stableBlocks = 0;
+                saveProfileLocked(dev);
             }
         }
     }
 
-    static std::atomic<int64_t>& lastShedMs()
-    {
-        static std::atomic<int64_t> v{ 0 };
-        return v;
-    }
-    static std::atomic<int64_t>& lastReclaimMs()
-    {
-        static std::atomic<int64_t> v{ 0 };
-        return v;
-    }
-
-    AiDecision evaluate(const State& s, bool currentlyOnAndroid)
+    AiDecision evaluate(const TrackSnapshot& snap)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        AiDecision d;
 
-        if (!s.connected)
+        auto& tr = tracks_[snap.instanceId];
+        tr.id = snap.instanceId;
+        tr.port = snap.port;
+        tr.connected = snap.connected;
+        tr.onAndroid = snap.onAndroid;
+        tr.isOfflineRender = snap.isOfflineRender;
+        tr.exportLocked = snap.exportLocked;
+        tr.isSilent = snap.isSilent;
+        tr.localCostMs = std::max(0.01f, snap.localCostMs);
+        tr.blockBudgetMs = snap.blockBudgetMs > 0.0f ? snap.blockBudgetMs : 42.67f;
+        tr.lastRttMs = snap.lastRttMs;
+        tr.lastUpdateMs = snap.nowMs;
+
+        auto& dev = phones_[snap.port];
+        const int totalCores = std::max(1, dev.bigCores + dev.littleCores);
+        const float singleCorePct = (tr.localCostMs / tr.blockBudgetMs) * 100.0f;
+        tr.estLoadPct = juce::jlimit(0.1f, 85.0f, (singleCorePct * 1.25f) / static_cast<float>(totalCores));
+        tr.isHeavy = (singleCorePct > 8.0f);
+
+        if (!tr.initialized)
+        {
+            tr.initialized = true;
+            tr.targetAndroid = false;
+            tr.preWarmUntilMs = 0;
+        }
+
+        if (snap.nowMs - lastRebalanceMs_ >= 350)
+        {
+            lastRebalanceMs_ = snap.nowMs;
+            rebalanceAllLocked(snap.nowMs);
+        }
+
+        int totalTracks = 0;
+        int onPhoneCount = 0;
+        for (const auto& kv : tracks_)
+        {
+            if (snap.nowMs - kv.second.lastUpdateMs > 10000) continue;
+            ++totalTracks;
+            if (kv.second.targetAndroid && kv.second.connected) ++onPhoneCount;
+        }
+
+        AiDecision d;
+        d.totalTracks = totalTracks;
+        d.tracksOnPhone = onPhoneCount;
+        d.shedCount = dev.totalSheds;
+
+        if (!snap.connected)
         {
             d.useAndroid = false;
+            d.preWarmLocal = false;
             d.useDoublePrecision = true;
             return d;
         }
 
-        // Update EWMA trend/slope predictor
-        const float prevLoad = ewmaLoad_;
-        ewmaLoad_ = ewmaLoad_ * 0.85f + s.phoneLoadPct * 0.15f;
-        loadSlope_ = loadSlope_ * 0.75f + (ewmaLoad_ - prevLoad) * 0.25f;
-        ewmaRtt_ = ewmaRtt_ * 0.85f + s.lastRttMs * 0.15f;
-        const float predictedLoad = ewmaLoad_ + loadSlope_ * 4.0f;
-
-        // Offline render: lock routing & 64-bit precision, boost Android for speed
-        if (s.isOfflineRender)
+        if (snap.isOfflineRender)
         {
-            d.useAndroid = currentlyOnAndroid;
+            d.useAndroid = tr.onAndroid;
+            d.preWarmLocal = false;
             d.useDoublePrecision = true;
             d.adpfEnabled = true;
             d.sustainedPerf = true;
-            d.coreClass = 1; // big core boost
+            d.coreClass = 1;
             return d;
         }
 
-        // Silence sleep: pause offloading while completely silent (keeps PC zero-cost)
-        if (s.isSilent && !s.exportLocked)
-        {
-            d.useAndroid = false;
-            d.useDoublePrecision = true;
-            return d;
-        }
-
-        // Dynamic precision: downgrade to 32-bit ONLY when USB RTT is tight while CPU is healthy
-        const bool usbTight = (ewmaRtt_ > s.blockBudgetMs * 0.62f) && (s.phoneLoadPct < safeLoadCeiling_ - 5.0f);
-        if (s.exportLocked)
+        const bool usbTight = (dev.ewmaRttMs > tr.blockBudgetMs * 0.62f) && (dev.ewmaLoad < dev.safeLoadCeiling - 5.0f);
+        if (snap.exportLocked)
         {
             d.useDoublePrecision = true;
         }
         else if (usbTight)
         {
-            doubleModeCooldown_ = 8; // keep 32-bit for a few ticks to avoid flapping
+            dev.doubleCooldownTicks = 12;
             d.useDoublePrecision = false;
         }
-        else if (doubleModeCooldown_ > 0)
+        else if (dev.doubleCooldownTicks > 0)
         {
-            --doubleModeCooldown_;
+            --dev.doubleCooldownTicks;
             d.useDoublePrecision = false;
         }
         else
@@ -155,133 +203,203 @@ public:
             d.useDoublePrecision = true;
         }
 
-        // Core placement based on track cost relative to block budget
-        const float estLoadPct = (s.blockBudgetMs > 0.0f) ? (s.localCostMs / s.blockBudgetMs) * 100.0f : 0.0f;
-        const bool heavyTrack = (estLoadPct > 12.0f || s.phoneLoadPct > 35.0f);
-        d.coreClass = heavyTrack ? 1 : 2; // 1=big core, 2=little core
+        d.coreClass = tr.isHeavy ? 1 : 2;
+        d.adpfEnabled = (dev.ewmaLoad > 24.0f || dev.jitterMs > tr.blockBudgetMs * 0.14f || snap.exportLocked);
+        d.sustainedPerf = (dev.ewmaLoad > 58.0f || dev.thermalHeadroom > 0.60f);
 
-        // On-demand ADPF & SustainedPerformanceMode (kept OFF when lightweight!)
-        d.adpfEnabled = (ewmaLoad_ > 28.0f || s.jitterMs > s.blockBudgetMs * 0.14f || s.exportLocked);
-        d.sustainedPerf = (ewmaLoad_ > 62.0f || s.thermalHeadroom > 0.62f);
-
-        // Adaptive jitter buffer depth (under constant REAPER PDC)
-        if (s.jitterMs > s.blockBudgetMs * 0.25f)
-            d.recommendedPrime = 4;
-        else
-            d.recommendedPrime = 3;
-
-        // Global Export Lock (soft-lock: stay on current side unless emergency!)
-        if (s.exportLocked)
+        if (tr.preWarmUntilMs > 0 && snap.nowMs < tr.preWarmUntilMs)
         {
-            const bool emergency = (s.memPressure >= 2) ||
-                                   (s.thermalHeadroom > 0.97f) ||
-                                   (currentlyOnAndroid && s.rxReadyBlocks == 0 && ewmaRtt_ > s.blockBudgetMs * 1.15f);
-            d.useAndroid = emergency ? false : currentlyOnAndroid;
-            return d;
-        }
-
-        // Hard safety guardrails (anti-underrun / pre-crash protection)
-        const bool thermalDanger = (s.thermalHeadroom >= safeThermalCeiling_);
-        const bool memDanger = (s.memPressure >= 2);
-        const bool instabilityDanger = (predictedLoad > safeLoadCeiling_ + 4.0f && s.jitterMs > s.blockBudgetMs * 0.22f);
-
-        if (currentlyOnAndroid)
-        {
-            // Stay on Android even at ~95% CPU as long as jitter & thermal headroom are healthy!
-            // Stagger shedding: at most 1 track sheds every 1500ms so 25 tracks NEVER stampede off at once.
-            if (thermalDanger || memDanger || instabilityDanger)
-            {
-                int64_t prev = lastShedMs().load();
-                if (s.nowMs - prev >= 1500 && lastShedMs().compare_exchange_strong(prev, s.nowMs))
-                {
-                    d.useAndroid = false;
-                    static constexpr int kBackoffMs[] = { 2000, 3000, 6000, 15000, 30000, 30000 };
-                    consecutiveFallbacks_ = std::min(consecutiveFallbacks_ + 1, 5);
-                    cooldownUntilMs_ = s.nowMs + kBackoffMs[consecutiveFallbacks_];
-                }
-                else
-                {
-                    d.useAndroid = true;
-                }
-            }
-            else
-            {
-                d.useAndroid = true;
-            }
+            d.useAndroid = true;
+            d.preWarmLocal = true;
         }
         else
         {
-            // Reclaim onto Android one track at a time (at most 1 per 1500ms) once cooled down
-            const bool cooledDown = (s.nowMs >= cooldownUntilMs_);
-            const bool headroomOk = !thermalDanger && !memDanger &&
-                                    (ewmaLoad_ + std::min(estLoadPct * 2.0f, 30.0f) < safeLoadCeiling_ - 3.0f);
-            if (cooledDown && headroomOk)
+            if (tr.preWarmUntilMs > 0 && snap.nowMs >= tr.preWarmUntilMs)
             {
-                int64_t prev = lastReclaimMs().load();
-                if (s.nowMs - prev >= 1500 && lastReclaimMs().compare_exchange_strong(prev, s.nowMs))
-                    d.useAndroid = true;
-                else
-                    d.useAndroid = false;
+                tr.preWarmUntilMs = 0;
+                tr.targetAndroid = false;
             }
-            else
-            {
-                d.useAndroid = false;
-            }
+            d.useAndroid = tr.targetAndroid;
+            d.preWarmLocal = false;
         }
-
         return d;
     }
 
-    float getSafeLoadCeiling() const
+private:
+    struct TrackEntry {
+        uint32_t id              = 0;
+        int      port            = 19876;
+        bool     initialized     = false;
+        bool     connected       = false;
+        bool     onAndroid       = false;
+        bool     targetAndroid   = false;
+        bool     isOfflineRender = false;
+        bool     exportLocked    = false;
+        bool     isSilent        = false;
+        bool     isHeavy         = false;
+        float    localCostMs     = 0.1f;
+        float    blockBudgetMs   = 42.67f;
+        float    estLoadPct      = 1.0f;
+        float    lastRttMs       = 0.0f;
+        int      consecutiveFallbacks = 0;
+        int64_t  cooldownUntilMs = 0;
+        int64_t  preWarmUntilMs  = 0;
+        int64_t  lastUpdateMs    = 0;
+    };
+
+    struct PhoneEntry {
+        juce::String deviceId;
+        float        ewmaLoad           = 0.0f;
+        float        loadSlope          = 0.0f;
+        float        jitterMs           = 0.0f;
+        float        thermalHeadroom    = 0.0f;
+        float        ewmaRttMs          = 0.0f;
+        float        safeLoadCeiling    = 91.0f;
+        float        safeThermalCeiling = 0.88f;
+        int          bigCores           = 2;
+        int          littleCores        = 6;
+        int          doubleCooldownTicks = 0;
+        int          stableBlocks       = 0;
+        int          totalSheds         = 0;
+        uint32_t     activeInstances    = 0;
+        uint8_t      memPressure        = 0;
+        bool         crashRecorded      = false;
+        int64_t      lastSeenMs         = 0;
+        int64_t      lastShedMs         = 0;
+        int64_t      lastReclaimMs      = 0;
+    };
+
+    void rebalanceAllLocked(int64_t nowMs)
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return safeLoadCeiling_;
+        for (auto it = tracks_.begin(); it != tracks_.end(); )
+        {
+            if (nowMs - it->second.lastUpdateMs > 15000) it = tracks_.erase(it);
+            else ++it;
+        }
+
+        for (auto& kv : tracks_)
+        {
+            auto& tr = kv.second;
+            if (!tr.connected)
+            {
+                tr.targetAndroid = false;
+                tr.preWarmUntilMs = 0;
+                continue;
+            }
+            if (tr.isSilent && !tr.exportLocked && !tr.isOfflineRender)
+            {
+                tr.targetAndroid = false;
+                tr.preWarmUntilMs = 0;
+            }
+        }
+
+        for (auto& pkv : phones_)
+        {
+            const int port = pkv.first;
+            auto& dev = pkv.second;
+            if (nowMs - dev.lastSeenMs > 5000) continue;
+
+            const float predictedLoad = dev.ewmaLoad + dev.loadSlope * 3.0f;
+            const bool thermalDanger = (dev.thermalHeadroom >= dev.safeThermalCeiling);
+            const bool memDanger = (dev.memPressure >= 2);
+            const bool overloaded = thermalDanger || memDanger ||
+                                    (predictedLoad > dev.safeLoadCeiling) ||
+                                    (dev.ewmaLoad > dev.safeLoadCeiling - 3.0f && dev.jitterMs > 12.0f);
+
+            if (overloaded)
+            {
+                if (nowMs - dev.lastShedMs < 1100) continue;
+
+                float deficit = std::max(2.0f, predictedLoad - (dev.safeLoadCeiling - 6.0f));
+                std::vector<TrackEntry*> candidates;
+                for (auto& kv : tracks_)
+                {
+                    auto& tr = kv.second;
+                    if (tr.port != port || !tr.connected || !tr.targetAndroid || tr.isOfflineRender) continue;
+                    if (tr.preWarmUntilMs > 0) continue;
+                    if (tr.exportLocked && !(memDanger || dev.thermalHeadroom > 0.97f)) continue;
+                    candidates.push_back(&tr);
+                }
+
+                if (!candidates.empty())
+                {
+                    std::sort(candidates.begin(), candidates.end(), [deficit](const TrackEntry* a, const TrackEntry* b) {
+                        return std::abs(a->estLoadPct - deficit) < std::abs(b->estLoadPct - deficit);
+                    });
+                    auto* victim = candidates.front();
+                    victim->preWarmUntilMs = (memDanger || dev.thermalHeadroom > 0.96f) ? 0 : (nowMs + 250);
+                    if (victim->preWarmUntilMs == 0)
+                        victim->targetAndroid = false;
+                    static constexpr int kBackoffMs[] = { 2000, 3500, 6000, 12000, 25000, 25000 };
+                    victim->consecutiveFallbacks = std::min(victim->consecutiveFallbacks + 1, 5);
+                    victim->cooldownUntilMs = nowMs + kBackoffMs[victim->consecutiveFallbacks];
+                    dev.lastShedMs = nowMs;
+                    ++dev.totalSheds;
+                }
+            }
+            else if (!thermalDanger && !memDanger && nowMs - dev.lastReclaimMs >= 450)
+            {
+                const float headroom = (dev.safeLoadCeiling - 5.0f) - dev.ewmaLoad;
+                if (headroom > 0.5f)
+                {
+                    TrackEntry* best = nullptr;
+                    for (auto& kv : tracks_)
+                    {
+                        auto& tr = kv.second;
+                        if (tr.port != port || !tr.connected || tr.targetAndroid || tr.isSilent || tr.exportLocked || tr.isOfflineRender) continue;
+                        if (tr.preWarmUntilMs > 0 || nowMs < tr.cooldownUntilMs) continue;
+                        if (tr.estLoadPct <= headroom)
+                        {
+                            if (!best || tr.estLoadPct > best->estLoadPct)
+                                best = &tr;
+                        }
+                    }
+                    if (best)
+                    {
+                        best->targetAndroid = true;
+                        dev.lastReclaimMs = nowMs;
+                    }
+                }
+            }
+        }
     }
 
-private:
-    juce::File getProfileFileLocked() const
+    static juce::File getProfileFile(const juce::String& devId)
     {
         auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                        .getChildFile("RemoteJSFX");
         dir.createDirectory();
-        return dir.getChildFile("ai_" + (deviceId_.isEmpty() ? juce::String("default") : deviceId_) + ".cfg");
+        return dir.getChildFile("ai_" + (devId.isEmpty() ? juce::String("default") : devId) + ".cfg");
     }
 
-    void loadProfileLocked()
+    static void loadProfileLocked(PhoneEntry& dev)
     {
-        auto f = getProfileFileLocked();
-        if (!f.existsAsFile())
-            return;
-        auto lines = juce::StringArray::fromLines(f.loadFileAsString());
-        for (const auto& l : lines)
+        auto f = getProfileFile(dev.deviceId);
+        if (!f.existsAsFile()) return;
+        for (const auto& l : juce::StringArray::fromLines(f.loadFileAsString()))
         {
             if (l.startsWith("safeLoad="))
-                safeLoadCeiling_ = juce::jlimit(62.0f, 96.0f, l.substring(9).getFloatValue());
+                dev.safeLoadCeiling = juce::jlimit(62.0f, 96.0f, l.substring(9).getFloatValue());
             else if (l.startsWith("safeThermal="))
-                safeThermalCeiling_ = juce::jlimit(0.65f, 0.98f, l.substring(12).getFloatValue());
+                dev.safeThermalCeiling = juce::jlimit(0.65f, 0.98f, l.substring(12).getFloatValue());
         }
     }
 
-    void saveProfileLocked()
+    static void saveProfileLocked(const PhoneEntry& dev)
     {
-        auto f = getProfileFileLocked();
+        auto f = getProfileFile(dev.deviceId);
         juce::String txt;
-        txt << "safeLoad=" << juce::String(safeLoadCeiling_, 2) << "\n"
-            << "safeThermal=" << juce::String(safeThermalCeiling_, 3) << "\n";
+        txt << "safeLoad=" << juce::String(dev.safeLoadCeiling, 2) << "
+"
+            << "safeThermal=" << juce::String(dev.safeThermalCeiling, 3) << "
+";
         f.replaceWithText(txt);
     }
 
-    mutable std::mutex mutex_;
-    juce::String deviceId_;
-    float safeLoadCeiling_    = 93.0f;
-    float safeThermalCeiling_ = 0.88f;
-    float ewmaLoad_           = 0.0f;
-    float loadSlope_          = 0.0f;
-    float ewmaRtt_            = 0.0f;
-    int   doubleModeCooldown_ = 0;
-    int   consecutiveFallbacks_ = 0;
-    int   stableCount_        = 0;
-    int64_t cooldownUntilMs_  = 0;
+    std::mutex mutex_;
+    std::unordered_map<uint32_t, TrackEntry> tracks_;
+    std::unordered_map<int, PhoneEntry> phones_;
+    int64_t lastRebalanceMs_ = 0;
 };
 
 } // namespace remotejsfx

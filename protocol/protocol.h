@@ -4,7 +4,7 @@
 namespace remotejsfx {
 
 constexpr uint32_t kMagic = 0x4A534658; // "JSFX"
-constexpr uint16_t kProtocolVersion = 3;
+constexpr uint16_t kProtocolVersion = 4;
 constexpr int kDefaultPort = 19876;
 
 // PacketHeader::flags bits
@@ -12,6 +12,7 @@ constexpr uint16_t kFlagDoublePrecision = 1u << 0; // payload samples are double
 constexpr uint16_t kFlagOverload        = 1u << 1; // Android reports high overload risk
 constexpr uint16_t kFlagSilence         = 1u << 2; // input block is silent
 constexpr uint16_t kFlagSidechain       = 1u << 3; // 4 channels (spl0..spl3)
+constexpr uint16_t kFlagHeavyCore       = 1u << 4; // route job to big/performance core pool
 
 enum class MsgType : uint16_t {
     LoadScript   = 0x01,
@@ -65,6 +66,7 @@ struct HeartbeatResPayload {
     uint8_t  mem_pressure;     // 0=normal, 1=moderate, 2=critical
     uint8_t  crash_flag;       // 1 if last exit was abnormal OOM/native crash
     uint32_t last_exit_reason; // ApplicationExitInfo reason code
+    uint32_t active_instances; // true count of live JSFX instances on Android
     char     device_id[32];    // model/fingerprint for per-device AI profile
 };
 
