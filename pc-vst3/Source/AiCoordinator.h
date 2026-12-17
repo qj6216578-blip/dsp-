@@ -85,6 +85,17 @@ public:
         }
     }
 
+    static std::atomic<int64_t>& lastShedMs()
+    {
+        static std::atomic<int64_t> v{ 0 };
+        return v;
+    }
+    static std::atomic<int64_t>& lastReclaimMs()
+    {
+        static std::atomic<int64_t> v{ 0 };
+        return v;
+    }
+
     AiDecision evaluate(const State& s, bool currentlyOnAndroid)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -177,12 +188,21 @@ public:
         if (currentlyOnAndroid)
         {
             // Stay on Android even at ~95% CPU as long as jitter & thermal headroom are healthy!
+            // Stagger shedding: at most 1 track sheds every 1500ms so 25 tracks NEVER stampede off at once.
             if (thermalDanger || memDanger || instabilityDanger)
             {
-                d.useAndroid = false;
-                static constexpr int kBackoffMs[] = { 2000, 3000, 6000, 15000, 30000, 30000 };
-                consecutiveFallbacks_ = std::min(consecutiveFallbacks_ + 1, 5);
-                cooldownUntilMs_ = s.nowMs + kBackoffMs[consecutiveFallbacks_];
+                int64_t prev = lastShedMs().load();
+                if (s.nowMs - prev >= 1500 && lastShedMs().compare_exchange_strong(prev, s.nowMs))
+                {
+                    d.useAndroid = false;
+                    static constexpr int kBackoffMs[] = { 2000, 3000, 6000, 15000, 30000, 30000 };
+                    consecutiveFallbacks_ = std::min(consecutiveFallbacks_ + 1, 5);
+                    cooldownUntilMs_ = s.nowMs + kBackoffMs[consecutiveFallbacks_];
+                }
+                else
+                {
+                    d.useAndroid = true;
+                }
             }
             else
             {
@@ -191,11 +211,22 @@ public:
         }
         else
         {
-            // Reclaim onto Android once cooldown has passed and predicted headroom allows it
+            // Reclaim onto Android one track at a time (at most 1 per 1500ms) once cooled down
             const bool cooledDown = (s.nowMs >= cooldownUntilMs_);
             const bool headroomOk = !thermalDanger && !memDanger &&
                                     (ewmaLoad_ + std::min(estLoadPct * 2.0f, 30.0f) < safeLoadCeiling_ - 3.0f);
-            d.useAndroid = cooledDown && headroomOk;
+            if (cooledDown && headroomOk)
+            {
+                int64_t prev = lastReclaimMs().load();
+                if (s.nowMs - prev >= 1500 && lastReclaimMs().compare_exchange_strong(prev, s.nowMs))
+                    d.useAndroid = true;
+                else
+                    d.useAndroid = false;
+            }
+            else
+            {
+                d.useAndroid = false;
+            }
         }
 
         return d;

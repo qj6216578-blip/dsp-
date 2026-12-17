@@ -41,6 +41,7 @@ std::atomic<uint64_t> gPacketsProcessed{ 0 };
 std::atomic<double>   gWindowProcMsSum{ 0.0 };
 std::atomic<double>   gLastBudgetMs{ 42.67 };
 std::atomic<int64_t>  gWindowStartMs{ 0 };
+std::atomic<int64_t>  gLastAudioMs{ 0 };
 
 std::atomic<float>    gThermalHeadroom{ 0.0f };
 std::atomic<int>      gMemPressure{ 0 };
@@ -222,6 +223,14 @@ void handleClient(int fd) {
                 ysfx_slider_set_value(inst.fx.get(), p->slider_index, p->value);
             }
         } else if (type == remotejsfx::MsgType::Heartbeat) {
+            const int64_t nowHb = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (gLastAudioMs.load(std::memory_order_relaxed) > 0 && nowHb - gLastAudioMs.load(std::memory_order_relaxed) > 400) {
+                gCpuLoadPct.store(0.0);
+                gJitterMs.store(0.0);
+                gLastLatencyMs.store(0.0);
+                gWindowProcMsSum.store(0.0);
+            }
             remotejsfx::HeartbeatResPayload hb{};
             hb.cpu_load_pct = static_cast<float>(gCpuLoadPct.load());
             hb.jitter_ms = static_cast<float>(gJitterMs.load());
@@ -308,6 +317,7 @@ void handleClient(int fd) {
             double curSum = gWindowProcMsSum.load(std::memory_order_relaxed);
             while (!gWindowProcMsSum.compare_exchange_weak(curSum, curSum + procMs, std::memory_order_relaxed)) {}
             const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(t1.time_since_epoch()).count();
+            gLastAudioMs.store(nowMs, std::memory_order_relaxed);
             int64_t winStart = gWindowStartMs.load(std::memory_order_relaxed);
             if (winStart == 0) {
                 gWindowStartMs.store(nowMs, std::memory_order_relaxed);
@@ -439,6 +449,14 @@ Java_com_remotejsfx_dsp_MainActivity_updateSystemTelemetry(
 
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_remotejsfx_dsp_MainActivity_getDspStats(JNIEnv* env, jobject) {
+    const int64_t nowSt = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (gLastAudioMs.load(std::memory_order_relaxed) > 0 && nowSt - gLastAudioMs.load(std::memory_order_relaxed) > 400) {
+        gCpuLoadPct.store(0.0);
+        gJitterMs.store(0.0);
+        gLastLatencyMs.store(0.0);
+        gWindowProcMsSum.store(0.0);
+    }
     double vals[9] = {
         gRunning.load() ? 1.0 : 0.0,
         gActiveClients.load() > 0 ? 1.0 : 0.0,
