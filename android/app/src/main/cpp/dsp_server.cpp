@@ -152,9 +152,13 @@ bool readAll(int fd, void* dst, size_t n) {
             got += static_cast<size_t>(r);
             continue;
         }
-        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (r < 0 && errno == EINTR) {
             if (!gRunning.load()) return false;
             continue;
+        }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            LOGE("readAll timed out (half-open socket): %zu/%zu", got, n);
+            return false;
         }
         LOGE("readAll failed: r=%zd errno=%d (%zu/%zu)", r, errno, got, n);
         return false;
@@ -409,8 +413,25 @@ void handleMuxConnection(int fd) {
     int bufSz = 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSz, sizeof(bufSz));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSz, sizeof(bufSz));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    int kaIdle = 2;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &kaIdle, sizeof(kaIdle));
+#endif
+#ifdef TCP_KEEPINTVL
+    int kaIntvl = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kaIntvl, sizeof(kaIntvl));
+#endif
+#ifdef TCP_KEEPCNT
+    int kaCnt = 3;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kaCnt, sizeof(kaCnt));
+#endif
+    struct timeval rcvTo{};
+    rcvTo.tv_sec = 5;
+    rcvTo.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTo, sizeof(rcvTo));
     struct timeval sndTo{};
-    sndTo.tv_sec = 2;
+    sndTo.tv_sec = 3;
     sndTo.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTo, sizeof(sndTo));
     {
@@ -680,7 +701,7 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
     gRunning.store(true);
     startWorkerPool();
     std::thread beaconThread(runDiscoveryBeacon, static_cast<int>(port));
-    LOGI("RemoteJSFX v5.7 Multiplexed DSP Server listening on %d (+UDP beacon 19877)", port);
+    LOGI("RemoteJSFX v5.8 Multiplexed DSP Server listening on %d (+UDP beacon 19877)", port);
 
     while (gRunning.load()) {
         int clientFd = accept(listenFd, nullptr, nullptr);

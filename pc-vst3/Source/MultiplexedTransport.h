@@ -344,6 +344,21 @@ private:
 #ifdef SO_NOSIGPIPE
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        int kaIdle = 2;
+        int kaIntvl = 1;
+        int kaCnt = 3;
+#ifdef TCP_KEEPALIVE
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &kaIdle, sizeof(kaIdle));
+#elif defined(TCP_KEEPIDLE)
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &kaIdle, sizeof(kaIdle));
+#endif
+#ifdef TCP_KEEPINTVL
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kaIntvl, sizeof(kaIntvl));
+#endif
+#ifdef TCP_KEEPCNT
+        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kaCnt, sizeof(kaCnt));
+#endif
 #else
         juce::ignoreUnused(sock);
 #endif
@@ -508,7 +523,8 @@ private:
             }
             if (pr == 0)
             {
-                if (++retries > 8) { setLastError("tx_to"); return false; }
+                const int maxRetries = activeLinkIsLan_.load(std::memory_order_relaxed) ? 16 : 8;
+                if (++retries > maxRetries) { setLastError("tx_to"); return false; }
                 continue;
             }
             retries = 0;
@@ -536,7 +552,8 @@ private:
             if (ready < 0) { setLastError("tx_w"); return false; }
             if (ready == 0)
             {
-                if (++retries > 8) { setLastError("tx_to"); return false; }
+                const int maxRetries = activeLinkIsLan_.load(std::memory_order_relaxed) ? 16 : 8;
+                if (++retries > maxRetries) { setLastError("tx_to"); return false; }
                 continue;
             }
             retries = 0;
@@ -809,10 +826,10 @@ private:
                     manualIp = manualHost_;
                     discIp = discoveredIp_;
                 }
-                const int64_t beaconAge = juce::Time::currentTimeMillis() - lastBeaconMs_.load(std::memory_order_relaxed);
-                const bool hasFreshLan = discIp.isNotEmpty() && beaconAge < 6000;
+                // v5.8: Sticky fallback to last-known discovered IP so transient UDP broadcast drops
+                // on router Wi-Fi / HyperOS never lock PC into [no_beacon] indefinitely.
                 const juce::String lanTarget = (manualIp.isNotEmpty() && !isUsbHost(manualIp)) ? manualIp
-                                             : (hasFreshLan ? discIp : juce::String());
+                                             : discIp;
 
                 bool ok = false;
                 if (mode == "usb")
@@ -823,14 +840,14 @@ private:
                 else if (mode == "lan")
                 {
                     if (lanTarget.isNotEmpty())
-                        ok = tryConnectTarget(lanTarget, true, 600);
+                        ok = tryConnectTarget(lanTarget, true, 800);
                 }
                 else // "auto": USB first, instant automatic fallback to discovered Wi-Fi/Hotspot IP
                 {
                     ensureAdbForward();
                     ok = tryConnectTarget("127.0.0.1", false, 200);
                     if (!ok && lanTarget.isNotEmpty())
-                        ok = tryConnectTarget(lanTarget, true, 600);
+                        ok = tryConnectTarget(lanTarget, true, 800);
                 }
 
                 if (ok)
@@ -882,10 +899,11 @@ private:
             }
 
             const int64_t nowMs = juce::Time::currentTimeMillis();
-            if (connected_.load() && nowMs - sessionStartMs_.load(std::memory_order_relaxed) >= 4000)
+            const int64_t staleMs = activeLinkIsLan_.load(std::memory_order_relaxed) ? 6000 : 4000;
+            if (connected_.load() && nowMs - sessionStartMs_.load(std::memory_order_relaxed) >= staleMs)
             {
                 const int64_t lastRx = lastRxAnyMs_.load(std::memory_order_relaxed);
-                if (lastRx > 0 && nowMs - lastRx >= 4000)
+                if (lastRx > 0 && nowMs - lastRx >= staleMs)
                 {
                     setLastError("rx_stale");
                     connected_.store(false);

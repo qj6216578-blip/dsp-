@@ -127,18 +127,20 @@ public:
         dev.tripStreak = std::min(dev.tripStreak + 1, 5);
         dev.stableBlocks = 0;
 
-        const float peakL = (dev.peakLoadBeforeTrip > 15.0f) ? dev.peakLoadBeforeTrip : dev.ewmaLoad;
-        const float peakB = (dev.peakBwBeforeTrip > 2.0f) ? dev.peakBwBeforeTrip : dev.ewmaBandwidthMBs;
+        const float curL = dev.ewmaLoad;
+        const float curB = dev.ewmaBandwidthMBs;
+        const float peakL = (dev.peakLoadBeforeTrip > 15.0f) ? dev.peakLoadBeforeTrip : curL;
 
-        // v5.6: Transport disconnects (rx_eof, rx_stale, tx_to, etc.) must NOT be misclassified as CPU overload!
+        // v5.6/v5.8: Transport disconnects (rx_eof, rx_stale, tx_to, etc.) must NOT be misclassified as CPU overload
+        // or slash safeBandwidthMBs due to stale EWMA left over from a prior session.
         const bool isTransportErr =
             reason.startsWith("rx_") || reason.startsWith("tx_") || reason == "offline" || reason == "conn";
-        const bool bwBound = (peakB > dev.safeBandwidthMBs * 0.75f) && (peakL < 65.0f);
+        const bool bwBound = (curB > dev.safeBandwidthMBs * 0.80f) && (peakL < 65.0f);
         const char* learnedType = "TRANSPORT";
         if (bwBound)
         {
             learnedType = "BW";
-            dev.safeBandwidthMBs = juce::jlimit(8.0f, 38.0f, std::min(dev.safeBandwidthMBs, peakB * 0.88f));
+            dev.safeBandwidthMBs = juce::jlimit(8.0f, 38.0f, std::min(dev.safeBandwidthMBs, curB * 0.92f));
         }
         else if (!isTransportErr && peakL > 65.0f)
         {
@@ -151,6 +153,7 @@ public:
         dev.reclaimHoldUntilMs = nowMs + holdMs;
         dev.peakLoadBeforeTrip = 0.0f;
         dev.peakBwBeforeTrip = 0.0f;
+        dev.ewmaBandwidthMBs = 0.0f;
         RJ_LOG("AI_DROP_LEARN", juce::String("type=") + learnedType
             + (reason.isNotEmpty() ? (" reason=" + reason) : juce::String())
             + " safeLoad=" + juce::String(dev.safeLoadCeiling, 1) + "%"
