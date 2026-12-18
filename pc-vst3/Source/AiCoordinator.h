@@ -61,6 +61,24 @@ public:
         return g;
     }
 
+    void setLinkKind(int port, bool isAoa)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = phones_[port];
+        if (dev.isAoaLink != isAoa)
+        {
+            dev.isAoaLink = isAoa;
+            dev.safeBandwidthMBs = isAoa ? 26.0f : 22.0f;
+            dev.ewmaBandwidthMBs = 0.0f;
+            dev.bwProbeBlocks = 0;
+            if (dev.deviceId.isNotEmpty())
+                loadProfileLocked(dev);
+            RJ_LOG("AI_LINK_PROFILE", juce::String(isAoa ? "AOA" : "TCP")
+                + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
+                + " safeLoad=" + juce::String(dev.safeLoadCeiling, 1) + "%");
+        }
+    }
+
     void unregisterTrack(uint32_t instanceId)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -113,6 +131,22 @@ public:
                 dev.stableBlocks = 0;
                 if (dev.tripStreak == 0)
                     dev.safeLoadCeiling = juce::jmin(95.0f, dev.safeLoadCeiling + 0.5f);
+                saveProfileLocked(dev);
+            }
+        }
+        // v6.1: Upward safeBW probing when link runs cleanly near its current ceiling.
+        const float bwCap = dev.isAoaLink ? 32.0f : 24.0f;
+        if (margin > budgetMs * 0.25f && dev.tripStreak == 0
+            && dev.ewmaBandwidthMBs > dev.safeBandwidthMBs * 0.78f
+            && dev.safeBandwidthMBs < bwCap)
+        {
+            if (++dev.bwProbeBlocks > 800)
+            {
+                dev.bwProbeBlocks = 0;
+                dev.safeBandwidthMBs = juce::jmin(bwCap, dev.safeBandwidthMBs + 1.5f);
+                RJ_LOG("AI_BW_PROBE", juce::String(dev.isAoaLink ? "AOA" : "TCP")
+                    + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
+                    + " curBW=" + juce::String(dev.ewmaBandwidthMBs, 1) + "MB/s");
                 saveProfileLocked(dev);
             }
         }
@@ -328,6 +362,8 @@ private:
         int          bigCores           = 2;
         int          littleCores        = 6;
         int          stableBlocks       = 0;
+        int          bwProbeBlocks      = 0;
+        bool         isAoaLink          = false;
         int          totalSheds         = 0;
         int          tripStreak         = 0;
         uint32_t     activeInstances    = 0;
@@ -458,17 +494,18 @@ private:
         }
     }
 
-    static juce::File getProfileFile(const juce::String& devId)
+    static juce::File getProfileFile(const juce::String& devId, bool isAoa)
     {
         auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                        .getChildFile("RemoteJSFX");
         dir.createDirectory();
-        return dir.getChildFile("ai_v56_" + (devId.isEmpty() ? juce::String("default") : devId) + ".cfg");
+        const juce::String prefix = isAoa ? "ai_v61_aoa_" : "ai_v56_";
+        return dir.getChildFile(prefix + (devId.isEmpty() ? juce::String("default") : devId) + ".cfg");
     }
 
     static void loadProfileLocked(PhoneEntry& dev)
     {
-        auto f = getProfileFile(dev.deviceId);
+        auto f = getProfileFile(dev.deviceId, dev.isAoaLink);
         if (!f.existsAsFile()) return;
         for (const auto& l : juce::StringArray::fromLines(f.loadFileAsString()))
         {
@@ -483,7 +520,7 @@ private:
 
     static void saveProfileLocked(const PhoneEntry& dev)
     {
-        auto f = getProfileFile(dev.deviceId);
+        auto f = getProfileFile(dev.deviceId, dev.isAoaLink);
         juce::String txt;
         txt << "safeLoad=" << juce::String(dev.safeLoadCeiling, 2) << "\n"
             << "safeBW=" << juce::String(dev.safeBandwidthMBs, 2) << "\n"

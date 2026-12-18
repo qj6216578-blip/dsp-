@@ -14,6 +14,8 @@ import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
+import android.os.Process
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import java.io.FileInputStream
@@ -48,6 +50,7 @@ class DspForegroundService : Service() {
     private var aoaLocalSock: Socket? = null
     private var aoaThread: Thread? = null
     private var receiverRegistered = false
+    private var wakeLock: PowerManager.WakeLock? = null
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -83,7 +86,7 @@ class DspForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("RemoteJSFX v6.0 DSP Running")
+            .setContentTitle("RemoteJSFX v6.1 DSP Running")
             .setContentText("USB AOA / TCP 19876 Ready")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
@@ -93,6 +96,16 @@ class DspForegroundService : Service() {
         } catch (_: Throwable) {
             stopSelf()
             return
+        }
+
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "RemoteJSFX::DspWakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "WakeLock acquire failed", t)
         }
 
         val filter = IntentFilter().apply {
@@ -198,28 +211,29 @@ class DspForegroundService : Service() {
                 val tcpOut = localSock.getOutputStream()
 
                 val txThread = Thread({
-                    val buf = ByteArray(16384)
+                    try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Throwable) {}
+                    val buf = ByteArray(65536)
                     try {
                         while (aoaRunning) {
                             val n = tcpIn.read(buf)
                             if (n <= 0) break
                             usbOut.write(buf, 0, n)
-                            usbOut.flush()
                         }
                     } catch (_: Throwable) {
                     } finally {
                         aoaRunning = false
                     }
                 }, "RemoteJSFX-AOA-Out")
+                txThread.priority = Thread.MAX_PRIORITY
                 txThread.start()
 
-                val rxBuf = ByteArray(16384)
+                try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Throwable) {}
+                val rxBuf = ByteArray(65536)
                 try {
                     while (aoaRunning) {
                         val n = usbIn.read(rxBuf)
                         if (n <= 0) break
                         tcpOut.write(rxBuf, 0, n)
-                        tcpOut.flush()
                     }
                 } catch (_: Throwable) {
                 } finally {
@@ -241,7 +255,10 @@ class DspForegroundService : Service() {
                 aoaPfd = null
                 Log.i(TAG, "AOA bridge stopped")
             }
-        }, "RemoteJSFX-AOA-In").apply { start() }
+        }, "RemoteJSFX-AOA-In").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
     }
 
     private fun stopAoaBridge() {
@@ -257,6 +274,10 @@ class DspForegroundService : Service() {
 
     override fun onDestroy() {
         stopAoaBridge()
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {}
+        wakeLock = null
         if (receiverRegistered) {
             try { unregisterReceiver(usbReceiver) } catch (_: Throwable) {}
             receiverRegistered = false

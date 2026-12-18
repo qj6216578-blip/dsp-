@@ -538,7 +538,9 @@ private:
             {
                 reconnectBackoffMs_.store(300);
                 const auto ep = connectionEpoch_.load(std::memory_order_acquire);
-                RJ_LOG("CONN_OK", juce::String(activeLinkIsAoa_.load() ? "AOA verified epoch=" : "verified epoch=") + juce::String(ep));
+                const bool isAoa = activeLinkIsAoa_.load(std::memory_order_relaxed);
+                GlobalScheduler::instance().setLinkKind(kDefaultPort, isAoa);
+                RJ_LOG("CONN_OK", juce::String(isAoa ? "AOA verified epoch=" : "verified epoch=") + juce::String(ep));
                 GlobalScheduler::instance().reportConnectionVerified(kDefaultPort, juce::Time::currentTimeMillis());
             }
         }
@@ -582,7 +584,7 @@ private:
     {
         std::vector<uint8_t> streamBuf;
         streamBuf.reserve(262144);
-        std::vector<uint8_t> chunk(16384);
+        std::vector<uint8_t> chunk(65536);
         std::vector<uint8_t> rxBuf(131072);
         std::vector<uint8_t> decompBuf(65536);
 
@@ -591,6 +593,7 @@ private:
             int n = aoa->readSome(chunk.data(), static_cast<int>(chunk.size()), 150);
             if (n < 0)
             {
+                RJ_LOG("AOA_ERR", "stage=rx kr=" + juce::String(aoa->lastKr()));
                 setLastError("aoa_rx");
                 connected_.store(false);
                 break;
@@ -892,6 +895,7 @@ private:
                 {
                     reconnectBackoffMs_.store(300);
                     const auto ep = connectionEpoch_.load(std::memory_order_acquire);
+                    GlobalScheduler::instance().setLinkKind(kDefaultPort, false);
                     RJ_LOG("CONN_OK", "verified epoch=" + juce::String(ep));
                     GlobalScheduler::instance().reportConnectionVerified(kDefaultPort, juce::Time::currentTimeMillis());
                 }
@@ -1018,12 +1022,18 @@ private:
                     if (lanTarget.isNotEmpty())
                         ok = tryConnectTarget(lanTarget, true, 800);
                 }
-                else // "auto": USB first, instant automatic fallback to discovered Wi-Fi/Hotspot IP
+                else // "auto": v6.1 priority AOA > USB (adb) > discovered Wi-Fi/LAN
                 {
-                    ensureAdbForward();
-                    ok = tryConnectTarget("127.0.0.1", false, 200);
-                    if (!ok && lanTarget.isNotEmpty())
-                        ok = tryConnectTarget(lanTarget, true, 800);
+                    int aoaRes = tryConnectAoa();
+                    if (aoaRes == 1) ok = true;
+                    else if (aoaRes == 0) aoaSwitching = true;
+                    else
+                    {
+                        ensureAdbForward();
+                        ok = tryConnectTarget("127.0.0.1", false, 200);
+                        if (!ok && lanTarget.isNotEmpty())
+                            ok = tryConnectTarget(lanTarget, true, 800);
+                    }
                 }
 
                 if (ok)
@@ -1058,6 +1068,7 @@ private:
                 {
                     if (!aoa_->writeAll(pkt.data(), static_cast<int>(pkt.size()), 2500))
                     {
+                        RJ_LOG("AOA_ERR", "stage=tx kr=" + juce::String(aoa_->lastKr()));
                         setLastError("aoa_tx");
                         return false;
                     }

@@ -408,6 +408,8 @@ std::shared_ptr<InstanceState> getOrCreateInstance(uint32_t id) {
 }
 
 void handleMuxConnection(int fd) {
+    // v6.1: Match worker thread priority so UI switches (e.g. WeChat) do not starve packet dispatch.
+    setpriority(PRIO_PROCESS, 0, -16);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     int bufSz = 1024 * 1024;

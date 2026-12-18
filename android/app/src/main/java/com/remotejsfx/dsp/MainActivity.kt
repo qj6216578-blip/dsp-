@@ -77,8 +77,8 @@ class MainActivity : AppCompatActivity() {
 
                 statusView.text = when {
                     !running -> "状态：服务未启动"
-                    connected && aoaActive -> "状态：已连接电脑 (v6.0 USB AOA 直连)"
-                    connected -> "状态：已连接电脑 (v6.0 多路复用)"
+                    connected && aoaActive -> "状态：已连接电脑 (v6.1 USB AOA 直连)"
+                    connected -> "状态：已连接电脑 (v6.1 多路复用)"
                     else -> "状态：等待电脑连接 (USB / AOA / 局域网 19876)"
                 }
                 statusView.setTextColor(
@@ -205,7 +205,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "RemoteJSFX v6.0 外部 DSP 处理器"
+            text = "RemoteJSFX v6.1 外部 DSP 处理器"
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
