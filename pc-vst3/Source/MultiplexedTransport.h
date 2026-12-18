@@ -504,10 +504,13 @@ private:
             stopReader_.store(false);
             connectionEpoch_.fetch_add(1, std::memory_order_release);
             connected_.store(true);
+            RJ_LOG("AOA_OK", "opened_bulk_pipes");
             RJ_LOG("CONN_TRY", "mode=AOA");
             readerThread_ = std::thread([this, cand]() { readerLoopAoa(cand); });
             return 1;
         }
+        if (st == 0)
+            RJ_LOG("AOA_SWITCH", "start_accessory_sent_waiting_reenum");
         return st;
 #endif
     }

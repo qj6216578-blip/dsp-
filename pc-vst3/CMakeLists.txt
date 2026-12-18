@@ -54,6 +54,8 @@ target_sources(RemoteJSFX PRIVATE
     Source/PluginProcessor.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
+    Source/MacUsbAoa.cpp
+    Source/MacUsbAoa.h
 )
 
 target_include_directories(RemoteJSFX PRIVATE
