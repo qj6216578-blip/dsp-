@@ -59,7 +59,9 @@ std::mutex            gWriteMutex;
 std::mutex            gClientFdMutex;
 std::atomic<int>      gActiveClientFd{ -1 };
 std::atomic<bool>     gServerBusy{ false };
+std::atomic<uint64_t> gServerGen{ 0 };
 std::string           gCacheDir;
+std::mutex            gDeviceIdMutex;
 std::string           gDeviceId = "AndroidDevice";
 
 std::vector<int>      gBigCores;
@@ -190,6 +192,7 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload) {
     auto* ahdr = reinterpret_cast<const remotejsfx::AudioPayloadHeader*>(job.payload.data());
     uint32_t n = ahdr->num_samples;
     uint16_t ch = std::min<uint16_t>(ahdr->num_channels, 4);
+    if (n == 0 || ch == 0) return;
     const bool isDouble = (job.flags & remotejsfx::kFlagDoublePrecision) != 0;
     const bool isComp   = (job.flags & remotejsfx::kFlagCompressed) != 0;
     const uint8_t* rawInPtr = job.payload.data() + sizeof(*ahdr);
@@ -458,7 +461,11 @@ void handleMuxConnection(int fd) {
             hb.crash_flag = static_cast<uint8_t>(gPrevCrashFlag.load());
             hb.last_exit_reason = static_cast<uint32_t>(gLastExitReason.load());
             hb.active_instances = static_cast<uint32_t>(gActiveInstances.load());
-            std::strncpy(hb.device_id, gDeviceId.c_str(), sizeof(hb.device_id) - 1);
+            {
+                std::lock_guard<std::mutex> dlock(gDeviceIdMutex);
+                std::strncpy(hb.device_id, gDeviceId.c_str(), sizeof(hb.device_id) - 1);
+                hb.device_id[sizeof(hb.device_id) - 1] = '\0';
+            }
             sendPacket(fd, remotejsfx::MsgType::HeartbeatRes, 0, 0, &hb, sizeof(hb));
         } else if (type == remotejsfx::MsgType::ControlHint && payload.size() >= sizeof(remotejsfx::ControlHintPayload)) {
             auto* h = reinterpret_cast<const remotejsfx::ControlHintPayload*>(payload.data());
@@ -590,6 +597,7 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
     }
     listen(listenFd, 16);
 
+    gServerGen.fetch_add(1);
     gListenFd.store(listenFd);
     gRunning.store(true);
     startWorkerPool();
@@ -605,13 +613,14 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
     }
 
     stopWorkerPool();
-    close(listenFd);
-    gListenFd.store(-1);
+    int lfd = gListenFd.exchange(-1);
+    if (lfd >= 0) close(lfd);
     gServerBusy.store(false);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_DspForegroundService_stopDspServer(JNIEnv*, jobject) {
+    const uint64_t stopGen = gServerGen.load();
     bool sentOffline = false;
     {
         std::lock_guard<std::mutex> flock(gClientFdMutex);
@@ -622,8 +631,9 @@ Java_com_remotejsfx_dsp_DspForegroundService_stopDspServer(JNIEnv*, jobject) {
     }
     // Keep workers alive for 250ms so PC can pre-warm local ysfx & crossfade cleanly (zero glitch)
     if (sentOffline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
     }
+    if (gServerGen.load() != stopGen) return;
 
     gRunning.store(false);
     int lfd = gListenFd.exchange(-1);
@@ -649,7 +659,10 @@ Java_com_remotejsfx_dsp_MainActivity_updateSystemTelemetry(
     gLastExitReason.store(exitReason);
     if (devId) {
         const char* s = env->GetStringUTFChars(devId, nullptr);
-        if (s && s[0]) gDeviceId = s;
+        if (s && s[0]) {
+            std::lock_guard<std::mutex> dlock(gDeviceIdMutex);
+            gDeviceId = s;
+        }
         env->ReleaseStringUTFChars(devId, s);
     }
 }

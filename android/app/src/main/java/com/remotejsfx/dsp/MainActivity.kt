@@ -47,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     private var thermalTick = 0
     private var currentThermal = 0.0f
     private var sustainedActive = false
+    private var lastBtnClickMs = 0L
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -65,7 +66,10 @@ class MainActivity : AppCompatActivity() {
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && wantSustained != sustainedActive) {
                     sustainedActive = wantSustained
-                    window.setSustainedPerformanceMode(sustainedActive)
+                    try {
+                        window.setSustainedPerformanceMode(sustainedActive)
+                    } catch (_: Throwable) {
+                    }
                 }
 
                 statusView.text = when {
@@ -201,11 +205,19 @@ class MainActivity : AppCompatActivity() {
         val startBtn = Button(this).apply {
             text = "启动 DSP 服务"
             setOnClickListener {
-                val intent = Intent(this@MainActivity, DspForegroundService::class.java)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(intent)
-                } else {
-                    startService(intent)
+                val now = System.currentTimeMillis()
+                if (now - lastBtnClickMs < 600L) return@setOnClickListener
+                lastBtnClickMs = now
+                statusView.text = "状态：正在启动 DSP 服务..."
+                try {
+                    val intent = Intent(this@MainActivity, DspForegroundService::class.java)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(intent)
+                    } else {
+                        startService(intent)
+                    }
+                } catch (_: Throwable) {
+                    statusView.text = "状态：启动失败，请稍后重试"
                 }
             }
         }
@@ -213,8 +225,15 @@ class MainActivity : AppCompatActivity() {
         val stopBtn = Button(this).apply {
             text = "停止服务"
             setOnClickListener {
-                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
-                stopService(Intent(this@MainActivity, DspForegroundService::class.java))
+                val now = System.currentTimeMillis()
+                if (now - lastBtnClickMs < 600L) return@setOnClickListener
+                lastBtnClickMs = now
+                statusView.text = "状态：正在停止 DSP 服务..."
+                try {
+                    getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
+                    stopService(Intent(this@MainActivity, DspForegroundService::class.java))
+                } catch (_: Throwable) {
+                }
             }
         }
 

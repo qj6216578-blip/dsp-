@@ -33,16 +33,25 @@ class DspForegroundService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
             .build()
-        startForeground(NOTIF_ID, notif)
+        try {
+            startForeground(NOTIF_ID, notif)
+        } catch (_: Throwable) {
+            stopSelf()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val current = serverThread
-        if (current == null || !current.isAlive) {
-            val cachePath = cacheDir.absolutePath
-            serverThread = Thread({
-                startDspServer(19876, cachePath)
-            }, "RemoteJSFX-Server").apply { start() }
+        synchronized(DspForegroundService::class.java) {
+            val current = serverThread
+            if (current == null || !current.isAlive) {
+                val cachePath = cacheDir.absolutePath
+                serverThread = Thread({
+                    try {
+                        startDspServer(19876, cachePath)
+                    } catch (_: Throwable) {
+                    }
+                }, "RemoteJSFX-Server").apply { start() }
+            }
         }
         return START_STICKY
     }
