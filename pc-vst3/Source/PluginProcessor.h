@@ -68,6 +68,8 @@ public:
     bool isConnected() const { return remotejsfx::MultiplexedTransport::instance().isConnected(); }
     bool isUsingAndroid() const { return activeRouteAndroid_.load(); }
     bool isUsingDoubleTransport() const { return useDoubleTransport_.load(); }
+    float getBandwidthMBs() const { return remotejsfx::MultiplexedTransport::instance().getBandwidthMBs(); }
+    int getCompRatioPct() const { return remotejsfx::MultiplexedTransport::instance().getCompRatioPct(); }
     float getPhoneLoadPct() const { return remotejsfx::MultiplexedTransport::instance().getPhoneLoadPct(); }
     int getTracksOnPhone() const { return tracksOnPhone_.load(); }
     int getTotalTracks() const { return totalTracks_.load(); }
@@ -106,7 +108,7 @@ private:
     void timerCallback() override;
     void syncScriptAndParams();
     void onRemoteAudio(uint32_t seqId, int numSamples, int numChannels,
-                       bool isDouble, const uint8_t* data, size_t bytes, float rttMs);
+                       bool isDouble, const uint8_t* data, size_t bytes, float rttMs, float procMs);
     void parameterChanged(const juce::String& parameterID, float newValue) override;
     void parseJsfxSliders(const juce::String& source);
     void scanDependencies(const juce::File& scriptFile, const juce::String& source);
@@ -126,6 +128,7 @@ private:
     std::atomic<bool> scriptConfirmedOnPhone_{ false };
     uint32_t lastSyncedEpoch_ = 0;
     std::atomic<float> localCostMs_{ 0.1f };
+    std::atomic<float> androidCostMs_{ 0.0f };
     std::atomic<float> lastRttMs_{ 0.0f };
     std::atomic<bool> inputSilent_{ false };
     std::atomic<int> tracksOnPhone_{ 0 };
@@ -146,6 +149,9 @@ private:
     std::atomic<bool> rxPrimed_{ false };
 
     std::array<std::vector<double>, kMaxChannels> localDelayBuf_;
+    std::array<std::vector<double>, 2> remoteShadowBuf_;
+    int warmupBlocksLeft_ = 0;
+    int lateHoldStreak_ = 0;
     int localDelayWritePos_ = 0;
     int localDelayLen_ = 0;
 

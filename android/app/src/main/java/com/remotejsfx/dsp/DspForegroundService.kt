@@ -17,18 +17,18 @@ class DspForegroundService : Service() {
         }
         private const val CHANNEL_ID = "remotejsfx_dsp_channel"
         private const val NOTIF_ID = 1001
+        @Volatile
+        private var serverThread: Thread? = null
     }
 
     external fun startDspServer(port: Int, cacheDir: String)
     external fun stopDspServer()
 
-    private var serverThread: Thread? = null
-
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("RemoteJSFX v3 DSP Running")
+            .setContentTitle("RemoteJSFX v5 DSP Running")
             .setContentText("Listening on USB port 19876")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
@@ -37,17 +37,23 @@ class DspForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (serverThread == null || serverThread?.isAlive == false) {
+        val current = serverThread
+        if (current == null || !current.isAlive) {
             val cachePath = cacheDir.absolutePath
-            serverThread = Thread {
+            serverThread = Thread({
                 startDspServer(19876, cachePath)
-            }.apply { start() }
+            }, "RemoteJSFX-Server").apply { start() }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
-        stopDspServer()
+        Thread({
+            try {
+                stopDspServer()
+            } catch (_: Throwable) {
+            }
+        }, "RemoteJSFX-Stop").start()
         super.onDestroy()
     }
 

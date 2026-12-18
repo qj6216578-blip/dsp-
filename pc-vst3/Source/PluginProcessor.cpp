@@ -46,13 +46,15 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
     txPackD_.resize(4096 * kMaxChannels, 0.0);
     txPackF_.resize(4096 * kMaxChannels, 0.0f);
     remoteOutD_.resize(4096 * 2, 0.0);
+    for (int ch = 0; ch < 2; ++ch) remoteShadowBuf_[static_cast<size_t>(ch)].assign(4096, 0.0);
 
     remotejsfx::MultiplexedTransport::instance().registerClient(
         instanceId_,
-        [this](uint32_t seq, int n, int ch, bool dbl, const uint8_t* data, size_t bytes, float rtt) {
-            onRemoteAudio(seq, n, ch, dbl, data, bytes, rtt);
+        [this](uint32_t seq, int n, int ch, bool dbl, const uint8_t* data, size_t bytes, float rtt, float procMs) {
+            onRemoteAudio(seq, n, ch, dbl, data, bytes, rtt, procMs);
         },
         [this]() {
+            preWarmLocal_.store(true);
             wantAndroid_.store(false);
             scriptSyncedOnConn_.store(false);
     scriptConfirmedOnPhone_.store(false);
@@ -113,6 +115,8 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     if (txPackF_.size() < needed) txPackF_.resize(needed, 0.0f);
     if (remoteOutD_.size() < static_cast<size_t>(juce::jmax(4096, samplesPerBlock) * 2))
         remoteOutD_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock) * 2), 0.0);
+    for (int ch = 0; ch < 2; ++ch)
+        remoteShadowBuf_[static_cast<size_t>(ch)].assign(static_cast<size_t>(juce::jmax(4096, samplesPerBlock)), 0.0);
 
     localDelayLen_ = juce::jmax(1, samplesPerBlock * kPrimeBlocks);
     for (int ch = 0; ch < kMaxChannels; ++ch)
@@ -188,12 +192,14 @@ void RemoteJSFXProcessor::reloadLocalFx()
 }
 
 void RemoteJSFXProcessor::onRemoteAudio(uint32_t seqId, int numSamples, int numChannels,
-                                        bool isDouble, const uint8_t* data, size_t bytes, float rttMs)
+                                        bool isDouble, const uint8_t* data, size_t bytes, float rttMs, float procMs)
 {
     lastRttMs_.store(rttMs);
+    if (procMs > 0.01f)
+        androidCostMs_.store(androidCostMs_.load() > 0.01f ? (androidCostMs_.load() * 0.8f + procMs * 0.2f) : procMs);
     const double sr = currentSampleRate_.load();
     const float budget = (sr > 0.0) ? static_cast<float>((numSamples / sr) * 1000.0) : 42.67f;
-    remotejsfx::GlobalScheduler::instance().reportStableBlock(remotejsfx::kDefaultPort, rttMs, budget);
+    remotejsfx::GlobalScheduler::instance().reportStableBlock(remotejsfx::kDefaultPort, rttMs, budget, remotejsfx::MultiplexedTransport::instance().getBandwidthMBs());
 
     int wStart1, wSize1, wStart2, wSize2;
     rxFifo_.prepareToWrite(1, wStart1, wSize1, wStart2, wSize2);
@@ -326,24 +332,19 @@ void RemoteJSFXProcessor::timerCallback()
     st.connected = mux.isConnected() && scriptConfirmedOnPhone_.load();
     st.onAndroid = activeRouteAndroid_.load();
     st.isOfflineRender = isNonRealtime();
-    st.exportLocked = gGlobalExportLock.load();
     st.isSilent = inputSilent_.load();
     const double sr = currentSampleRate_.load();
     const int bs = currentBlockSize_.load();
     st.blockBudgetMs = (sr > 0.0) ? static_cast<float>((bs / sr) * 1000.0) : 42.67f;
     st.localCostMs = localCostMs_.load();
+    st.androidCostMs = androidCostMs_.load();
     st.lastRttMs = lastRttMs_.load();
+    st.curBandwidthMBs = mux.getBandwidthMBs();
     st.nowMs = juce::Time::currentTimeMillis();
 
     auto dec = remotejsfx::GlobalScheduler::instance().evaluate(st);
     tracksOnPhone_.store(dec.tracksOnPhone);
     totalTracks_.store(dec.totalTracks);
-
-    if (st.exportLocked && activeRouteAndroid_.load() && !dec.useAndroid)
-    {
-        std::lock_guard<std::mutex> lock(metaMutex_);
-        exportWarning_ = "Export Warning: Fell back to PC";
-    }
 
     wantAndroid_.store(dec.useAndroid);
     preWarmLocal_.store(dec.preWarmLocal);
@@ -616,37 +617,63 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
 
     auto& mux = remotejsfx::MultiplexedTransport::instance();
     const uint32_t curSeq = ++blockCounter_;
-    const bool shouldSendAndroid = mux.isConnected() && scriptConfirmedOnPhone_.load() && wantAndroid_.load();
+    const bool isOffline = isNonRealtime();
+    const bool connReady = mux.isConnected() && scriptConfirmedOnPhone_.load();
+
+    // --- OFFLINE RENDER: Synchronous uncompressed 64-bit double processing on Android ---
+    if (isOffline && connReady)
+    {
+        const size_t cnt = static_cast<size_t>(numSamples * useCh);
+        if (txPackD_.size() < cnt) txPackD_.resize(cnt);
+        for (int i = 0; i < numSamples; ++i)
+            for (int ch = 0; ch < useCh; ++ch)
+                txPackD_[static_cast<size_t>(i * useCh + ch)] = localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)];
+
+        std::vector<uint8_t> syncOut;
+        if (mux.processOfflineSync(instanceId_, curSeq, numSamples, useCh, isHeavyTrack_.load(),
+                                   txPackD_.data(), cnt * sizeof(double), syncOut, 800))
+        {
+            const auto* outD = reinterpret_cast<const double*>(syncOut.data());
+            const size_t availSamples = syncOut.size() / (sizeof(double) * 2);
+            const int copyN = juce::jmin(numSamples, static_cast<int>(availSamples));
+            for (int ch = 0; ch < numOut; ++ch)
+            {
+                double* dst = buffer.getWritePointer(ch);
+                for (int i = 0; i < copyN; ++i)
+                {
+                    double s = outD[static_cast<size_t>(i * 2 + ch)];
+                    dst[i] = std::isfinite(s) ? juce::jlimit(-2.0, 2.0, s) : 0.0;
+                }
+                for (int i = copyN; i < numSamples; ++i) dst[i] = 0.0;
+            }
+            useDoubleTransport_.store(true);
+            activeRouteAndroid_.store(true);
+            crossfadeMix_ = 1.0f;
+            return;
+        }
+    }
+
+    // --- ONLINE REAL-TIME MIXING: 32-bit float + bit-exact lossless compression ---
+    const bool shouldSendAndroid = connReady && wantAndroid_.load();
 
     if (shouldSendAndroid && !prevShouldSendAndroid_)
     {
         rxFifo_.reset();
         rxPrimed_.store(false);
+        warmupBlocksLeft_ = 3; // Silent 3-block state warm-up on Android before crossfading!
+        lateHoldStreak_ = 0;
     }
     prevShouldSendAndroid_ = shouldSendAndroid;
 
     if (shouldSendAndroid)
     {
-        const bool dbl = useDoubleTransport_.load();
         const size_t cnt = static_cast<size_t>(numSamples * useCh);
-        if (dbl)
-        {
-            if (txPackD_.size() < cnt) txPackD_.resize(cnt);
-            for (int i = 0; i < numSamples; ++i)
-                for (int ch = 0; ch < useCh; ++ch)
-                    txPackD_[static_cast<size_t>(i * useCh + ch)] = localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)];
-            mux.enqueueAudio(instanceId_, curSeq, numSamples, useCh, true, isHeavyTrack_.load(),
-                             txPackD_.data(), cnt * sizeof(double));
-        }
-        else
-        {
-            if (txPackF_.size() < cnt) txPackF_.resize(cnt);
-            for (int i = 0; i < numSamples; ++i)
-                for (int ch = 0; ch < useCh; ++ch)
-                    txPackF_[static_cast<size_t>(i * useCh + ch)] = static_cast<float>(localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)]);
-            mux.enqueueAudio(instanceId_, curSeq, numSamples, useCh, false, isHeavyTrack_.load(),
-                             txPackF_.data(), cnt * sizeof(float));
-        }
+        if (txPackF_.size() < cnt) txPackF_.resize(cnt);
+        for (int i = 0; i < numSamples; ++i)
+            for (int ch = 0; ch < useCh; ++ch)
+                txPackF_[static_cast<size_t>(i * useCh + ch)] = static_cast<float>(localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)]);
+        mux.enqueueAudio(instanceId_, curSeq, numSamples, useCh, false, isHeavyTrack_.load(),
+                         true, txPackF_.data(), cnt * sizeof(float));
     }
 
     bool remoteReady = false;
@@ -688,8 +715,17 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                     remoteOutD_[static_cast<size_t>(ch * numSamples + i)] = 0.0;
             }
             rxFifo_.finishedRead(1);
-            rxPrimed_.store(true);
-            remoteReady = true;
+            if (warmupBlocksLeft_ > 0)
+            {
+                --warmupBlocksLeft_;
+                remoteReady = false; // Stay on PC while Android internal DSP state warms up!
+            }
+            else
+            {
+                rxPrimed_.store(true);
+                remoteReady = true;
+                lateHoldStreak_ = 0;
+            }
             break;
         }
     }
@@ -698,7 +734,16 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         rxPrimed_.store(false);
     }
 
-    const bool needLocal = !remoteReady || crossfadeMix_ < 0.999f || !wantAndroid_.load() || preWarmLocal_.load();
+    // Same-timeline micro-hold (NO 128ms double-delay jump backwards into localDelayBuf_!)
+    bool usingMicroHold = false;
+    if (!remoteReady && shouldSendAndroid && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ == 0)
+    {
+        usingMicroHold = true;
+        ++lateHoldStreak_;
+        mux.recordDrop();
+    }
+
+    const bool needLocal = (!remoteReady && !usingMicroHold) || crossfadeMix_ < 0.999f || !wantAndroid_.load() || preWarmLocal_.load();
     if (needLocal)
     {
         const double* ins[4] = { localInD_[0].data(), localInD_[1].data(), localInD_[2].data(), localInD_[3].data() };
@@ -706,17 +751,20 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         processLocalDouble(ins, outs, numSamples, useCh);
     }
 
-    const float targetMix = remoteReady ? 1.0f : 0.0f;
-    bool prevRoute = activeRouteAndroid_.exchange(remoteReady);
-    if (prevRoute != remoteReady)
-        RJ_LOG("ROUTE", "inst=" + juce::String(instanceId_) + (remoteReady ? " PC->Android" : " Android->PC") + " drops=" + juce::String(mux.getDropCount()));
+    const float targetMix = (remoteReady || usingMicroHold) ? 1.0f : 0.0f;
+    bool prevRoute = activeRouteAndroid_.exchange(remoteReady || usingMicroHold);
+    if (prevRoute != (remoteReady || usingMicroHold))
+        RJ_LOG("ROUTE", "inst=" + juce::String(instanceId_)
+            + ((remoteReady || usingMicroHold) ? " PC->Android" : " Android->PC")
+            + " drops=" + juce::String(mux.getDropCount())
+            + " bw=" + juce::String(mux.getBandwidthMBs(), 1) + "MB/s");
 
     const float startMix = crossfadeMix_;
     const float endMix = (std::abs(targetMix - startMix) > 0.001f) ? targetMix : startMix;
     const float step = (endMix - startMix) / static_cast<float>(juce::jmax(1, numSamples));
     const int dLen = juce::jmax(1, localDelayLen_);
-
     const bool isCrossfading = (startMix != endMix);
+
     for (int i = 0; i < numSamples; ++i)
     {
         double gLocal = 1.0, gRemote = 0.0;
@@ -729,16 +777,27 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         const int readPos = (localDelayWritePos_ + 1) % dLen;
         for (int ch = 0; ch < numOut; ++ch)
         {
+            // localDelayBuf_ ONLY stores PC localOutD_ (never remoteSample -> zero double-delay!)
             double localSample = localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(readPos)];
-            double remoteSample = remoteReady ? remoteOutD_[static_cast<size_t>(ch * numSamples + i)] : localSample;
             if (needLocal)
                 localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(localDelayWritePos_)] = localOutD_[static_cast<size_t>(ch)][static_cast<size_t>(i)];
-            else
-                localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(localDelayWritePos_)] = remoteSample;
+
+            double remoteSample = localSample;
+            if (remoteReady)
+            {
+                remoteSample = remoteOutD_[static_cast<size_t>(ch * numSamples + i)];
+                remoteShadowBuf_[static_cast<size_t>(ch)][static_cast<size_t>(i)] = remoteSample;
+            }
+            else if (usingMicroHold)
+            {
+                // Gentle fade from same-timeline previous block instead of jumping 128ms back!
+                const double fade = 1.0 - (static_cast<double>(i) / static_cast<double>(juce::jmax(1, numSamples))) * 0.5;
+                remoteSample = remoteShadowBuf_[static_cast<size_t>(ch)][static_cast<size_t>(i)] * fade;
+            }
 
             double out = isCrossfading
                 ? (localSample * gLocal + remoteSample * gRemote)
-                : (remoteReady ? remoteSample : localSample);
+                : ((remoteReady || usingMicroHold) ? remoteSample : localSample);
             if (!std::isfinite(out)) out = 0.0;
             buffer.getWritePointer(ch)[i] = juce::jlimit(-2.0, 2.0, out);
         }

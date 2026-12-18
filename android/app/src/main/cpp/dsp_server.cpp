@@ -26,9 +26,10 @@
 #include <vector>
 
 #include "protocol.h"
+#include "wire_codec.h"
 #include "ysfx.h"
 
-#define LOG_TAG "RemoteJSFXv4"
+#define LOG_TAG "RemoteJSFXv5"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
 
@@ -55,7 +56,9 @@ std::atomic<int>      gWantSustainedPerf{ 0 };
 std::atomic<int>      gWantAdpf{ 0 };
 
 std::mutex            gWriteMutex;
+std::mutex            gClientFdMutex;
 std::atomic<int>      gActiveClientFd{ -1 };
+std::atomic<bool>     gServerBusy{ false };
 std::string           gCacheDir;
 std::string           gDeviceId = "AndroidDevice";
 
@@ -188,11 +191,23 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload) {
     uint32_t n = ahdr->num_samples;
     uint16_t ch = std::min<uint16_t>(ahdr->num_channels, 4);
     const bool isDouble = (job.flags & remotejsfx::kFlagDoublePrecision) != 0;
+    const bool isComp   = (job.flags & remotejsfx::kFlagCompressed) != 0;
+    const uint8_t* rawInPtr = job.payload.data() + sizeof(*ahdr);
+    size_t rawInBytes = job.payload.size() - sizeof(*ahdr);
+    std::vector<uint8_t> decompBuf;
+    if (isComp) {
+        const size_t elemSz = isDouble ? sizeof(double) : sizeof(float);
+        if (!remotejsfx::codec::decompressBitExact(rawInPtr, rawInBytes, elemSz, decompBuf))
+            return;
+        rawInPtr = decompBuf.data();
+        rawInBytes = decompBuf.size();
+    }
 
     {
         std::lock_guard<std::mutex> ilock(inst.mutex);
         if (isDouble) {
-            const double* inPtr = reinterpret_cast<const double*>(job.payload.data() + sizeof(*ahdr));
+            if (rawInBytes < static_cast<size_t>(n) * ch * sizeof(double)) return;
+            const double* inPtr = reinterpret_cast<const double*>(rawInPtr);
             for (int c = 0; c < 4; ++c) inst.inD[c].resize(n);
             for (int c = 0; c < 2; ++c) inst.outD[c].resize(n);
             for (uint32_t i = 0; i < n; ++i) {
@@ -217,7 +232,8 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload) {
                 outPtr[i * 2 + 1] = inst.outD[1][i];
             }
         } else {
-            const float* inPtr = reinterpret_cast<const float*>(job.payload.data() + sizeof(*ahdr));
+            if (rawInBytes < static_cast<size_t>(n) * ch * sizeof(float)) return;
+            const float* inPtr = reinterpret_cast<const float*>(rawInPtr);
             for (int c = 0; c < 4; ++c) inst.inF[c].resize(n);
             for (int c = 0; c < 2; ++c) inst.outF[c].resize(n);
             for (uint32_t i = 0; i < n; ++i) {
@@ -269,7 +285,24 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload) {
     gJitterMs.store(gJitterMs.load() * 0.85 + std::abs(procMs - prevMs) * 0.15);
     gPacketsProcessed.fetch_add(1, std::memory_order_relaxed);
 
+    auto* rhdrOut = reinterpret_cast<remotejsfx::AudioPayloadHeader*>(respPayload.data());
+    rhdrOut->proc_ms_x100 = static_cast<uint16_t>(std::clamp(procMs * 100.0, 0.0, 65535.0));
+
     uint16_t rflags = isDouble ? remotejsfx::kFlagDoublePrecision : 0;
+    if (!isDouble && respPayload.size() > sizeof(remotejsfx::AudioPayloadHeader) + 64) {
+        std::vector<uint8_t> compOut;
+        const uint8_t* rawOut = respPayload.data() + sizeof(remotejsfx::AudioPayloadHeader);
+        const size_t rawOutLen = respPayload.size() - sizeof(remotejsfx::AudioPayloadHeader);
+        if (remotejsfx::codec::compressBitExact(rawOut, rawOutLen, sizeof(float), compOut)) {
+            std::vector<uint8_t> packed(sizeof(remotejsfx::AudioPayloadHeader) + compOut.size());
+            std::memcpy(packed.data(), respPayload.data(), sizeof(remotejsfx::AudioPayloadHeader));
+            std::memcpy(packed.data() + sizeof(remotejsfx::AudioPayloadHeader), compOut.data(), compOut.size());
+            rflags |= remotejsfx::kFlagCompressed;
+            sendPacket(job.fd, remotejsfx::MsgType::AudioRes, rflags, job.instanceId,
+                       packed.data(), static_cast<uint32_t>(packed.size()));
+            return;
+        }
+    }
     sendPacket(job.fd, remotejsfx::MsgType::AudioRes, rflags, job.instanceId,
                respPayload.data(), static_cast<uint32_t>(respPayload.size()));
 }
@@ -348,7 +381,10 @@ void handleMuxConnection(int fd) {
     int bufSz = 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSz, sizeof(bufSz));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSz, sizeof(bufSz));
-    gActiveClientFd.store(fd);
+    {
+        std::lock_guard<std::mutex> flock(gClientFdMutex);
+        gActiveClientFd.store(fd);
+    }
     gActiveClients.fetch_add(1);
 
     std::vector<uint8_t> payload;
@@ -455,6 +491,45 @@ void handleMuxConnection(int fd) {
                 gLittleQCV.notify_one();
             }
             payload = std::vector<uint8_t>();
+        } else if (type == remotejsfx::MsgType::AudioBatch) {
+            size_t off = 0;
+            while (off + sizeof(remotejsfx::PacketHeader) <= payload.size()) {
+                remotejsfx::PacketHeader sh{};
+                std::memcpy(&sh, payload.data() + off, sizeof(sh));
+                if (sh.magic != remotejsfx::kMagic || off + sizeof(sh) + sh.payload_len > payload.size())
+                    break;
+                if (static_cast<remotejsfx::MsgType>(sh.msg_type) == remotejsfx::MsgType::AudioReq &&
+                    sh.payload_len >= sizeof(remotejsfx::AudioPayloadHeader)) {
+                    auto inst = getOrCreateInstance(sh.instance_id);
+                    bool hasFx = false;
+                    {
+                        std::lock_guard<std::mutex> ilock(inst->mutex);
+                        hasFx = (inst->fx != nullptr);
+                    }
+                    if (!hasFx) {
+                        sendPacket(fd, remotejsfx::MsgType::ScriptInfo, 0, sh.instance_id, nullptr, 0);
+                    } else {
+                        DspJob job;
+                        job.fd = fd;
+                        job.instanceId = sh.instance_id;
+                        job.flags = sh.flags;
+                        job.inst = std::move(inst);
+                        job.payload.assign(payload.data() + off + sizeof(sh),
+                                           payload.data() + off + sizeof(sh) + sh.payload_len);
+                        const bool heavy = (sh.flags & remotejsfx::kFlagHeavyCore) != 0;
+                        if (heavy) {
+                            size_t qLen = 0;
+                            { std::lock_guard<std::mutex> lock(gBigQMutex); gBigQueue.push_back(std::move(job)); qLen = gBigQueue.size(); }
+                            gBigQCV.notify_one();
+                            if (qLen >= 1) gLittleQCV.notify_one();
+                        } else {
+                            { std::lock_guard<std::mutex> lock(gLittleQMutex); gLittleQueue.push_back(std::move(job)); }
+                            gLittleQCV.notify_one();
+                        }
+                    }
+                }
+                off += sizeof(sh) + sh.payload_len;
+            }
         } else if (type == remotejsfx::MsgType::Unload) {
             std::lock_guard<std::mutex> lock(gInstMutex);
             auto it = gInstances.find(hdr.instance_id);
@@ -474,8 +549,11 @@ void handleMuxConnection(int fd) {
         gInstances.clear();
         gActiveInstances.store(0);
     }
-    gActiveClientFd.store(-1);
-    close(fd);
+    {
+        std::lock_guard<std::mutex> flock(gClientFdMutex);
+        gActiveClientFd.store(-1);
+        close(fd);
+    }
     gActiveClients.fetch_sub(1);
 }
 
@@ -483,6 +561,11 @@ void handleMuxConnection(int fd) {
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject, jint port, jstring cacheDir) {
+    bool expected = false;
+    if (!gServerBusy.compare_exchange_strong(expected, true)) {
+        LOGI("startDspServer ignored: previous instance still shutting down");
+        return;
+    }
     const char* cdir = env->GetStringUTFChars(cacheDir, nullptr);
     gCacheDir = cdir ? cdir : "";
     env->ReleaseStringUTFChars(cacheDir, cdir);
@@ -490,7 +573,7 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
     detectCpuTopology();
 
     int listenFd = socket(AF_INET, SOCK_STREAM, 0);
-    if (listenFd < 0) return;
+    if (listenFd < 0) { gServerBusy.store(false); return; }
 
     int opt = 1;
     setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -502,6 +585,7 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
 
     if (bind(listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         close(listenFd);
+        gServerBusy.store(false);
         return;
     }
     listen(listenFd, 16);
@@ -523,14 +607,22 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
     stopWorkerPool();
     close(listenFd);
     gListenFd.store(-1);
+    gServerBusy.store(false);
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_DspForegroundService_stopDspServer(JNIEnv*, jobject) {
-    int cfd = gActiveClientFd.load();
-    if (cfd >= 0) {
-        sendPacket(cfd, remotejsfx::MsgType::GoingOffline, 0, 0, nullptr, 0);
-        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    bool sentOffline = false;
+    {
+        std::lock_guard<std::mutex> flock(gClientFdMutex);
+        int cfd = gActiveClientFd.load();
+        if (cfd >= 0) {
+            sentOffline = sendPacket(cfd, remotejsfx::MsgType::GoingOffline, 0, 0, nullptr, 0);
+        }
+    }
+    // Keep workers alive for 250ms so PC can pre-warm local ysfx & crossfade cleanly (zero glitch)
+    if (sentOffline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
 
     gRunning.store(false);
@@ -539,7 +631,11 @@ Java_com_remotejsfx_dsp_DspForegroundService_stopDspServer(JNIEnv*, jobject) {
         shutdown(lfd, SHUT_RDWR);
         close(lfd);
     }
-    if (cfd >= 0) shutdown(cfd, SHUT_RDWR);
+    {
+        std::lock_guard<std::mutex> flock(gClientFdMutex);
+        int cfd = gActiveClientFd.load();
+        if (cfd >= 0) shutdown(cfd, SHUT_RDWR);
+    }
     gBigQCV.notify_all();
     gLittleQCV.notify_all();
 }

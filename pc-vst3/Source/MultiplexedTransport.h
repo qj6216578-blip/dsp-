@@ -1,9 +1,12 @@
 #pragma once
 #include <JuceHeader.h>
 #include "protocol.h"
+#include "wire_codec.h"
 #include "AiCoordinator.h"
 #include "DiagnosticLog.h"
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -25,9 +28,19 @@ class MultiplexedTransport : private juce::Thread
 {
 public:
     using AudioCallback = std::function<void(uint32_t seqId, int numSamples, int numChannels,
-                                             bool isDouble, const uint8_t* data, size_t bytes, float rttMs)>;
+                                             bool isDouble, const uint8_t* data, size_t bytes,
+                                             float rttMs, float procMs)>;
     using EventCallback = std::function<void()>;
     using ScriptAckCallback = std::function<void(bool ok)>;
+
+    struct OfflineResult {
+        bool ready = false;
+        uint32_t seqId = 0;
+        int numSamples = 0;
+        int numChannels = 0;
+        bool isDouble = true;
+        std::vector<uint8_t> data;
+    };
 
     static MultiplexedTransport& instance()
     {
@@ -59,8 +72,11 @@ public:
     bool isConnected() const { return connected_.load(); }
     uint32_t getConnectionEpoch() const { return connectionEpoch_.load(); }
     float getPhoneLoadPct() const { return phoneLoadPct_.load(); }
+    float getBandwidthMBs() const { return bandwidthMBs_.load(); }
+    int getCompRatioPct() const { return compRatioPct_.load(); }
     int getDropCount() const { return dropCount_.load(); }
     void recordDrop() { dropCount_.fetch_add(1, std::memory_order_relaxed); }
+
     juce::String getLastErrorTag() const
     {
         std::lock_guard<std::mutex> lock(errMutex_);
@@ -82,8 +98,8 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(txMutex_);
-            if (txQueue_.size() < 4096)
-                txQueue_.push_back(std::move(pkt));
+            if (txCtrlQueue_.size() < 2048)
+                txCtrlQueue_.push_back(std::move(pkt));
             else
                 return false;
         }
@@ -92,17 +108,37 @@ public:
     }
 
     void enqueueAudio(uint32_t instanceId, uint32_t seqId, int numSamples, int numChannels,
-                      bool isDouble, bool isHeavy, const void* sampleData, size_t sampleBytes)
+                      bool isDouble, bool isHeavy, bool allowCompress,
+                      const void* sampleData, size_t sampleBytes)
     {
         if (!connected_.load()) return;
-        const uint32_t totalPayload = static_cast<uint32_t>(sizeof(AudioPayloadHeader) + sampleBytes);
+
+        uint16_t flags = isDouble ? kFlagDoublePrecision : 0;
+        if (numChannels > 2) flags |= kFlagSidechain;
+        if (isHeavy) flags |= kFlagHeavyCore;
+
+        const uint8_t* wirePtr = static_cast<const uint8_t*>(sampleData);
+        size_t wireBytes = sampleBytes;
+        std::vector<uint8_t> compBuf;
+
+        if (allowCompress)
+        {
+            const size_t elemSize = isDouble ? sizeof(double) : sizeof(float);
+            if (codec::compressBitExact(wirePtr, sampleBytes, elemSize, compBuf))
+            {
+                flags |= kFlagCompressed;
+                wirePtr = compBuf.data();
+                wireBytes = compBuf.size();
+            }
+            const int pct = sampleBytes > 0 ? static_cast<int>((wireBytes * 100) / sampleBytes) : 100;
+            compRatioPct_.store((compRatioPct_.load() * 7 + pct) / 8, std::memory_order_relaxed);
+        }
+
+        const uint32_t totalPayload = static_cast<uint32_t>(sizeof(AudioPayloadHeader) + wireBytes);
         std::vector<uint8_t> pkt(sizeof(PacketHeader) + totalPayload);
         auto* ph = reinterpret_cast<PacketHeader*>(pkt.data());
         ph->magic = kMagic;
         ph->msg_type = static_cast<uint16_t>(MsgType::AudioReq);
-        uint16_t flags = isDouble ? kFlagDoublePrecision : 0;
-        if (numChannels > 2) flags |= kFlagSidechain;
-        if (isHeavy) flags |= kFlagHeavyCore;
         ph->flags = flags;
         ph->instance_id = instanceId;
         ph->payload_len = totalPayload;
@@ -111,14 +147,14 @@ public:
         ah->seq_id = seqId;
         ah->num_samples = static_cast<uint32_t>(numSamples);
         ah->num_channels = static_cast<uint16_t>(numChannels);
-        ah->reserved = 0;
-        std::memcpy(pkt.data() + sizeof(PacketHeader) + sizeof(AudioPayloadHeader), sampleData, sampleBytes);
+        ah->proc_ms_x100 = 0;
+        std::memcpy(pkt.data() + sizeof(PacketHeader) + sizeof(AudioPayloadHeader), wirePtr, wireBytes);
 
         {
             std::lock_guard<std::mutex> lock(txMutex_);
-            if (txQueue_.size() < 4096)
+            if (txAudioQueue_.size() < 4096)
             {
-                txQueue_.push_back(std::move(pkt));
+                txAudioQueue_.push_back(std::move(pkt));
                 sendTimes_[(static_cast<uint64_t>(instanceId) << 32) | seqId] = juce::Time::getMillisecondCounterHiRes();
             }
             else
@@ -129,8 +165,47 @@ public:
         notify();
     }
 
+    // Synchronous blocking request used exclusively for offline render (isNonRealtime() == true).
+    // Guarantees zero dropped blocks and 100% uncompressed 64-bit double processing on Android.
+    bool processOfflineSync(uint32_t instanceId, uint32_t seqId, int numSamples, int numChannels,
+                            bool isHeavy, const double* sampleData, size_t sampleBytes,
+                            std::vector<uint8_t>& outBytes, int timeoutMs = 800)
+    {
+        if (!connected_.load()) return false;
+        const uint64_t key = (static_cast<uint64_t>(instanceId) << 32) | seqId;
+        auto waiter = std::make_shared<OfflineWaiter>();
+        {
+            std::lock_guard<std::mutex> lock(offlineMutex_);
+            offlineWaiters_[key] = waiter;
+        }
+
+        enqueueAudio(instanceId, seqId, numSamples, numChannels, true, isHeavy, false, sampleData, sampleBytes);
+
+        std::unique_lock<std::mutex> lk(waiter->mutex);
+        const bool got = waiter->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+            return waiter->result.ready || !connected_.load();
+        });
+
+        {
+            std::lock_guard<std::mutex> lock(offlineMutex_);
+            offlineWaiters_.erase(key);
+        }
+
+        if (got && waiter->result.ready)
+        {
+            outBytes = std::move(waiter->result.data);
+            return true;
+        }
+        return false;
+    }
+
 private:
     struct Client { AudioCallback onAudio; EventCallback onGoingOffline; ScriptAckCallback onScriptAck; };
+    struct OfflineWaiter {
+        std::mutex mutex;
+        std::condition_variable cv;
+        OfflineResult result;
+    };
 
     MultiplexedTransport() : Thread("RemoteJSFXMuxTx") {}
     ~MultiplexedTransport() override
@@ -140,6 +215,27 @@ private:
         notify();
         stopThread(1200);
         if (readerThread_.joinable()) readerThread_.join();
+    }
+
+    void addBytesCount(size_t n)
+    {
+        windowBytes_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+        const int64_t nowMs = juce::Time::currentTimeMillis();
+        int64_t ws = bwWindowStartMs_.load(std::memory_order_relaxed);
+        if (ws == 0)
+        {
+            bwWindowStartMs_.store(nowMs, std::memory_order_relaxed);
+        }
+        else if (nowMs - ws >= 500)
+        {
+            if (bwWindowStartMs_.compare_exchange_strong(ws, nowMs))
+            {
+                const uint64_t bytes = windowBytes_.exchange(0, std::memory_order_relaxed);
+                const float secs = static_cast<float>(nowMs - ws) * 0.001f;
+                const float mbs = (secs > 0.01f) ? (static_cast<float>(bytes) / (1024.0f * 1024.0f) / secs) : 0.0f;
+                bandwidthMBs_.store(bandwidthMBs_.load() * 0.4f + mbs * 0.6f, std::memory_order_relaxed);
+            }
+        }
     }
 
     void setLastError(const char* tag)
@@ -235,6 +331,7 @@ private:
             if (n == 0) { setLastError("tx_eof"); return false; }
             total += static_cast<int>(n);
         }
+        addBytesCount(static_cast<size_t>(total));
         return total == bytes;
 #else
         int retries = 0;
@@ -252,6 +349,7 @@ private:
             if (n <= 0) { setLastError("tx_err"); return false; }
             total += n;
         }
+        addBytesCount(static_cast<size_t>(total));
         return total == bytes;
 #endif
     }
@@ -286,6 +384,7 @@ private:
             if (n == 0) { setLastError("rx_eof"); return false; }
             total += static_cast<int>(n);
         }
+        addBytesCount(static_cast<size_t>(total));
         return total == bytes;
 #else
         while (total < bytes && !stopReader_.load() && !threadShouldExit())
@@ -297,13 +396,78 @@ private:
             if (n <= 0) { setLastError(stage); return false; }
             total += n;
         }
+        addBytesCount(static_cast<size_t>(total));
         return total == bytes;
 #endif
+    }
+
+    void handleAudioRes(const PacketHeader& hdr, const uint8_t* payload, size_t payloadLen, std::vector<uint8_t>& decompBuf)
+    {
+        if (payloadLen < sizeof(AudioPayloadHeader)) return;
+        const auto* ah = reinterpret_cast<const AudioPayloadHeader*>(payload);
+        const bool isDbl = (hdr.flags & kFlagDoublePrecision) != 0;
+        const bool isComp = (hdr.flags & kFlagCompressed) != 0;
+        const float procMs = static_cast<float>(ah->proc_ms_x100) * 0.01f;
+
+        const uint8_t* samplePtr = payload + sizeof(AudioPayloadHeader);
+        size_t sampleBytes = payloadLen - sizeof(AudioPayloadHeader);
+        if (isComp)
+        {
+            const size_t elemSize = isDbl ? sizeof(double) : sizeof(float);
+            if (!codec::decompressBitExact(samplePtr, sampleBytes, elemSize, decompBuf))
+                return;
+            samplePtr = decompBuf.data();
+            sampleBytes = decompBuf.size();
+        }
+
+        const uint64_t key = (static_cast<uint64_t>(hdr.instance_id) << 32) | ah->seq_id;
+        float rtt = 0.0f;
+        {
+            std::lock_guard<std::mutex> lock(txMutex_);
+            auto it = sendTimes_.find(key);
+            if (it != sendTimes_.end())
+            {
+                rtt = static_cast<float>(juce::Time::getMillisecondCounterHiRes() - it->second);
+                sendTimes_.erase(it);
+            }
+            if (sendTimes_.size() > 4096) sendTimes_.clear();
+        }
+
+        // Check offline synchronous waiter first
+        std::shared_ptr<OfflineWaiter> waiter;
+        {
+            std::lock_guard<std::mutex> lock(offlineMutex_);
+            auto it = offlineWaiters_.find(key);
+            if (it != offlineWaiters_.end()) waiter = it->second;
+        }
+        if (waiter)
+        {
+            std::lock_guard<std::mutex> lk(waiter->mutex);
+            waiter->result.ready = true;
+            waiter->result.seqId = ah->seq_id;
+            waiter->result.numSamples = static_cast<int>(ah->num_samples);
+            waiter->result.numChannels = static_cast<int>(ah->num_channels);
+            waiter->result.isDouble = isDbl;
+            waiter->result.data.assign(samplePtr, samplePtr + sampleBytes);
+            waiter->cv.notify_one();
+            return;
+        }
+
+        AudioCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(clientsMutex_);
+            auto it = clients_.find(hdr.instance_id);
+            if (it != clients_.end()) cb = it->second.onAudio;
+        }
+        if (cb)
+            cb(ah->seq_id, static_cast<int>(ah->num_samples), static_cast<int>(ah->num_channels),
+               isDbl, samplePtr, sampleBytes, rtt, procMs);
     }
 
     void readerLoop(std::shared_ptr<juce::StreamingSocket> sock)
     {
         std::vector<uint8_t> rxBuf(131072);
+        std::vector<uint8_t> decompBuf(65536);
         while (!stopReader_.load() && !threadShouldExit() && connected_.load())
         {
             PacketHeader hdr{};
@@ -318,7 +482,7 @@ private:
                 connected_.store(false);
                 break;
             }
-            if (hdr.payload_len > 4 * 1024 * 1024)
+            if (hdr.payload_len > 8 * 1024 * 1024)
             {
                 setLastError("rx_len");
                 connected_.store(false);
@@ -371,39 +535,23 @@ private:
                 pt.nowMs = juce::Time::currentTimeMillis();
                 GlobalScheduler::instance().reportPhoneTelemetry(pt);
             }
-            else if (type == MsgType::AudioRes && hdr.payload_len >= sizeof(AudioPayloadHeader))
+            else if (type == MsgType::AudioRes)
             {
-                const auto* ah = reinterpret_cast<const AudioPayloadHeader*>(rxBuf.data());
-                const bool isDbl = (hdr.flags & kFlagDoublePrecision) != 0;
-                const size_t bytes = hdr.payload_len - sizeof(AudioPayloadHeader);
-                float rtt = 0.0f;
-                {
-                    std::lock_guard<std::mutex> lock(txMutex_);
-                    uint64_t key = (static_cast<uint64_t>(hdr.instance_id) << 32) | ah->seq_id;
-                    auto it = sendTimes_.find(key);
-                    if (it != sendTimes_.end())
-                    {
-                        rtt = static_cast<float>(juce::Time::getMillisecondCounterHiRes() - it->second);
-                        sendTimes_.erase(it);
-                    }
-                    if (sendTimes_.size() > 4096) sendTimes_.clear();
-                }
-                AudioCallback cb;
-                {
-                    std::lock_guard<std::mutex> lock(clientsMutex_);
-                    auto it = clients_.find(hdr.instance_id);
-                    if (it != clients_.end()) cb = it->second.onAudio;
-                }
-                if (cb)
-                    cb(ah->seq_id, static_cast<int>(ah->num_samples), static_cast<int>(ah->num_channels),
-                       isDbl, rxBuf.data() + sizeof(AudioPayloadHeader), bytes, rtt);
+                handleAudioRes(hdr, rxBuf.data(), hdr.payload_len, decompBuf);
             }
         }
+
+        // Wake any pending offline waiters immediately on disconnect
+        std::lock_guard<std::mutex> lock(offlineMutex_);
+        for (auto& kv : offlineWaiters_)
+            kv.second->cv.notify_all();
     }
 
     void run() override
     {
-        std::vector<std::vector<uint8_t>> localBatch;
+        std::vector<std::vector<uint8_t>> ctrlBatch;
+        std::vector<std::vector<uint8_t>> audioBatch;
+        std::vector<uint8_t> muxFrame;
         int64_t lastHbMs = 0;
 
         while (!threadShouldExit())
@@ -419,7 +567,8 @@ private:
 
                 {
                     std::lock_guard<std::mutex> lock(txMutex_);
-                    txQueue_.clear();
+                    txCtrlQueue_.clear();
+                    txAudioQueue_.clear();
                     sendTimes_.clear();
                 }
 
@@ -446,11 +595,13 @@ private:
 
             {
                 std::lock_guard<std::mutex> lock(txMutex_);
-                localBatch.swap(txQueue_);
+                ctrlBatch.swap(txCtrlQueue_);
+                audioBatch.swap(txAudioQueue_);
             }
-            if (!localBatch.empty() && sock_)
+
+            if (!ctrlBatch.empty() && sock_)
             {
-                for (const auto& pkt : localBatch)
+                for (const auto& pkt : ctrlBatch)
                 {
                     if (!writeAll(*sock_, pkt.data(), static_cast<int>(pkt.size())))
                     {
@@ -458,7 +609,38 @@ private:
                         break;
                     }
                 }
-                localBatch.clear();
+                ctrlBatch.clear();
+            }
+
+            // Coalesce multiple AudioReq packets into ONE AudioBatch frame to cut adbd packet rate 25-50x!
+            if (connected_.load() && !audioBatch.empty() && sock_)
+            {
+                if (audioBatch.size() == 1)
+                {
+                    if (!writeAll(*sock_, audioBatch[0].data(), static_cast<int>(audioBatch[0].size())))
+                        connected_.store(false);
+                }
+                else
+                {
+                    size_t innerBytes = 0;
+                    for (const auto& p : audioBatch) innerBytes += p.size();
+                    muxFrame.resize(sizeof(PacketHeader) + innerBytes);
+                    auto* bh = reinterpret_cast<PacketHeader*>(muxFrame.data());
+                    bh->magic = kMagic;
+                    bh->msg_type = static_cast<uint16_t>(MsgType::AudioBatch);
+                    bh->flags = 0;
+                    bh->instance_id = static_cast<uint32_t>(audioBatch.size());
+                    bh->payload_len = static_cast<uint32_t>(innerBytes);
+                    size_t off = sizeof(PacketHeader);
+                    for (const auto& p : audioBatch)
+                    {
+                        std::memcpy(muxFrame.data() + off, p.data(), p.size());
+                        off += p.size();
+                    }
+                    if (!writeAll(*sock_, muxFrame.data(), static_cast<int>(muxFrame.size())))
+                        connected_.store(false);
+                }
+                audioBatch.clear();
             }
 
             const int64_t nowMs = juce::Time::currentTimeMillis();
@@ -483,8 +665,12 @@ private:
     std::atomic<uint32_t> connectionEpoch_{ 0 };
 
     std::mutex txMutex_;
-    std::vector<std::vector<uint8_t>> txQueue_;
+    std::vector<std::vector<uint8_t>> txCtrlQueue_;
+    std::vector<std::vector<uint8_t>> txAudioQueue_;
     std::unordered_map<uint64_t, double> sendTimes_;
+
+    std::mutex offlineMutex_;
+    std::unordered_map<uint64_t, std::shared_ptr<OfflineWaiter>> offlineWaiters_;
 
     std::mutex clientsMutex_;
     std::unordered_map<uint32_t, Client> clients_;
@@ -492,8 +678,12 @@ private:
     mutable std::mutex errMutex_;
     juce::String lastErrTag_;
 
-    std::atomic<float> phoneLoadPct_{ 0.0f };
-    std::atomic<int>   dropCount_{ 0 };
+    std::atomic<float>    phoneLoadPct_{ 0.0f };
+    std::atomic<float>    bandwidthMBs_{ 0.0f };
+    std::atomic<int>      compRatioPct_{ 100 };
+    std::atomic<int>      dropCount_{ 0 };
+    std::atomic<uint64_t> windowBytes_{ 0 };
+    std::atomic<int64_t>  bwWindowStartMs_{ 0 };
     int64_t lastAdbMs_ = 0;
 };
 

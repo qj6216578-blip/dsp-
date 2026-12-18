@@ -169,7 +169,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         if (!locked)
             processor_.clearExportWarning();
     };
-    addAndMakeVisible(lockButton_);
+    lockButton_.setVisible(false);
 
     addAndMakeVisible(statusLabel_);
     warningLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffff5252));
@@ -383,14 +383,18 @@ void RemoteJSFXEditor::timerCallback()
     const int onP = processor_.getTracksOnPhone();
     const int totT = processor_.getTotalTracks();
     const int loadInt = juce::roundToInt(processor_.getPhoneLoadPct());
+    const float bwMBs = processor_.getBandwidthMBs();
+    const int compPct = processor_.getCompRatioPct();
     const int drops = remotejsfx::MultiplexedTransport::instance().getDropCount();
     juce::String fleetInfo = (totT > 0)
-        ? (" [" + juce::String(onP) + "/" + juce::String(totT) + " " + juce::String(loadInt) + "% d" + juce::String(drops) + "]")
+        ? (" [" + juce::String(onP) + "/" + juce::String(totT)
+           + " " + juce::String(loadInt) + "% "
+           + juce::String(bwMBs, 1) + "MB/s c" + juce::String(compPct) + "% d" + juce::String(drops) + "]")
         : juce::String();
 
     juce::String mode;
     if (processor_.isUsingAndroid())
-        mode = (processor_.isUsingDoubleTransport() ? "Android 64b" : "Android 32b") + fleetInfo;
+        mode = (processor_.isUsingDoubleTransport() ? "Android 64b [OFFLINE]" : "Android 32b") + fleetInfo;
     else if (processor_.isConnected())
         mode = "PC Local" + fleetInfo;
     else
@@ -528,8 +532,11 @@ void RemoteJSFXEditor::resized()
     auto top = area.removeFromTop(32);
     loadButton_.setBounds(top.removeFromLeft(110));
     top.removeFromLeft(8);
-    lockButton_.setBounds(top.removeFromRight(105));
-    top.removeFromRight(8);
+    if (lockButton_.isVisible())
+    {
+        lockButton_.setBounds(top.removeFromRight(105));
+        top.removeFromRight(8);
+    }
     statusLabel_.setBounds(top);
 
     if (warningLabel_.isVisible())
