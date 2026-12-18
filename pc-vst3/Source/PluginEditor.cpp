@@ -171,6 +171,36 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     };
     lockButton_.setVisible(false);
 
+    modeCombo_.addItem("Auto", 1);
+    modeCombo_.addItem("USB", 2);
+    modeCombo_.addItem("LAN", 3);
+    {
+        auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
+        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : 1), juce::dontSendNotification);
+    }
+    modeCombo_.onChange = [this] {
+        int id = modeCombo_.getSelectedId();
+        remotejsfx::MultiplexedTransport::instance().setTransportMode(id == 2 ? "usb" : (id == 3 ? "lan" : "auto"));
+    };
+    addAndMakeVisible(modeCombo_);
+
+    targetHostEditor_.setText(remotejsfx::MultiplexedTransport::instance().getTargetHost(), false);
+    targetHostEditor_.setTextToShowWhenEmpty("Auto IP", juce::Colours::grey);
+    targetHostEditor_.setTooltip("Optional manual IP override (leave blank for automatic UDP discovery)");
+    targetHostEditor_.onReturnKey = [this] {
+        remotejsfx::MultiplexedTransport::instance().setTargetHost(targetHostEditor_.getText());
+        auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
+        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : 1), juce::dontSendNotification);
+    };
+    addAndMakeVisible(targetHostEditor_);
+
+    applyHostButton_.onClick = [this] {
+        remotejsfx::MultiplexedTransport::instance().setTargetHost(targetHostEditor_.getText());
+        auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
+        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : 1), juce::dontSendNotification);
+    };
+    addAndMakeVisible(applyHostButton_);
+
     addAndMakeVisible(statusLabel_);
     warningLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffff5252));
     warningLabel_.setFont(juce::Font(juce::FontOptions(12.0f)));
@@ -392,15 +422,22 @@ void RemoteJSFXEditor::timerCallback()
            + juce::String(bwMBs, 1) + "MB/s c" + juce::String(compPct) + "% d" + juce::String(drops) + "]")
         : juce::String();
 
+    const bool isLan = remotejsfx::MultiplexedTransport::instance().isActiveLan();
+    const juce::String selMode = remotejsfx::MultiplexedTransport::instance().getTransportMode();
+    const int wantId = (selMode == "usb") ? 2 : ((selMode == "lan") ? 3 : 1);
+    if (modeCombo_.getSelectedId() != wantId)
+        modeCombo_.setSelectedId(wantId, juce::dontSendNotification);
+    const juce::String linkTag = processor_.isConnected() ? (isLan ? " LAN" : " USB")
+                                                        : (" " + selMode.toUpperCase());
     juce::String mode;
     if (processor_.isUsingAndroid())
-        mode = (processor_.isUsingDoubleTransport() ? "Android 64b [OFFLINE]" : "Android 32b") + fleetInfo;
+        mode = (processor_.isUsingDoubleTransport() ? "Android 64b [OFFLINE]" : ("Android 32b" + linkTag)) + fleetInfo;
     else if (processor_.isConnected())
-        mode = "PC Local" + fleetInfo;
+        mode = "PC Local" + linkTag + fleetInfo;
     else
     {
         auto errTag = remotejsfx::MultiplexedTransport::instance().getLastErrorTag();
-        mode = errTag.isNotEmpty() ? ("PC Local [" + errTag + "]") : juce::String("PC Local");
+        mode = errTag.isNotEmpty() ? ("PC Local" + linkTag + " [" + errTag + "]") : ("PC Local" + linkTag);
     }
 
     if (locked)
@@ -537,6 +574,12 @@ void RemoteJSFXEditor::resized()
         lockButton_.setBounds(top.removeFromRight(105));
         top.removeFromRight(8);
     }
+    applyHostButton_.setBounds(top.removeFromRight(48));
+    top.removeFromRight(4);
+    targetHostEditor_.setBounds(top.removeFromRight(96));
+    top.removeFromRight(4);
+    modeCombo_.setBounds(top.removeFromRight(66));
+    top.removeFromRight(8);
     statusLabel_.setBounds(top);
 
     if (warningLabel_.isVisible())

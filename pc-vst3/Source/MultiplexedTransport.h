@@ -84,6 +84,95 @@ public:
         return lastErrTag_;
     }
 
+    // Mode: "auto" (USB preferred + auto failover to discovered Wi-Fi/Hotspot),
+    //       "usb"  (force 127.0.0.1 adb forward),
+    //       "lan"  (force auto-discovered Wi-Fi/Hotspot IP or manual override).
+    void setTransportMode(const juce::String& rawMode)
+    {
+        juce::String m = rawMode.trim().toLowerCase();
+        if (m != "usb" && m != "lan") m = "auto";
+        bool changed = false;
+        juce::String hostNow;
+        {
+            std::lock_guard<std::mutex> lock(hostMutex_);
+            if (transportMode_ != m)
+            {
+                transportMode_ = m;
+                changed = true;
+            }
+            hostNow = manualHost_;
+        }
+        saveTransportConfig(m, hostNow);
+        if (changed)
+        {
+            RJ_LOG("CONN_MODE", "mode=" + m);
+            forceReconnect_.store(true);
+            connected_.store(false);
+            reconnectBackoffMs_.store(300);
+            notify();
+        }
+    }
+
+    juce::String getTransportMode() const
+    {
+        std::lock_guard<std::mutex> lock(hostMutex_);
+        return transportMode_;
+    }
+
+    void setTargetHost(const juce::String& rawHost)
+    {
+        juce::String cleaned = rawHost.trim();
+        if (cleaned.equalsIgnoreCase("auto") || cleaned.isEmpty())
+            cleaned.clear();
+        else if (cleaned.equalsIgnoreCase("usb") || cleaned.equalsIgnoreCase("localhost"))
+            cleaned = "127.0.0.1";
+
+        juce::String newMode;
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(hostMutex_);
+            newMode = cleaned.isEmpty() ? juce::String("auto")
+                    : (isUsbHost(cleaned) ? juce::String("usb") : juce::String("lan"));
+            if (manualHost_ != cleaned || transportMode_ != newMode)
+            {
+                manualHost_ = cleaned;
+                transportMode_ = newMode;
+                changed = true;
+            }
+        }
+        saveTransportConfig(newMode, cleaned);
+        if (changed)
+        {
+            RJ_LOG("CONN_TARGET", "mode=" + newMode + " host=" + (cleaned.isEmpty() ? juce::String("AUTO") : cleaned));
+            forceReconnect_.store(true);
+            connected_.store(false);
+            reconnectBackoffMs_.store(300);
+            notify();
+        }
+    }
+
+    juce::String getTargetHost() const
+    {
+        std::lock_guard<std::mutex> lock(hostMutex_);
+        return manualHost_;
+    }
+
+    juce::String getDiscoveredIp() const
+    {
+        std::lock_guard<std::mutex> lock(hostMutex_);
+        return discoveredIp_;
+    }
+
+    bool isActiveLan() const
+    {
+        return activeLinkIsLan_.load(std::memory_order_relaxed);
+    }
+
+    bool isLanMode() const
+    {
+        return activeLinkIsLan_.load(std::memory_order_relaxed);
+    }
+
     bool sendPacket(MsgType type, uint16_t flags, uint32_t instanceId, const void* payload, uint32_t size)
     {
         if (!connected_.load()) return false;
@@ -199,14 +288,16 @@ private:
         OfflineResult result;
     };
 
-    MultiplexedTransport() : Thread("RemoteJSFXMuxTx") {}
+    MultiplexedTransport() : Thread("RemoteJSFXMuxTx") { loadTransportConfig(); }
     ~MultiplexedTransport() override
     {
         signalThreadShouldExit();
         stopReader_.store(true);
+        stopDiscovery_.store(true);
         notify();
         stopThread(1200);
         if (readerThread_.joinable()) readerThread_.join();
+        if (discoveryThread_.joinable()) discoveryThread_.join();
     }
 
     void addBytesCount(size_t n)
@@ -256,6 +347,118 @@ private:
 #else
         juce::ignoreUnused(sock);
 #endif
+    }
+
+    static bool isUsbHost(const juce::String& h)
+    {
+        return h.isEmpty() || h == "127.0.0.1" || h.equalsIgnoreCase("localhost");
+    }
+
+    static juce::File getTransportConfigFile()
+    {
+        auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                       .getChildFile("RemoteJSFX");
+        dir.createDirectory();
+        return dir.getChildFile("transport.cfg");
+    }
+
+    void loadTransportConfig()
+    {
+        auto f = getTransportConfigFile();
+        if (!f.existsAsFile()) return;
+        std::lock_guard<std::mutex> lock(hostMutex_);
+        for (const auto& l : juce::StringArray::fromLines(f.loadFileAsString()))
+        {
+            if (l.startsWith("mode="))
+            {
+                juce::String m = l.substring(5).trim().toLowerCase();
+                if (m == "auto" || m == "usb" || m == "lan")
+                    transportMode_ = m;
+            }
+            else if (l.startsWith("host="))
+            {
+                juce::String h = l.substring(5).trim();
+                if (h == "127.0.0.1") h.clear();
+                manualHost_ = h;
+            }
+        }
+    }
+
+    static void saveTransportConfig(const juce::String& mode, const juce::String& host)
+    {
+        auto f = getTransportConfigFile();
+        f.replaceWithText("mode=" + mode + "\nhost=" + host + "\n");
+    }
+
+    void startDiscoveryIfNeeded()
+    {
+        bool expected = false;
+        if (discoveryStarted_.compare_exchange_strong(expected, true))
+        {
+            stopDiscovery_.store(false);
+            discoveryThread_ = std::thread([this]() { discoveryLoop(); });
+        }
+    }
+
+    void discoveryLoop()
+    {
+        juce::DatagramSocket udp(true);
+        if (!udp.bindToPort(19877))
+        {
+            RJ_LOG("DISC_ERR", "bind_19877_failed");
+            return;
+        }
+        RJ_LOG("DISC_OK", "listening_udp_19877");
+        char buf[256];
+        while (!stopDiscovery_.load() && !threadShouldExit())
+        {
+            if (udp.waitUntilReady(true, 300) <= 0)
+                continue;
+            juce::String senderIp;
+            int senderPort = 0;
+            int n = udp.read(buf, static_cast<int>(sizeof(buf) - 1), false, senderIp, senderPort);
+            if (n <= 0 || senderIp.isEmpty() || senderIp == "127.0.0.1")
+                continue;
+            buf[n] = '\0';
+            juce::String msg = juce::String::fromUTF8(buf).trim();
+            if (!msg.startsWith("RJFX1:"))
+                continue;
+
+            bool isNew = false;
+            {
+                std::lock_guard<std::mutex> lock(hostMutex_);
+                if (discoveredIp_ != senderIp)
+                {
+                    discoveredIp_ = senderIp;
+                    isNew = true;
+                }
+                lastBeaconMs_.store(juce::Time::currentTimeMillis(), std::memory_order_relaxed);
+            }
+            if (isNew)
+                RJ_LOG("DISC_FOUND", "ip=" + senderIp + " msg=" + msg);
+        }
+    }
+
+    bool tryConnectTarget(const juce::String& ip, bool isLan, int timeoutMs)
+    {
+        auto cand = std::make_shared<juce::StreamingSocket>();
+        if (!cand->connect(ip, kDefaultPort, timeoutMs))
+            return false;
+
+        tuneSocket(*cand);
+        sock_ = cand;
+        activeLinkIsLan_.store(isLan, std::memory_order_relaxed);
+        sessionVerified_.store(false);
+        gracefulOffline_.store(false);
+        const int64_t connNow = juce::Time::currentTimeMillis();
+        sessionStartMs_.store(connNow);
+        lastRxAnyMs_.store(connNow);
+        stopReader_.store(false);
+        connectionEpoch_.fetch_add(1, std::memory_order_release);
+        connected_.store(true);
+        RJ_LOG("CONN_TRY", (isLan ? "mode=LAN ip=" : "mode=USB ip=") + ip);
+        readerThread_ = std::thread([this, cand]() { readerLoop(cand); });
+        return true;
     }
 
     void ensureAdbForward()
@@ -554,9 +757,9 @@ private:
 
     void run() override
     {
+        startDiscoveryIfNeeded();
         std::vector<std::vector<uint8_t>> ctrlBatch;
         std::vector<std::vector<uint8_t>> audioBatch;
-        std::vector<uint8_t> muxFrame;
         int64_t lastHbMs = 0;
 
         while (!threadShouldExit())
@@ -569,10 +772,11 @@ private:
                 const bool wasGraceful = gracefulOffline_.exchange(false);
                 const int64_t sessDurMs = (sessionStartMs_.load() > 0) ? (discNowMs - sessionStartMs_.load()) : 0;
 
-                // Only penalize AI safe ceilings on real mid-session drops, never on fake adb-forward EOFs
-                // or graceful Android foreground-service restarts.
-                if (hadSocket && wasVerified && !wasGraceful && sessDurMs >= 500)
-                    GlobalScheduler::instance().reportConnectionDrop(kDefaultPort, discNowMs);
+                const bool wasForcedSwitch = forceReconnect_.exchange(false);
+                // Only penalize AI safe ceilings on real mid-session drops, never on fake adb-forward EOFs,
+                // user-initiated host switches, or graceful Android foreground-service restarts.
+                if (hadSocket && wasVerified && !wasGraceful && !wasForcedSwitch && sessDurMs >= 500)
+                    GlobalScheduler::instance().reportConnectionDrop(kDefaultPort, discNowMs, getLastErrorTag());
 
                 connected_.store(false);
                 stopReader_.store(true);
@@ -596,26 +800,46 @@ private:
                     if (threadShouldExit()) break;
                 }
 
-                ensureAdbForward();
-                auto cand = std::make_shared<juce::StreamingSocket>();
-                if (cand->connect("127.0.0.1", kDefaultPort, 200))
+                juce::String mode;
+                juce::String manualIp;
+                juce::String discIp;
                 {
-                    tuneSocket(*cand);
-                    sock_ = cand;
-                    sessionVerified_.store(false);
-                    gracefulOffline_.store(false);
-                    const int64_t connNow = juce::Time::currentTimeMillis();
-                    sessionStartMs_.store(connNow);
-                    lastRxAnyMs_.store(connNow);
-                    stopReader_.store(false);
-                    connectionEpoch_.fetch_add(1, std::memory_order_release);
-                    connected_.store(true);
+                    std::lock_guard<std::mutex> lock(hostMutex_);
+                    mode = transportMode_;
+                    manualIp = manualHost_;
+                    discIp = discoveredIp_;
+                }
+                const int64_t beaconAge = juce::Time::currentTimeMillis() - lastBeaconMs_.load(std::memory_order_relaxed);
+                const bool hasFreshLan = discIp.isNotEmpty() && beaconAge < 6000;
+                const juce::String lanTarget = (manualIp.isNotEmpty() && !isUsbHost(manualIp)) ? manualIp
+                                             : (hasFreshLan ? discIp : juce::String());
+
+                bool ok = false;
+                if (mode == "usb")
+                {
+                    ensureAdbForward();
+                    ok = tryConnectTarget("127.0.0.1", false, 200);
+                }
+                else if (mode == "lan")
+                {
+                    if (lanTarget.isNotEmpty())
+                        ok = tryConnectTarget(lanTarget, true, 600);
+                }
+                else // "auto": USB first, instant automatic fallback to discovered Wi-Fi/Hotspot IP
+                {
+                    ensureAdbForward();
+                    ok = tryConnectTarget("127.0.0.1", false, 200);
+                    if (!ok && lanTarget.isNotEmpty())
+                        ok = tryConnectTarget(lanTarget, true, 600);
+                }
+
+                if (ok)
+                {
                     lastHbMs = 0;
-                    readerThread_ = std::thread([this, cand]() { readerLoop(cand); });
                 }
                 else
                 {
-                    setLastError("conn");
+                    setLastError(mode == "lan" && lanTarget.isEmpty() ? "no_beacon" : "conn");
                     const int delay = reconnectBackoffMs_.load();
                     reconnectBackoffMs_.store(std::min(delay * 2, 2000));
                     wait(delay);
@@ -705,6 +929,16 @@ private:
 
     mutable std::mutex errMutex_;
     juce::String lastErrTag_;
+    mutable std::mutex hostMutex_;
+    juce::String transportMode_{ "auto" };
+    juce::String manualHost_;
+    juce::String discoveredIp_;
+    std::atomic<int64_t> lastBeaconMs_{ 0 };
+    std::atomic<bool> activeLinkIsLan_{ false };
+    std::atomic<bool> forceReconnect_{ false };
+    std::thread discoveryThread_;
+    std::atomic<bool> discoveryStarted_{ false };
+    std::atomic<bool> stopDiscovery_{ false };
 
     std::atomic<float>    phoneLoadPct_{ 0.0f };
     std::atomic<float>    bandwidthMBs_{ 0.0f };

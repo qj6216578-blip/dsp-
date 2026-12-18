@@ -118,7 +118,7 @@ public:
         }
     }
 
-    void reportConnectionDrop(int port, int64_t nowMs)
+    void reportConnectionDrop(int port, int64_t nowMs, const juce::String& reason = {})
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& dev = phones_[port];
@@ -130,29 +130,32 @@ public:
         const float peakL = (dev.peakLoadBeforeTrip > 15.0f) ? dev.peakLoadBeforeTrip : dev.ewmaLoad;
         const float peakB = (dev.peakBwBeforeTrip > 2.0f) ? dev.peakBwBeforeTrip : dev.ewmaBandwidthMBs;
 
-        // Attribute the trip to whichever ceiling was actually closer to its limit!
-        const bool bwBound = (peakB > dev.safeBandwidthMBs * 0.72f) && (peakL < 60.0f);
+        // v5.6: Transport disconnects (rx_eof, rx_stale, tx_to, etc.) must NOT be misclassified as CPU overload!
+        const bool isTransportErr =
+            reason.startsWith("rx_") || reason.startsWith("tx_") || reason == "offline" || reason == "conn";
+        const bool bwBound = (peakB > dev.safeBandwidthMBs * 0.75f) && (peakL < 65.0f);
+        const char* learnedType = "TRANSPORT";
         if (bwBound)
         {
-            dev.safeBandwidthMBs = juce::jlimit(8.0f, 38.0f, std::min(dev.safeBandwidthMBs, peakB * 0.85f));
-        }
-        else if (peakL > 25.0f)
-        {
-            dev.safeLoadCeiling = juce::jlimit(50.0f, 94.0f, std::min(dev.safeLoadCeiling, peakL * 0.88f));
-        }
-        else if (peakB > 6.0f)
-        {
+            learnedType = "BW";
             dev.safeBandwidthMBs = juce::jlimit(8.0f, 38.0f, std::min(dev.safeBandwidthMBs, peakB * 0.88f));
         }
+        else if (!isTransportErr && peakL > 65.0f)
+        {
+            learnedType = "CPU";
+            dev.safeLoadCeiling = juce::jlimit(55.0f, 94.0f, std::min(dev.safeLoadCeiling, peakL * 0.90f));
+        }
 
-        static constexpr int kHoldMs[] = { 5000, 10000, 20000, 30000, 30000 };
-        dev.reclaimHoldUntilMs = nowMs + kHoldMs[std::min(dev.tripStreak - 1, 4)];
+        static constexpr int kHoldMs[] = { 4000, 8000, 15000, 22000, 30000 };
+        const int holdMs = kHoldMs[std::min(dev.tripStreak - 1, 4)];
+        dev.reclaimHoldUntilMs = nowMs + holdMs;
         dev.peakLoadBeforeTrip = 0.0f;
         dev.peakBwBeforeTrip = 0.0f;
-        RJ_LOG("AI_DROP_LEARN", (bwBound ? "type=BW" : "type=CPU")
-            + juce::String(" safeLoad=") + juce::String(dev.safeLoadCeiling, 1) + "%"
+        RJ_LOG("AI_DROP_LEARN", juce::String("type=") + learnedType
+            + (reason.isNotEmpty() ? (" reason=" + reason) : juce::String())
+            + " safeLoad=" + juce::String(dev.safeLoadCeiling, 1) + "%"
             + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
-            + " holdMs=" + juce::String(kHoldMs[std::min(dev.tripStreak - 1, 4)]));
+            + " holdMs=" + juce::String(holdMs));
         saveProfileLocked(dev);
     }
 
@@ -160,15 +163,19 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& dev = phones_[port];
-        // Once a real handshake succeeds again, never keep a stale long lockout alive.
-        const int64_t maxSettle = nowMs + 2000;
+        // v5.6: Short settle window + gentler ramp-in so 10-20 tracks don't slam the transport immediately.
+        const int64_t maxSettle = nowMs + 2500;
         if (dev.reclaimHoldUntilMs > maxSettle)
             dev.reclaimHoldUntilMs = maxSettle;
+        else if (dev.reclaimHoldUntilMs < nowMs + 1500)
+            dev.reclaimHoldUntilMs = nowMs + 1500;
+        dev.reclaimRampUntilMs = nowMs + 14000;
+        dev.ewmaRttMs = 0.0f;
         if (dev.tripStreak > 0 && nowMs - dev.lastTripMs > 15000)
             dev.tripStreak = 0;
         RJ_LOG("AI_CONN_VERIFIED", "port=" + juce::String(port)
             + " holdLeftMs=" + juce::String(std::max<int64_t>(0, dev.reclaimHoldUntilMs - nowMs))
-            + " streak=" + juce::String(dev.tripStreak));
+            + " rampMs=14000 streak=" + juce::String(dev.tripStreak));
     }
 
     AiDecision evaluate(const TrackSnapshot& snap)
@@ -328,6 +335,7 @@ private:
         int64_t      lastReclaimMs      = 0;
         int64_t      lastTripMs         = 0;
         int64_t      reclaimHoldUntilMs = 0;
+        int64_t      reclaimRampUntilMs = 0;
     };
 
     void rebalanceAllLocked(int64_t nowMs)
@@ -412,11 +420,13 @@ private:
                         + (bwDanger ? " [BW]" : " [CPU]"));
                 }
             }
-            else if (!thermalDanger && !memDanger && nowMs >= dev.reclaimHoldUntilMs && nowMs - dev.lastReclaimMs >= 550)
+            else if (!thermalDanger && !memDanger && nowMs >= dev.reclaimHoldUntilMs
+                     && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1400 : 900))
             {
+                const bool rttSpiking = (dev.ewmaRttMs > 75.0f);
                 const float cpuHeadroom = (dev.safeLoadCeiling - 5.0f) - dev.ewmaLoad;
                 const float bwHeadroom  = (dev.safeBandwidthMBs - 2.0f) - dev.ewmaBandwidthMBs;
-                if (cpuHeadroom > 0.5f && bwHeadroom > 0.4f)
+                if (!rttSpiking && cpuHeadroom > 0.5f && bwHeadroom > 0.4f)
                 {
                     // Value-density reclaiming: ALWAYS put the HIGHEST ROI (heaviest) track on Android first!
                     TrackEntry* best = nullptr;
@@ -450,7 +460,7 @@ private:
         auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                        .getChildFile("RemoteJSFX");
         dir.createDirectory();
-        return dir.getChildFile("ai_v5_" + (devId.isEmpty() ? juce::String("default") : devId) + ".cfg");
+        return dir.getChildFile("ai_v56_" + (devId.isEmpty() ? juce::String("default") : devId) + ".cfg");
     }
 
     static void loadProfileLocked(PhoneEntry& dev)

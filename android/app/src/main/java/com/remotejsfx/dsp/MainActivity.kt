@@ -74,8 +74,8 @@ class MainActivity : AppCompatActivity() {
 
                 statusView.text = when {
                     !running -> "状态：服务未启动"
-                    connected -> "状态：已连接电脑 (v5 合包+无损压缩多路复用)"
-                    else -> "状态：等待电脑连接 (USB 19876)"
+                    connected -> "状态：已连接电脑 (v5.7 多路复用)"
+                    else -> "状态：等待电脑连接 (USB / 热点自动发现 19876)"
                 }
                 statusView.setTextColor(
                     when {
@@ -174,7 +174,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "RemoteJSFX v5 外部 DSP 处理器"
+            text = "RemoteJSFX v5.7 外部 DSP 处理器"
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)

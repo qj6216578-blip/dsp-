@@ -1,6 +1,8 @@
 #include <jni.h>
 #include <android/log.h>
 #include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sched.h>
@@ -591,6 +593,55 @@ void handleMuxConnection(int fd) {
     gActiveClients.fetch_sub(1);
 }
 
+void runDiscoveryBeacon(int tcpPort) {
+    constexpr int kBeaconPort = 19877;
+    int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (ufd < 0) {
+        LOGE("UDP beacon socket failed: errno=%d", errno);
+        return;
+    }
+    int yes = 1;
+    setsockopt(ufd, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
+    LOGI("UDP auto-discovery beacon started on port %d -> tcp %d", kBeaconPort, tcpPort);
+
+    while (gRunning.load()) {
+        std::string dev;
+        {
+            std::lock_guard<std::mutex> dlock(gDeviceIdMutex);
+            dev = gDeviceId.empty() ? "Android" : gDeviceId;
+        }
+        std::string msg = "RJFX1:" + std::to_string(tcpPort) + ":" + dev;
+
+        // 1) Limited broadcast
+        sockaddr_in bcast{};
+        bcast.sin_family = AF_INET;
+        bcast.sin_port = htons(kBeaconPort);
+        bcast.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+        sendto(ufd, msg.data(), msg.size(), 0, reinterpret_cast<sockaddr*>(&bcast), sizeof(bcast));
+
+        // 2) Per-interface subnet broadcast (more reliable on Android Hotspot / HyperOS)
+        ifaddrs* ifap = nullptr;
+        if (getifaddrs(&ifap) == 0 && ifap) {
+            for (ifaddrs* ifa = ifap; ifa; ifa = ifa->ifa_next) {
+                if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+                if ((ifa->ifa_flags & IFF_UP) == 0 || (ifa->ifa_flags & IFF_LOOPBACK) != 0) continue;
+                if ((ifa->ifa_flags & IFF_BROADCAST) != 0 && ifa->ifa_broadaddr && ifa->ifa_broadaddr->sa_family == AF_INET) {
+                    sockaddr_in dst = *reinterpret_cast<sockaddr_in*>(ifa->ifa_broadaddr);
+                    dst.sin_port = htons(kBeaconPort);
+                    sendto(ufd, msg.data(), msg.size(), 0, reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+                }
+            }
+            freeifaddrs(ifap);
+        }
+
+        for (int s = 0; s < 10 && gRunning.load(); ++s)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    close(ufd);
+    LOGI("UDP auto-discovery beacon stopped");
+}
+
 } // namespace
 
 extern "C" JNIEXPORT void JNICALL
@@ -628,7 +679,8 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
     gListenFd.store(listenFd);
     gRunning.store(true);
     startWorkerPool();
-    LOGI("RemoteJSFX v4 Multiplexed DSP Server listening on %d", port);
+    std::thread beaconThread(runDiscoveryBeacon, static_cast<int>(port));
+    LOGI("RemoteJSFX v5.7 Multiplexed DSP Server listening on %d (+UDP beacon 19877)", port);
 
     while (gRunning.load()) {
         int clientFd = accept(listenFd, nullptr, nullptr);
@@ -639,6 +691,8 @@ Java_com_remotejsfx_dsp_DspForegroundService_startDspServer(JNIEnv* env, jobject
         handleMuxConnection(clientFd);
     }
 
+    gRunning.store(false);
+    if (beaconThread.joinable()) beaconThread.join();
     stopWorkerPool();
     int lfd = gListenFd.exchange(-1);
     if (lfd >= 0) close(lfd);
