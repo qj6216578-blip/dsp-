@@ -779,6 +779,11 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 + " lag=" + juce::String(lastLag)
                 + " rxQ=" + juce::String(rxFifo_.getNumReady())
                 + " rtt=" + juce::String(lastRttMs_.load(), 1) + "ms");
+            remotejsfx::GlobalScheduler::instance().reportLinkCongestion(
+                remotejsfx::kDefaultPort,
+                juce::Time::currentTimeMillis(),
+                lastRttMs_.load(),
+                mux.getBandwidthMBs());
         }
     }
 

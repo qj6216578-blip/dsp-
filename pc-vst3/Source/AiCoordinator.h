@@ -68,9 +68,11 @@ public:
         if (dev.isAoaLink != isAoa)
         {
             dev.isAoaLink = isAoa;
-            dev.safeBandwidthMBs = isAoa ? 26.0f : 22.0f;
+            dev.safeBandwidthMBs = 22.0f;
             dev.ewmaBandwidthMBs = 0.0f;
-            dev.bwProbeBlocks = 0;
+            dev.bwProbeStartMs = 0;
+            dev.recentResyncCount = 0;
+            dev.congestionDangerUntilMs = 0;
             if (dev.deviceId.isNotEmpty())
                 loadProfileLocked(dev);
             RJ_LOG("AI_LINK_PROFILE", juce::String(isAoa ? "AOA" : "TCP")
@@ -134,20 +136,73 @@ public:
                 saveProfileLocked(dev);
             }
         }
-        // v6.1: Upward safeBW probing when link runs cleanly near its current ceiling.
-        const float bwCap = dev.isAoaLink ? 32.0f : 24.0f;
-        if (margin > budgetMs * 0.25f && dev.tripStreak == 0
-            && dev.ewmaBandwidthMBs > dev.safeBandwidthMBs * 0.78f
-            && dev.safeBandwidthMBs < bwCap)
+        // v6.2: Wall-clock gated safeBW probing (never per-track call counts).
+        // Requires 20s of continuous zero-resync, low-RTT stability near the current ceiling.
+        const int64_t nowMs = juce::Time::currentTimeMillis();
+        const float bwCap = dev.isAoaLink ? 24.0f : 22.0f;
+        const bool cleanForProbe =
+            margin > budgetMs * 0.25f
+            && dev.tripStreak == 0
+            && dev.ewmaRttMs < 80.0f
+            && (dev.lastCongestionMs == 0 || (nowMs - dev.lastCongestionMs) > 15000)
+            && dev.ewmaBandwidthMBs > dev.safeBandwidthMBs * 0.80f
+            && dev.safeBandwidthMBs < bwCap;
+        if (cleanForProbe)
         {
-            if (++dev.bwProbeBlocks > 800)
+            if (dev.bwProbeStartMs == 0)
+                dev.bwProbeStartMs = nowMs;
+            else if (nowMs - dev.bwProbeStartMs >= 20000)
             {
-                dev.bwProbeBlocks = 0;
-                dev.safeBandwidthMBs = juce::jmin(bwCap, dev.safeBandwidthMBs + 1.5f);
+                dev.bwProbeStartMs = nowMs;
+                dev.safeBandwidthMBs = juce::jmin(bwCap, dev.safeBandwidthMBs + 0.5f);
                 RJ_LOG("AI_BW_PROBE", juce::String(dev.isAoaLink ? "AOA" : "TCP")
                     + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
                     + " curBW=" + juce::String(dev.ewmaBandwidthMBs, 1) + "MB/s");
-                saveProfileLocked(dev);
+                dev.profileDirty = true;
+            }
+        }
+        else
+        {
+            dev.bwProbeStartMs = 0;
+        }
+    }
+
+    // v6.2: Audio-thread safe congestion signal (called on RX_RESYNC without disk I/O).
+    void reportLinkCongestion(int port, int64_t nowMs, float rttMs, float curBandwidthMBs)
+    {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        auto& dev = phones_[port];
+        dev.bwProbeStartMs = 0;
+        dev.lastCongestionMs = nowMs;
+        if (dev.congestionWindowStartMs == 0 || (nowMs - dev.congestionWindowStartMs) > 3000)
+        {
+            dev.congestionWindowStartMs = nowMs;
+            dev.recentResyncCount = 1;
+        }
+        else
+        {
+            ++dev.recentResyncCount;
+        }
+
+        const bool severeRtt = (rttMs > 120.0f && curBandwidthMBs > 12.0f);
+        if (dev.recentResyncCount >= 3 || severeRtt)
+        {
+            dev.congestionDangerUntilMs = nowMs + 4500;
+            if (curBandwidthMBs > 8.0f && (dev.lastBwBackoffMs == 0 || (nowMs - dev.lastBwBackoffMs) >= 3000))
+            {
+                dev.lastBwBackoffMs = nowMs;
+                const float targetBw = juce::jlimit(10.0f, 24.0f, std::min(dev.safeBandwidthMBs - 0.5f, curBandwidthMBs * 0.90f));
+                if (targetBw < dev.safeBandwidthMBs - 0.05f)
+                {
+                    dev.safeBandwidthMBs = targetBw;
+                    dev.profileDirty = true;
+                    RJ_LOG("AI_BW_BACKOFF", juce::String(dev.isAoaLink ? "AOA" : "TCP")
+                        + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
+                        + " curBW=" + juce::String(curBandwidthMBs, 1) + "MB/s"
+                        + " resyncs=" + juce::String(dev.recentResyncCount)
+                        + " rtt=" + juce::String(rttMs, 1) + "ms");
+                }
             }
         }
     }
@@ -355,26 +410,32 @@ private:
         float        ewmaRttMs          = 0.0f;
         float        ewmaBandwidthMBs   = 0.0f;
         float        safeLoadCeiling    = 90.0f;
-        float        safeBandwidthMBs   = 26.0f; // Conservative USB 2.0 adb safe default
-        float        safeThermalCeiling = 0.88f;
-        float        peakLoadBeforeTrip = 0.0f;
-        float        peakBwBeforeTrip   = 0.0f;
-        int          bigCores           = 2;
-        int          littleCores        = 6;
-        int          stableBlocks       = 0;
-        int          bwProbeBlocks      = 0;
-        bool         isAoaLink          = false;
-        int          totalSheds         = 0;
-        int          tripStreak         = 0;
-        uint32_t     activeInstances    = 0;
-        uint8_t      memPressure        = 0;
-        bool         crashRecorded      = false;
-        int64_t      lastSeenMs         = 0;
-        int64_t      lastShedMs         = 0;
-        int64_t      lastReclaimMs      = 0;
-        int64_t      lastTripMs         = 0;
-        int64_t      reclaimHoldUntilMs = 0;
-        int64_t      reclaimRampUntilMs = 0;
+        float        safeBandwidthMBs        = 22.0f; // Conservative USB 2.0 AOA/adb safe default
+        float        safeThermalCeiling      = 0.88f;
+        float        peakLoadBeforeTrip      = 0.0f;
+        float        peakBwBeforeTrip        = 0.0f;
+        int          bigCores                = 2;
+        int          littleCores             = 6;
+        int          stableBlocks            = 0;
+        int64_t      bwProbeStartMs          = 0;
+        int64_t      lastCongestionMs        = 0;
+        int64_t      congestionWindowStartMs = 0;
+        int64_t      congestionDangerUntilMs = 0;
+        int64_t      lastBwBackoffMs         = 0;
+        int          recentResyncCount       = 0;
+        bool         profileDirty            = false;
+        bool         isAoaLink               = false;
+        int          totalSheds              = 0;
+        int          tripStreak              = 0;
+        uint32_t     activeInstances         = 0;
+        uint8_t      memPressure             = 0;
+        bool         crashRecorded           = false;
+        int64_t      lastSeenMs              = 0;
+        int64_t      lastShedMs              = 0;
+        int64_t      lastReclaimMs           = 0;
+        int64_t      lastTripMs              = 0;
+        int64_t      reclaimHoldUntilMs      = 0;
+        int64_t      reclaimRampUntilMs      = 0;
     };
 
     void rebalanceAllLocked(int64_t nowMs)
@@ -410,6 +471,12 @@ private:
             if (dev.tripStreak > 0 && nowMs - dev.lastTripMs > 20000)
                 dev.tripStreak = 0;
 
+            if (dev.profileDirty)
+            {
+                dev.profileDirty = false;
+                saveProfileLocked(dev);
+            }
+
             if (dev.ewmaLoad > dev.peakLoadBeforeTrip) dev.peakLoadBeforeTrip = dev.ewmaLoad;
             if (dev.ewmaBandwidthMBs > dev.peakBwBeforeTrip) dev.peakBwBeforeTrip = dev.ewmaBandwidthMBs;
 
@@ -417,7 +484,9 @@ private:
             const bool thermalDanger = (dev.thermalHeadroom >= dev.safeThermalCeiling);
             const bool memDanger = (dev.memPressure >= 2);
             const bool bwDanger = (dev.ewmaBandwidthMBs > dev.safeBandwidthMBs);
-            const bool overloaded = thermalDanger || memDanger || bwDanger ||
+            const bool congDanger = (nowMs < dev.congestionDangerUntilMs)
+                                    || (dev.ewmaRttMs > 125.0f && dev.ewmaBandwidthMBs > 10.0f);
+            const bool overloaded = thermalDanger || memDanger || bwDanger || congDanger ||
                                     (predictedLoad > dev.safeLoadCeiling) ||
                                     (dev.ewmaLoad > dev.safeLoadCeiling - 3.0f && dev.jitterMs > 14.0f);
 
@@ -456,10 +525,12 @@ private:
                         + " roi=" + juce::String(victim->roiScore, 2)
                         + " load=" + juce::String(dev.ewmaLoad, 1) + "%"
                         + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1) + "/" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
-                        + (bwDanger ? " [BW]" : " [CPU]"));
+                        + (congDanger ? " [CONG]" : (bwDanger ? " [BW]" : " [CPU]")));
                 }
             }
-            else if (!thermalDanger && !memDanger && nowMs >= dev.reclaimHoldUntilMs
+            else if (!thermalDanger && !memDanger && !congDanger
+                     && (dev.lastCongestionMs == 0 || nowMs - dev.lastCongestionMs >= 4000)
+                     && nowMs >= dev.reclaimHoldUntilMs
                      && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1400 : 900))
             {
                 const bool rttSpiking = (dev.ewmaRttMs > 75.0f);
@@ -499,7 +570,7 @@ private:
         auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                        .getChildFile("RemoteJSFX");
         dir.createDirectory();
-        const juce::String prefix = isAoa ? "ai_v61_aoa_" : "ai_v56_";
+        const juce::String prefix = isAoa ? "ai_v62_aoa_" : "ai_v56_";
         return dir.getChildFile(prefix + (devId.isEmpty() ? juce::String("default") : devId) + ".cfg");
     }
 
@@ -512,7 +583,7 @@ private:
             if (l.startsWith("safeLoad="))
                 dev.safeLoadCeiling = juce::jlimit(50.0f, 95.0f, l.substring(9).getFloatValue());
             else if (l.startsWith("safeBW="))
-                dev.safeBandwidthMBs = juce::jlimit(8.0f, 38.0f, l.substring(7).getFloatValue());
+                dev.safeBandwidthMBs = juce::jlimit(8.0f, dev.isAoaLink ? 24.5f : 26.0f, l.substring(7).getFloatValue());
             else if (l.startsWith("safeThermal="))
                 dev.safeThermalCeiling = juce::jlimit(0.65f, 0.98f, l.substring(12).getFloatValue());
         }
