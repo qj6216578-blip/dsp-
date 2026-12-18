@@ -657,14 +657,44 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
 
     if (shouldSendAndroid && !prevShouldSendAndroid_)
     {
-        rxFifo_.reset();
+        // Drain stale packets safely on consumer thread (do not reset() while producer writes)
+        const int ready = rxFifo_.getNumReady();
+        if (ready > 0)
+        {
+            int rStart1, rSize1, rStart2, rSize2;
+            rxFifo_.prepareToRead(ready, rStart1, rSize1, rStart2, rSize2);
+            rxFifo_.finishedRead(rSize1 + rSize2);
+        }
         rxPrimed_.store(false);
         warmupBlocksLeft_ = 3; // Silent 3-block state warm-up on Android before crossfading!
         lateHoldStreak_ = 0;
+        missStreak_ = 0;
+        reSyncCooldown_ = 0;
     }
     prevShouldSendAndroid_ = shouldSendAndroid;
 
-    if (shouldSendAndroid)
+    // Self-healing re-sync cooldown: pause sending briefly so Android worker queues drain cleanly
+    if (shouldSendAndroid && reSyncCooldown_ > 0)
+    {
+        const int ready = rxFifo_.getNumReady();
+        if (ready > 0)
+        {
+            int rStart1, rSize1, rStart2, rSize2;
+            rxFifo_.prepareToRead(ready, rStart1, rSize1, rStart2, rSize2);
+            rxFifo_.finishedRead(rSize1 + rSize2);
+        }
+        --reSyncCooldown_;
+        if (reSyncCooldown_ == 0)
+        {
+            warmupBlocksLeft_ = 3;
+            missStreak_ = 0;
+            lateHoldStreak_ = 0;
+            rxPrimed_.store(false);
+        }
+    }
+
+    const bool activeSend = shouldSendAndroid && (reSyncCooldown_ == 0);
+    if (activeSend)
     {
         const size_t cnt = static_cast<size_t>(numSamples * useCh);
         if (txPackF_.size() < cnt) txPackF_.resize(cnt);
@@ -676,7 +706,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     }
 
     bool remoteReady = false;
-    if (shouldSendAndroid && curSeq > static_cast<uint32_t>(kPrimeBlocks))
+    int lastLag = 0;
+    if (activeSend && curSeq > static_cast<uint32_t>(kPrimeBlocks))
     {
         const uint32_t targetSeq = curSeq - static_cast<uint32_t>(kPrimeBlocks);
         while (rxFifo_.getNumReady() > 0)
@@ -687,6 +718,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             const auto& outSlot = rxSlots_[static_cast<size_t>(rStart1)];
             if (outSlot.seqId < targetSeq)
             {
+                lastLag = static_cast<int>(curSeq - outSlot.seqId);
                 rxFifo_.finishedRead(1);
                 continue;
             }
@@ -723,6 +755,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 rxPrimed_.store(true);
                 remoteReady = true;
                 lateHoldStreak_ = 0;
+                missStreak_ = 0;
             }
             break;
         }
@@ -732,9 +765,26 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         rxPrimed_.store(false);
     }
 
+    // Track sustained misses (e.g. phone fell behind targetSeq) and trigger self-healing re-sync
+    if (activeSend && !remoteReady && warmupBlocksLeft_ == 0 && rxPrimed_.load())
+    {
+        ++missStreak_;
+        if (missStreak_ >= 6)
+        {
+            reSyncCooldown_ = 12; // ~0.5s at 2048/48kHz to clear Android worker queues
+            missStreak_ = 0;
+            lateHoldStreak_ = 0;
+            rxPrimed_.store(false);
+            RJ_LOG("RX_RESYNC", "inst=" + juce::String(instanceId_)
+                + " lag=" + juce::String(lastLag)
+                + " rxQ=" + juce::String(rxFifo_.getNumReady())
+                + " rtt=" + juce::String(lastRttMs_.load(), 1) + "ms");
+        }
+    }
+
     // Same-timeline micro-hold (up to 2 blocks of gentle fade to absorb brief USB/adbd jitter)
     bool usingMicroHold = false;
-    if (!remoteReady && shouldSendAndroid && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < 2)
+    if (!remoteReady && activeSend && reSyncCooldown_ == 0 && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < 2)
     {
         usingMicroHold = true;
         ++lateHoldStreak_;
@@ -759,7 +809,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             + " drops=" + juce::String(mux.getDropCount())
             + " bw=" + juce::String(mux.getBandwidthMBs(), 1) + "MB/s"
             + " rtt=" + juce::String(lastRttMs_.load(), 1) + "ms"
-            + " rxQ=" + juce::String(rxFifo_.getNumReady()));
+            + " rxQ=" + juce::String(rxFifo_.getNumReady())
+            + " lag=" + juce::String(lastLag));
     }
 
     const float startMix = crossfadeMix_;

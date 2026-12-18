@@ -122,18 +122,9 @@ public:
         size_t wireBytes = sampleBytes;
         std::vector<uint8_t> compBuf;
 
-        if (allowCompress)
-        {
-            const size_t elemSize = isDouble ? sizeof(double) : sizeof(float);
-            if (codec::compressBitExact(wirePtr, sampleBytes, elemSize, compBuf))
-            {
-                flags |= kFlagCompressed;
-                wirePtr = compBuf.data();
-                wireBytes = compBuf.size();
-            }
-            const int pct = sampleBytes > 0 ? static_cast<int>((wireBytes * 100) / sampleBytes) : 100;
-            compRatioPct_.store((compRatioPct_.load() * 7 + pct) / 8, std::memory_order_relaxed);
-        }
+        // v5.5: Plain uncompressed 32-bit float wire format (matches v4.7 stability, zero codec CPU overhead).
+        juce::ignoreUnused(allowCompress, compBuf);
+        compRatioPct_.store(100, std::memory_order_relaxed);
 
         const uint32_t totalPayload = static_cast<uint32_t>(sizeof(AudioPayloadHeader) + wireBytes);
         std::vector<uint8_t> pkt(sizeof(PacketHeader) + totalPayload);
@@ -153,7 +144,7 @@ public:
 
         {
             std::lock_guard<std::mutex> lock(txMutex_);
-            if (txAudioQueue_.size() < 4096)
+            if (txAudioQueue_.size() < 64)
             {
                 txAudioQueue_.push_back(std::move(pkt));
                 sendTimes_[(static_cast<uint64_t>(instanceId) << 32) | seqId] = juce::Time::getMillisecondCounterHiRes();
@@ -651,41 +642,17 @@ private:
                 ctrlBatch.clear();
             }
 
-            // Coalesce AudioReq packets into bounded AudioBatch frames (<= 16 pkts) to avoid stalling adbd.
+            // v5.5: Send individual AudioReq packets (~16 KB each, matching v4.7) instead of big AudioBatch bursts.
             if (connected_.load() && !audioBatch.empty() && sock_)
             {
-                size_t idx = 0;
-                constexpr size_t kMaxBatchPkts = 16;
-                while (connected_.load() && idx < audioBatch.size())
+                for (const auto& pkt : audioBatch)
                 {
-                    const size_t count = std::min(kMaxBatchPkts, audioBatch.size() - idx);
-                    if (count == 1)
+                    if (!connected_.load()) break;
+                    if (!writeAll(*sock_, pkt.data(), static_cast<int>(pkt.size())))
                     {
-                        if (!writeAll(*sock_, audioBatch[idx].data(), static_cast<int>(audioBatch[idx].size())))
-                            connected_.store(false);
+                        connected_.store(false);
+                        break;
                     }
-                    else
-                    {
-                        size_t innerBytes = 0;
-                        for (size_t j = 0; j < count; ++j) innerBytes += audioBatch[idx + j].size();
-                        muxFrame.resize(sizeof(PacketHeader) + innerBytes);
-                        auto* bh = reinterpret_cast<PacketHeader*>(muxFrame.data());
-                        bh->magic = kMagic;
-                        bh->msg_type = static_cast<uint16_t>(MsgType::AudioBatch);
-                        bh->flags = 0;
-                        bh->instance_id = static_cast<uint32_t>(count);
-                        bh->payload_len = static_cast<uint32_t>(innerBytes);
-                        size_t off = sizeof(PacketHeader);
-                        for (size_t j = 0; j < count; ++j)
-                        {
-                            const auto& p = audioBatch[idx + j];
-                            std::memcpy(muxFrame.data() + off, p.data(), p.size());
-                            off += p.size();
-                        }
-                        if (!writeAll(*sock_, muxFrame.data(), static_cast<int>(muxFrame.size())))
-                            connected_.store(false);
-                    }
-                    idx += count;
                 }
                 audioBatch.clear();
             }

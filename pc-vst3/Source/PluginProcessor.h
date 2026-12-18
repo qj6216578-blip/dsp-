@@ -31,9 +31,9 @@ class RemoteJSFXProcessor : public juce::AudioProcessor,
 {
 public:
     static constexpr int kMaxSliders = 64;
-    static constexpr int kRingCapacity = 16;
+    static constexpr int kRingCapacity = 32;
     static constexpr int kGfxFifoCapacity = 8;
-    static constexpr int kPrimeBlocks = 3;
+    static constexpr int kPrimeBlocks = 6;
     static constexpr int kMaxChannels = 4;
 
     RemoteJSFXProcessor();
@@ -152,6 +152,8 @@ private:
     std::array<std::vector<double>, 2> remoteShadowBuf_;
     int warmupBlocksLeft_ = 0;
     int lateHoldStreak_ = 0;
+    int missStreak_ = 0;
+    int reSyncCooldown_ = 0;
     int localDelayWritePos_ = 0;
     int localDelayLen_ = 0;
 

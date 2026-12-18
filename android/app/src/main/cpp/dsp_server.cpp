@@ -517,11 +517,11 @@ void handleMuxConnection(int fd) {
             const bool heavy = (hdr.flags & remotejsfx::kFlagHeavyCore) != 0;
             if (heavy) {
                 size_t qLen = 0;
-                { std::lock_guard<std::mutex> lock(gBigQMutex); gBigQueue.push_back(std::move(job)); qLen = gBigQueue.size(); }
+                { std::lock_guard<std::mutex> lock(gBigQMutex); if (gBigQueue.size() >= 48) gBigQueue.pop_front(); gBigQueue.push_back(std::move(job)); qLen = gBigQueue.size(); }
                 gBigQCV.notify_one();
                 if (qLen >= 1) gLittleQCV.notify_one();
             } else {
-                { std::lock_guard<std::mutex> lock(gLittleQMutex); gLittleQueue.push_back(std::move(job)); }
+                { std::lock_guard<std::mutex> lock(gLittleQMutex); if (gLittleQueue.size() >= 48) gLittleQueue.pop_front(); gLittleQueue.push_back(std::move(job)); }
                 gLittleQCV.notify_one();
             }
             payload = std::vector<uint8_t>();
@@ -553,11 +553,11 @@ void handleMuxConnection(int fd) {
                         const bool heavy = (sh.flags & remotejsfx::kFlagHeavyCore) != 0;
                         if (heavy) {
                             size_t qLen = 0;
-                            { std::lock_guard<std::mutex> lock(gBigQMutex); gBigQueue.push_back(std::move(job)); qLen = gBigQueue.size(); }
+                            { std::lock_guard<std::mutex> lock(gBigQMutex); if (gBigQueue.size() >= 48) gBigQueue.pop_front(); gBigQueue.push_back(std::move(job)); qLen = gBigQueue.size(); }
                             gBigQCV.notify_one();
                             if (qLen >= 1) gLittleQCV.notify_one();
                         } else {
-                            { std::lock_guard<std::mutex> lock(gLittleQMutex); gLittleQueue.push_back(std::move(job)); }
+                            { std::lock_guard<std::mutex> lock(gLittleQMutex); if (gLittleQueue.size() >= 48) gLittleQueue.pop_front(); gLittleQueue.push_back(std::move(job)); }
                             gLittleQCV.notify_one();
                         }
                     }
