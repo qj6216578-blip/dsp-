@@ -68,15 +68,22 @@ public:
         if (dev.isAoaLink != isAoa)
         {
             dev.isAoaLink = isAoa;
-            dev.safeBandwidthMBs = 22.0f;
+            dev.safeBandwidthMBs = defaultBaseBw(isAoa);
+            dev.maxGoodBW = dev.safeBandwidthMBs;
             dev.ewmaBandwidthMBs = 0.0f;
+            dev.baselineRttMs = 0.0f;
+            dev.ewmaRttMs = 0.0f;
             dev.bwProbeStartMs = 0;
             dev.recentResyncCount = 0;
+            dev.congestionWaves = 0;
             dev.congestionDangerUntilMs = 0;
+            dev.scriptLoadGraceUntilMs = 0;
             if (dev.deviceId.isNotEmpty())
                 loadProfileLocked(dev);
             RJ_LOG("AI_LINK_PROFILE", juce::String(isAoa ? "AOA" : "TCP")
                 + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
+                + " maxGoodBW=" + juce::String(dev.maxGoodBW, 1) + "MB/s"
+                + " cap=" + juce::String(maxBwCap(isAoa), 0) + "MB/s"
                 + " safeLoad=" + juce::String(dev.safeLoadCeiling, 1) + "%");
         }
     }
@@ -85,6 +92,20 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         tracks_.erase(instanceId);
+    }
+
+    // v6.3: Event-aware grace window when scripts are compiled/loaded on Android.
+    // Prevents transient compilation stalls (SCRIPT_ACK bursts) from being misclassified as BW congestion.
+    void reportScriptLoadGrace(int port, int64_t nowMs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = phones_[port];
+        const int64_t until = nowMs + 2500;
+        if (until > dev.scriptLoadGraceUntilMs)
+            dev.scriptLoadGraceUntilMs = until;
+        dev.congestionWaves = 0;
+        dev.recentResyncCount = 0;
+        dev.congestionDangerUntilMs = 0;
     }
 
     void reportPhoneTelemetry(const PhoneTelemetry& t)
@@ -119,13 +140,41 @@ public:
         }
     }
 
+    // v6.3 BBR-style closed-loop RTT/BW estimator + deadlock-free recovery/probing.
     void reportStableBlock(int port, float rttMs, float budgetMs, float curBandwidthMBs)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& dev = phones_[port];
-        dev.ewmaRttMs = dev.ewmaRttMs * 0.88f + rttMs * 0.12f;
+        const int64_t nowMs = juce::Time::currentTimeMillis();
+        const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs);
+
+        if (rttMs > 0.5f && rttMs < 500.0f)
+        {
+            if (dev.ewmaRttMs <= 0.1f)
+                dev.ewmaRttMs = rttMs;
+            else
+                dev.ewmaRttMs = dev.ewmaRttMs * 0.88f + rttMs * 0.12f;
+
+            // Learn rolling minimum healthy baseline RTT (BBR RTprop).
+            if (!inGrace && (dev.baselineRttMs <= 0.1f || rttMs < dev.baselineRttMs))
+            {
+                dev.baselineRttMs = rttMs;
+                dev.lastBaseRttRefreshMs = nowMs;
+            }
+            else if (!inGrace && dev.lastBaseRttRefreshMs > 0 && (nowMs - dev.lastBaseRttRefreshMs) > 15000)
+            {
+                // Gentle upward drift so baseline adapts if transport/path changes
+                dev.baselineRttMs = dev.baselineRttMs * 0.95f + dev.ewmaRttMs * 0.05f;
+                dev.lastBaseRttRefreshMs = nowMs;
+            }
+        }
         dev.ewmaBandwidthMBs = dev.ewmaBandwidthMBs * 0.85f + curBandwidthMBs * 0.15f;
+
+        const float baseRtt = effectiveBaseRtt(dev);
+        const float ewmaQDelay = std::max(0.0f, dev.ewmaRttMs - baseRtt);
         const float margin = budgetMs - rttMs;
+
+        // Track CPU stability ceiling
         if (margin > budgetMs * 0.20f && dev.ewmaLoad > 50.0f && dev.ewmaLoad <= 95.0f)
         {
             if (++dev.stableBlocks > 1000)
@@ -136,28 +185,62 @@ public:
                 saveProfileLocked(dev);
             }
         }
-        // v6.2: Wall-clock gated safeBW probing (never per-track call counts).
-        // Requires 20s of continuous zero-resync, low-RTT stability near the current ceiling.
-        const int64_t nowMs = juce::Time::currentTimeMillis();
-        const float bwCap = dev.isAoaLink ? 24.0f : 22.0f;
-        const bool cleanForProbe =
-            margin > budgetMs * 0.25f
-            && dev.tripStreak == 0
-            && dev.ewmaRttMs < 80.0f
-            && (dev.lastCongestionMs == 0 || (nowMs - dev.lastCongestionMs) > 15000)
-            && dev.ewmaBandwidthMBs > dev.safeBandwidthMBs * 0.80f
-            && dev.safeBandwidthMBs < bwCap;
-        if (cleanForProbe)
+
+        // Track BBR-style verified healthy bandwidth (maxGoodBW) when queuing delay stays low.
+        const float bwCap = maxBwCap(dev.isAoaLink);
+        const float baseBw = defaultBaseBw(dev.isAoaLink);
+        if (!inGrace && margin > budgetMs * 0.25f && ewmaQDelay < 40.0f
+            && dev.tripStreak == 0 && dev.ewmaBandwidthMBs > dev.maxGoodBW)
         {
+            dev.maxGoodBW = juce::jmin(bwCap, dev.ewmaBandwidthMBs);
+            dev.profileDirty = true;
+        }
+
+        // Decay congestion wave memory after 12s of clean running
+        if (dev.congestionWaves > 0 && (dev.lastCongestionMs == 0 || (nowMs - dev.lastCongestionMs) > 12000))
+            dev.congestionWaves = 0;
+
+        // Two-mode BBR probing:
+        // Mode A (Recover): safeBW < targetGoodBW -> ALWAYS recover (+1.0 MB/s per 10s), NO curBW > 0.80*safeBW deadlock!
+        // Mode B (Explore): safeBW >= targetGoodBW -> probe higher (+0.5 MB/s per 20s) when actually pushing the link.
+        const float targetGoodBw = juce::jmax(baseBw, dev.maxGoodBW);
+        const bool recovering = (dev.safeBandwidthMBs < targetGoodBw - 0.1f);
+        const bool linkClean =
+            !inGrace
+            && margin > budgetMs * 0.25f
+            && dev.tripStreak == 0
+            && ewmaQDelay < 45.0f
+            && (dev.lastCongestionMs == 0 || (nowMs - dev.lastCongestionMs) > (recovering ? 10000 : 15000))
+            && dev.safeBandwidthMBs < bwCap;
+
+        const bool eligible = linkClean && (recovering || dev.ewmaBandwidthMBs > dev.safeBandwidthMBs * 0.75f);
+        if (eligible)
+        {
+            const int64_t intervalMs = recovering ? 10000 : 20000;
             if (dev.bwProbeStartMs == 0)
-                dev.bwProbeStartMs = nowMs;
-            else if (nowMs - dev.bwProbeStartMs >= 20000)
             {
                 dev.bwProbeStartMs = nowMs;
-                dev.safeBandwidthMBs = juce::jmin(bwCap, dev.safeBandwidthMBs + 0.5f);
-                RJ_LOG("AI_BW_PROBE", juce::String(dev.isAoaLink ? "AOA" : "TCP")
-                    + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
-                    + " curBW=" + juce::String(dev.ewmaBandwidthMBs, 1) + "MB/s");
+            }
+            else if (nowMs - dev.bwProbeStartMs >= intervalMs)
+            {
+                dev.bwProbeStartMs = nowMs;
+                if (recovering)
+                {
+                    dev.safeBandwidthMBs = juce::jmin(targetGoodBw, dev.safeBandwidthMBs + 1.0f);
+                    RJ_LOG("AI_BW_RECOVER", juce::String(dev.isAoaLink ? "AOA" : "TCP")
+                        + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
+                        + " target=" + juce::String(targetGoodBw, 1) + "MB/s"
+                        + " curBW=" + juce::String(dev.ewmaBandwidthMBs, 1) + "MB/s"
+                        + " qDelay=" + juce::String(ewmaQDelay, 1) + "ms");
+                }
+                else
+                {
+                    dev.safeBandwidthMBs = juce::jmin(bwCap, dev.safeBandwidthMBs + 0.5f);
+                    RJ_LOG("AI_BW_PROBE", juce::String(dev.isAoaLink ? "AOA" : "TCP")
+                        + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
+                        + " curBW=" + juce::String(dev.ewmaBandwidthMBs, 1) + "MB/s"
+                        + " qDelay=" + juce::String(ewmaQDelay, 1) + "ms");
+                }
                 dev.profileDirty = true;
             }
         }
@@ -167,32 +250,59 @@ public:
         }
     }
 
-    // v6.2: Audio-thread safe congestion signal (called on RX_RESYNC without disk I/O).
+    // v6.3: Audio-thread safe congestion signal using relative queuing delay + 2-wave debounce.
     void reportLinkCongestion(int port, int64_t nowMs, float rttMs, float curBandwidthMBs)
     {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return;
         auto& dev = phones_[port];
+
+        // Ignore transient compile stalls while scripts are loading on Android.
+        if (nowMs < dev.scriptLoadGraceUntilMs)
+        {
+            dev.recentResyncCount = 0;
+            dev.congestionWaves = 0;
+            return;
+        }
+
+        const float baseRtt = effectiveBaseRtt(dev);
+        const float qDelay = std::max(0.0f, rttMs - baseRtt);
+        const float ewmaQDelay = std::max(0.0f, dev.ewmaRttMs - baseRtt);
+
+        // If queuing delay is low (e.g. rtt=21.4ms when baseRtt=13ms), this is a brief OS/queue glitch, NOT BW saturation.
+        if (qDelay < 55.0f && ewmaQDelay < 55.0f)
+            return;
+
         dev.bwProbeStartMs = 0;
         dev.lastCongestionMs = nowMs;
-        if (dev.congestionWindowStartMs == 0 || (nowMs - dev.congestionWindowStartMs) > 3000)
+
+        if (dev.congestionWindowStartMs == 0 || (nowMs - dev.congestionWindowStartMs) > 3500)
         {
             dev.congestionWindowStartMs = nowMs;
             dev.recentResyncCount = 1;
+            dev.congestionWaves = std::min(dev.congestionWaves + 1, 5);
         }
         else
         {
             ++dev.recentResyncCount;
         }
 
-        const bool severeRtt = (rttMs > 120.0f && curBandwidthMBs > 12.0f);
-        if (dev.recentResyncCount >= 3 || severeRtt)
+        const float bwCap = maxBwCap(dev.isAoaLink);
+        const float bwFloor = softBwFloor(dev.isAoaLink);
+        const bool severeSaturation =
+            (qDelay > 110.0f && curBandwidthMBs > dev.maxGoodBW * 0.85f && dev.ewmaBandwidthMBs > 14.0f);
+        const bool sustainedWaves =
+            (dev.congestionWaves >= 2 && (dev.recentResyncCount >= 2 || ewmaQDelay > 65.0f));
+
+        if (sustainedWaves || severeSaturation)
         {
-            dev.congestionDangerUntilMs = nowMs + 4500;
-            if (curBandwidthMBs > 8.0f && (dev.lastBwBackoffMs == 0 || (nowMs - dev.lastBwBackoffMs) >= 3000))
+            dev.congestionDangerUntilMs = nowMs + 4000;
+            if (curBandwidthMBs > 8.0f && (dev.lastBwBackoffMs == 0 || (nowMs - dev.lastBwBackoffMs) >= 3500))
             {
                 dev.lastBwBackoffMs = nowMs;
-                const float targetBw = juce::jlimit(10.0f, 24.0f, std::min(dev.safeBandwidthMBs - 0.5f, curBandwidthMBs * 0.90f));
+                const float targetBw = juce::jlimit(
+                    bwFloor, bwCap,
+                    std::min(dev.safeBandwidthMBs - 0.5f, curBandwidthMBs * 0.94f));
                 if (targetBw < dev.safeBandwidthMBs - 0.05f)
                 {
                     dev.safeBandwidthMBs = targetBw;
@@ -200,8 +310,9 @@ public:
                     RJ_LOG("AI_BW_BACKOFF", juce::String(dev.isAoaLink ? "AOA" : "TCP")
                         + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
                         + " curBW=" + juce::String(curBandwidthMBs, 1) + "MB/s"
-                        + " resyncs=" + juce::String(dev.recentResyncCount)
-                        + " rtt=" + juce::String(rttMs, 1) + "ms");
+                        + " qDelay=" + juce::String(qDelay, 1) + "ms"
+                        + " baseRtt=" + juce::String(baseRtt, 1) + "ms"
+                        + " waves=" + juce::String(dev.congestionWaves));
                 }
             }
         }
@@ -220,16 +331,17 @@ public:
         const float curB = dev.ewmaBandwidthMBs;
         const float peakL = (dev.peakLoadBeforeTrip > 15.0f) ? dev.peakLoadBeforeTrip : curL;
 
-        // v5.6/v5.8: Transport disconnects (rx_eof, rx_stale, tx_to, etc.) must NOT be misclassified as CPU overload
+        // Transport disconnects (rx_eof, rx_stale, tx_to, etc.) must NOT be misclassified as CPU overload
         // or slash safeBandwidthMBs due to stale EWMA left over from a prior session.
         const bool isTransportErr =
             reason.startsWith("rx_") || reason.startsWith("tx_") || reason == "offline" || reason == "conn";
-        const bool bwBound = (curB > dev.safeBandwidthMBs * 0.80f) && (peakL < 65.0f);
+        const bool bwBound = (curB > dev.safeBandwidthMBs * 0.85f) && (peakL < 65.0f);
         const char* learnedType = "TRANSPORT";
         if (bwBound)
         {
             learnedType = "BW";
-            dev.safeBandwidthMBs = juce::jlimit(8.0f, 38.0f, std::min(dev.safeBandwidthMBs, curB * 0.92f));
+            dev.safeBandwidthMBs = juce::jlimit(softBwFloor(dev.isAoaLink), maxBwCap(dev.isAoaLink),
+                                                std::min(dev.safeBandwidthMBs, curB * 0.94f));
         }
         else if (!isTransportErr && peakL > 65.0f)
         {
@@ -243,6 +355,8 @@ public:
         dev.peakLoadBeforeTrip = 0.0f;
         dev.peakBwBeforeTrip = 0.0f;
         dev.ewmaBandwidthMBs = 0.0f;
+        dev.congestionWaves = 0;
+        dev.recentResyncCount = 0;
         RJ_LOG("AI_DROP_LEARN", juce::String("type=") + learnedType
             + (reason.isNotEmpty() ? (" reason=" + reason) : juce::String())
             + " safeLoad=" + juce::String(dev.safeLoadCeiling, 1) + "%"
@@ -255,19 +369,21 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& dev = phones_[port];
-        // v5.6: Short settle window + gentler ramp-in so 10-20 tracks don't slam the transport immediately.
         const int64_t maxSettle = nowMs + 2500;
         if (dev.reclaimHoldUntilMs > maxSettle)
             dev.reclaimHoldUntilMs = maxSettle;
         else if (dev.reclaimHoldUntilMs < nowMs + 1500)
             dev.reclaimHoldUntilMs = nowMs + 1500;
-        dev.reclaimRampUntilMs = nowMs + 14000;
+        dev.reclaimRampUntilMs = nowMs + 12000;
         dev.ewmaRttMs = 0.0f;
+        dev.congestionWaves = 0;
+        dev.recentResyncCount = 0;
+        dev.congestionDangerUntilMs = 0;
         if (dev.tripStreak > 0 && nowMs - dev.lastTripMs > 15000)
             dev.tripStreak = 0;
         RJ_LOG("AI_CONN_VERIFIED", "port=" + juce::String(port)
             + " holdLeftMs=" + juce::String(std::max<int64_t>(0, dev.reclaimHoldUntilMs - nowMs))
-            + " rampMs=14000 streak=" + juce::String(dev.tripStreak));
+            + " rampMs=12000 streak=" + juce::String(dev.tripStreak));
     }
 
     AiDecision evaluate(const TrackSnapshot& snap)
@@ -379,38 +495,40 @@ public:
 
 private:
     struct TrackEntry {
-        uint32_t id              = 0;
-        int      port            = 19876;
-        bool     initialized     = false;
-        bool     connected       = false;
-        bool     onAndroid       = false;
-        bool     targetAndroid   = false;
-        bool     isOfflineRender = false;
-        bool     isSilent        = false;
-        bool     isHeavy         = false;
-        float    localCostMs     = 0.1f;
-        float    androidCostMs   = 0.0f;
-        float    blockBudgetMs   = 42.67f;
-        float    estLoadPct      = 1.0f;
-        float    estBwMBs        = 0.75f;
-        float    roiScore        = 0.1f;
-        float    lastRttMs       = 0.0f;
+        uint32_t id                   = 0;
+        int      port                 = 19876;
+        bool     initialized          = false;
+        bool     connected            = false;
+        bool     onAndroid            = false;
+        bool     targetAndroid        = false;
+        bool     isOfflineRender      = false;
+        bool     isSilent             = false;
+        bool     isHeavy              = false;
+        float    localCostMs          = 0.1f;
+        float    androidCostMs        = 0.0f;
+        float    blockBudgetMs        = 42.67f;
+        float    estLoadPct           = 1.0f;
+        float    estBwMBs             = 0.75f;
+        float    roiScore             = 0.1f;
+        float    lastRttMs            = 0.0f;
         int      consecutiveFallbacks = 0;
-        int64_t  cooldownUntilMs = 0;
-        int64_t  preWarmUntilMs  = 0;
-        int64_t  lastUpdateMs    = 0;
+        int64_t  cooldownUntilMs      = 0;
+        int64_t  preWarmUntilMs       = 0;
+        int64_t  lastUpdateMs         = 0;
     };
 
     struct PhoneEntry {
         juce::String deviceId;
-        float        ewmaLoad           = 0.0f;
-        float        loadSlope          = 0.0f;
-        float        jitterMs           = 0.0f;
-        float        thermalHeadroom    = 0.0f;
-        float        ewmaRttMs          = 0.0f;
-        float        ewmaBandwidthMBs   = 0.0f;
-        float        safeLoadCeiling    = 90.0f;
-        float        safeBandwidthMBs        = 22.0f; // Conservative USB 2.0 AOA/adb safe default
+        float        ewmaLoad                = 0.0f;
+        float        loadSlope               = 0.0f;
+        float        jitterMs                = 0.0f;
+        float        thermalHeadroom         = 0.0f;
+        float        ewmaRttMs               = 0.0f;
+        float        baselineRttMs           = 0.0f; // BBR RTprop
+        float        ewmaBandwidthMBs        = 0.0f;
+        float        maxGoodBW               = 22.0f; // BBR verified healthy BtlBw
+        float        safeLoadCeiling         = 90.0f;
+        float        safeBandwidthMBs        = 22.0f;
         float        safeThermalCeiling      = 0.88f;
         float        peakLoadBeforeTrip      = 0.0f;
         float        peakBwBeforeTrip        = 0.0f;
@@ -418,11 +536,14 @@ private:
         int          littleCores             = 6;
         int          stableBlocks            = 0;
         int64_t      bwProbeStartMs          = 0;
+        int64_t      lastBaseRttRefreshMs    = 0;
+        int64_t      scriptLoadGraceUntilMs  = 0;
         int64_t      lastCongestionMs        = 0;
         int64_t      congestionWindowStartMs = 0;
         int64_t      congestionDangerUntilMs = 0;
         int64_t      lastBwBackoffMs         = 0;
         int          recentResyncCount       = 0;
+        int          congestionWaves         = 0;
         bool         profileDirty            = false;
         bool         isAoaLink               = false;
         int          totalSheds              = 0;
@@ -437,6 +558,14 @@ private:
         int64_t      reclaimHoldUntilMs      = 0;
         int64_t      reclaimRampUntilMs      = 0;
     };
+
+    static float defaultBaseBw(bool isAoa) { return isAoa ? 22.0f : 18.0f; }
+    static float softBwFloor(bool isAoa)   { return isAoa ? 16.0f : 12.0f; }
+    static float maxBwCap(bool isAoa)      { return isAoa ? 80.0f : 40.0f; }
+    static float effectiveBaseRtt(const PhoneEntry& dev)
+    {
+        return (dev.baselineRttMs > 2.0f) ? dev.baselineRttMs : 20.0f;
+    }
 
     void rebalanceAllLocked(int64_t nowMs)
     {
@@ -480,12 +609,16 @@ private:
             if (dev.ewmaLoad > dev.peakLoadBeforeTrip) dev.peakLoadBeforeTrip = dev.ewmaLoad;
             if (dev.ewmaBandwidthMBs > dev.peakBwBeforeTrip) dev.peakBwBeforeTrip = dev.ewmaBandwidthMBs;
 
+            const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs);
+            const float baseRtt = effectiveBaseRtt(dev);
+            const float ewmaQDelay = std::max(0.0f, dev.ewmaRttMs - baseRtt);
+
             const float predictedLoad = dev.ewmaLoad + dev.loadSlope * 3.0f;
             const bool thermalDanger = (dev.thermalHeadroom >= dev.safeThermalCeiling);
             const bool memDanger = (dev.memPressure >= 2);
-            const bool bwDanger = (dev.ewmaBandwidthMBs > dev.safeBandwidthMBs);
-            const bool congDanger = (nowMs < dev.congestionDangerUntilMs)
-                                    || (dev.ewmaRttMs > 125.0f && dev.ewmaBandwidthMBs > 10.0f);
+            const bool bwDanger = !inGrace && (dev.ewmaBandwidthMBs > dev.safeBandwidthMBs);
+            const bool congDanger = !inGrace && ((nowMs < dev.congestionDangerUntilMs)
+                                    || (ewmaQDelay > 105.0f && dev.ewmaBandwidthMBs > 12.0f));
             const bool overloaded = thermalDanger || memDanger || bwDanger || congDanger ||
                                     (predictedLoad > dev.safeLoadCeiling) ||
                                     (dev.ewmaLoad > dev.safeLoadCeiling - 3.0f && dev.jitterMs > 14.0f);
@@ -513,11 +646,11 @@ private:
                     victim->preWarmUntilMs = (memDanger || dev.thermalHeadroom > 0.96f) ? 0 : (nowMs + 250);
                     if (victim->preWarmUntilMs == 0)
                         victim->targetAndroid = false;
-                    static constexpr int kBackoffMs[] = { 3000, 6000, 12000, 24000, 40000, 40000 };
+                    static constexpr int kBackoffMs[] = { 3000, 5000, 10000, 18000, 30000, 30000 };
                     victim->consecutiveFallbacks = std::min(victim->consecutiveFallbacks + 1, 5);
                     victim->cooldownUntilMs = nowMs + kBackoffMs[victim->consecutiveFallbacks];
                     dev.tripStreak = std::min(dev.tripStreak + 1, 5);
-                    static constexpr int kHoldMs[] = { 5000, 10000, 20000, 30000, 30000 };
+                    static constexpr int kHoldMs[] = { 4000, 8000, 15000, 22000, 28000 };
                     dev.reclaimHoldUntilMs = nowMs + kHoldMs[std::min(dev.tripStreak - 1, 4)];
                     dev.lastShedMs = nowMs;
                     ++dev.totalSheds;
@@ -525,17 +658,18 @@ private:
                         + " roi=" + juce::String(victim->roiScore, 2)
                         + " load=" + juce::String(dev.ewmaLoad, 1) + "%"
                         + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1) + "/" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
+                        + " qDelay=" + juce::String(ewmaQDelay, 1) + "ms"
                         + (congDanger ? " [CONG]" : (bwDanger ? " [BW]" : " [CPU]")));
                 }
             }
-            else if (!thermalDanger && !memDanger && !congDanger
-                     && (dev.lastCongestionMs == 0 || nowMs - dev.lastCongestionMs >= 4000)
+            else if (!thermalDanger && !memDanger && !congDanger && !inGrace
+                     && (dev.lastCongestionMs == 0 || nowMs - dev.lastCongestionMs >= 3500)
                      && nowMs >= dev.reclaimHoldUntilMs
-                     && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1400 : 900))
+                     && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1200 : 700))
             {
-                const bool rttSpiking = (dev.ewmaRttMs > 75.0f);
+                const bool rttSpiking = (ewmaQDelay > 60.0f);
                 const float cpuHeadroom = (dev.safeLoadCeiling - 5.0f) - dev.ewmaLoad;
-                const float bwHeadroom  = (dev.safeBandwidthMBs - 2.0f) - dev.ewmaBandwidthMBs;
+                const float bwHeadroom  = (dev.safeBandwidthMBs - 1.5f) - dev.ewmaBandwidthMBs;
                 if (!rttSpiking && cpuHeadroom > 0.5f && bwHeadroom > 0.4f)
                 {
                     // Value-density reclaiming: ALWAYS put the HIGHEST ROI (heaviest) track on Android first!
@@ -558,7 +692,8 @@ private:
                         RJ_LOG("AI_RECLAIM", "inst=" + juce::String(best->id)
                             + " roi=" + juce::String(best->roiScore, 2)
                             + " load=" + juce::String(dev.ewmaLoad, 1) + "%"
-                            + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1) + "MB/s");
+                            + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1) + "/" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
+                            + " qDelay=" + juce::String(ewmaQDelay, 1) + "ms");
                     }
                 }
             }
@@ -570,7 +705,7 @@ private:
         auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
                        .getChildFile("RemoteJSFX");
         dir.createDirectory();
-        const juce::String prefix = isAoa ? "ai_v62_aoa_" : "ai_v56_";
+        const juce::String prefix = isAoa ? "ai_v63_aoa_" : "ai_v63_tcp_";
         return dir.getChildFile(prefix + (devId.isEmpty() ? juce::String("default") : devId) + ".cfg");
     }
 
@@ -578,12 +713,16 @@ private:
     {
         auto f = getProfileFile(dev.deviceId, dev.isAoaLink);
         if (!f.existsAsFile()) return;
+        const float bwCap = maxBwCap(dev.isAoaLink);
+        const float bwFloor = softBwFloor(dev.isAoaLink);
         for (const auto& l : juce::StringArray::fromLines(f.loadFileAsString()))
         {
             if (l.startsWith("safeLoad="))
                 dev.safeLoadCeiling = juce::jlimit(50.0f, 95.0f, l.substring(9).getFloatValue());
             else if (l.startsWith("safeBW="))
-                dev.safeBandwidthMBs = juce::jlimit(8.0f, dev.isAoaLink ? 24.5f : 26.0f, l.substring(7).getFloatValue());
+                dev.safeBandwidthMBs = juce::jlimit(bwFloor, bwCap, l.substring(7).getFloatValue());
+            else if (l.startsWith("maxGoodBW="))
+                dev.maxGoodBW = juce::jlimit(defaultBaseBw(dev.isAoaLink), bwCap, l.substring(10).getFloatValue());
             else if (l.startsWith("safeThermal="))
                 dev.safeThermalCeiling = juce::jlimit(0.65f, 0.98f, l.substring(12).getFloatValue());
         }
@@ -595,6 +734,7 @@ private:
         juce::String txt;
         txt << "safeLoad=" << juce::String(dev.safeLoadCeiling, 2) << "\n"
             << "safeBW=" << juce::String(dev.safeBandwidthMBs, 2) << "\n"
+            << "maxGoodBW=" << juce::String(dev.maxGoodBW, 2) << "\n"
             << "safeThermal=" << juce::String(dev.safeThermalCeiling, 3) << "\n";
         f.replaceWithText(txt);
     }

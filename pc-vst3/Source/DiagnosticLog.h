@@ -42,7 +42,7 @@ private:
         logFile_ = juce::File::getSpecialLocation(juce::File::userDesktopDirectory)
                        .getChildFile("RemoteJSFX_diag.log");
         auto ts = juce::Time::getCurrentTime().formatted("%Y-%m-%d %H:%M:%S");
-        logFile_.appendText("\n=== RemoteJSFX v6.2 Diag Session " + ts + " ===\n");
+        logFile_.appendText("\n=== RemoteJSFX v6.3 Diag Session " + ts + " ===\n");
     }
 
     std::mutex mutex_;

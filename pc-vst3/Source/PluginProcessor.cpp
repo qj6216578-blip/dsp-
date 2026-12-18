@@ -62,6 +62,9 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
         [this](bool ok) {
             scriptConfirmedOnPhone_.store(ok);
             RJ_LOG("SCRIPT_ACK", "inst=" + juce::String(instanceId_) + " ok=" + juce::String(ok ? 1 : 0));
+            if (ok)
+                remotejsfx::GlobalScheduler::instance().reportScriptLoadGrace(
+                    remotejsfx::kDefaultPort, juce::Time::currentTimeMillis());
             if (!ok)
             {
                 scriptSyncedOnConn_.store(false);
