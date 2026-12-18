@@ -7,10 +7,12 @@
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -142,23 +144,46 @@ void ensureDirRecursive(const std::string& path) {
 bool readAll(int fd, void* dst, size_t n) {
     size_t got = 0;
     auto* p = static_cast<uint8_t*>(dst);
-    while (got < n) {
+    while (got < n && gRunning.load()) {
         ssize_t r = recv(fd, p + got, n - got, 0);
-        if (r <= 0) return false;
-        got += static_cast<size_t>(r);
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+            continue;
+        }
+        if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (!gRunning.load()) return false;
+            continue;
+        }
+        LOGE("readAll failed: r=%zd errno=%d (%zu/%zu)", r, errno, got, n);
+        return false;
     }
-    return true;
+    return got == n;
 }
 
 bool writeAllLocked(int fd, const void* src, size_t n) {
     size_t sent = 0;
     const auto* p = static_cast<const uint8_t*>(src);
-    while (sent < n) {
+    int eagainRetries = 0;
+    while (sent < n && gRunning.load()) {
         ssize_t r = send(fd, p + sent, n - sent, MSG_NOSIGNAL);
-        if (r <= 0) return false;
-        sent += static_cast<size_t>(r);
+        if (r > 0) {
+            sent += static_cast<size_t>(r);
+            eagainRetries = 0;
+            continue;
+        }
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (++eagainRetries > 20) {
+                LOGE("writeAllLocked timed out after EAGAIN (%zu/%zu)", sent, n);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            continue;
+        }
+        LOGE("writeAllLocked failed: r=%zd errno=%d (%zu/%zu)", r, errno, sent, n);
+        return false;
     }
-    return true;
+    return sent == n;
 }
 
 bool sendPacket(int fd, remotejsfx::MsgType type, uint16_t flags, uint32_t instanceId, const void* data, uint32_t len) {
@@ -186,7 +211,7 @@ void decayIfIdle() {
     }
 }
 
-void processJob(DspJob& job, std::vector<uint8_t>& respPayload) {
+void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint8_t>& decompBuf, std::vector<uint8_t>& compOut, std::vector<uint8_t>& packed) {
     auto& inst = *job.inst;
     auto t0 = std::chrono::steady_clock::now();
     auto* ahdr = reinterpret_cast<const remotejsfx::AudioPayloadHeader*>(job.payload.data());
@@ -197,7 +222,6 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload) {
     const bool isComp   = (job.flags & remotejsfx::kFlagCompressed) != 0;
     const uint8_t* rawInPtr = job.payload.data() + sizeof(*ahdr);
     size_t rawInBytes = job.payload.size() - sizeof(*ahdr);
-    std::vector<uint8_t> decompBuf;
     if (isComp) {
         const size_t elemSz = isDouble ? sizeof(double) : sizeof(float);
         if (!remotejsfx::codec::decompressBitExact(rawInPtr, rawInBytes, elemSz, decompBuf))
@@ -293,11 +317,10 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload) {
 
     uint16_t rflags = isDouble ? remotejsfx::kFlagDoublePrecision : 0;
     if (!isDouble && respPayload.size() > sizeof(remotejsfx::AudioPayloadHeader) + 64) {
-        std::vector<uint8_t> compOut;
         const uint8_t* rawOut = respPayload.data() + sizeof(remotejsfx::AudioPayloadHeader);
         const size_t rawOutLen = respPayload.size() - sizeof(remotejsfx::AudioPayloadHeader);
         if (remotejsfx::codec::compressBitExact(rawOut, rawOutLen, sizeof(float), compOut)) {
-            std::vector<uint8_t> packed(sizeof(remotejsfx::AudioPayloadHeader) + compOut.size());
+            packed.resize(sizeof(remotejsfx::AudioPayloadHeader) + compOut.size());
             std::memcpy(packed.data(), respPayload.data(), sizeof(remotejsfx::AudioPayloadHeader));
             std::memcpy(packed.data() + sizeof(remotejsfx::AudioPayloadHeader), compOut.data(), compOut.size());
             rflags |= remotejsfx::kFlagCompressed;
@@ -312,7 +335,7 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload) {
 
 void workerLoop(bool isBig) {
     pinWorkerToPool(isBig);
-    std::vector<uint8_t> respPayload;
+    std::vector<uint8_t> respPayload, decompBuf, compOut, packed;
     auto& myMutex = isBig ? gBigQMutex : gLittleQMutex;
     auto& myCV    = isBig ? gBigQCV    : gLittleQCV;
     auto& myQ     = isBig ? gBigQueue  : gLittleQueue;
@@ -346,7 +369,7 @@ void workerLoop(bool isBig) {
             continue;
         }
         if (job.inst && job.fd >= 0) {
-            processJob(job, respPayload);
+            processJob(job, respPayload, decompBuf, compOut, packed);
         }
     }
 }
@@ -384,6 +407,10 @@ void handleMuxConnection(int fd) {
     int bufSz = 1024 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSz, sizeof(bufSz));
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSz, sizeof(bufSz));
+    struct timeval sndTo{};
+    sndTo.tv_sec = 2;
+    sndTo.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTo, sizeof(sndTo));
     {
         std::lock_guard<std::mutex> flock(gClientFdMutex);
         gActiveClientFd.store(fd);

@@ -496,6 +496,7 @@ private:
                 break;
             }
 
+            lastRxAnyMs_.store(juce::Time::currentTimeMillis(), std::memory_order_relaxed);
             const auto type = static_cast<MsgType>(hdr.msg_type);
             if (type == MsgType::GoingOffline)
             {
@@ -612,7 +613,9 @@ private:
                     sock_ = cand;
                     sessionVerified_.store(false);
                     gracefulOffline_.store(false);
-                    sessionStartMs_.store(juce::Time::currentTimeMillis());
+                    const int64_t connNow = juce::Time::currentTimeMillis();
+                    sessionStartMs_.store(connNow);
+                    lastRxAnyMs_.store(connNow);
                     stopReader_.store(false);
                     connectionEpoch_.fetch_add(1, std::memory_order_release);
                     connected_.store(true);
@@ -648,38 +651,55 @@ private:
                 ctrlBatch.clear();
             }
 
-            // Coalesce multiple AudioReq packets into ONE AudioBatch frame to cut adbd packet rate 25-50x!
+            // Coalesce AudioReq packets into bounded AudioBatch frames (<= 16 pkts) to avoid stalling adbd.
             if (connected_.load() && !audioBatch.empty() && sock_)
             {
-                if (audioBatch.size() == 1)
+                size_t idx = 0;
+                constexpr size_t kMaxBatchPkts = 16;
+                while (connected_.load() && idx < audioBatch.size())
                 {
-                    if (!writeAll(*sock_, audioBatch[0].data(), static_cast<int>(audioBatch[0].size())))
-                        connected_.store(false);
-                }
-                else
-                {
-                    size_t innerBytes = 0;
-                    for (const auto& p : audioBatch) innerBytes += p.size();
-                    muxFrame.resize(sizeof(PacketHeader) + innerBytes);
-                    auto* bh = reinterpret_cast<PacketHeader*>(muxFrame.data());
-                    bh->magic = kMagic;
-                    bh->msg_type = static_cast<uint16_t>(MsgType::AudioBatch);
-                    bh->flags = 0;
-                    bh->instance_id = static_cast<uint32_t>(audioBatch.size());
-                    bh->payload_len = static_cast<uint32_t>(innerBytes);
-                    size_t off = sizeof(PacketHeader);
-                    for (const auto& p : audioBatch)
+                    const size_t count = std::min(kMaxBatchPkts, audioBatch.size() - idx);
+                    if (count == 1)
                     {
-                        std::memcpy(muxFrame.data() + off, p.data(), p.size());
-                        off += p.size();
+                        if (!writeAll(*sock_, audioBatch[idx].data(), static_cast<int>(audioBatch[idx].size())))
+                            connected_.store(false);
                     }
-                    if (!writeAll(*sock_, muxFrame.data(), static_cast<int>(muxFrame.size())))
-                        connected_.store(false);
+                    else
+                    {
+                        size_t innerBytes = 0;
+                        for (size_t j = 0; j < count; ++j) innerBytes += audioBatch[idx + j].size();
+                        muxFrame.resize(sizeof(PacketHeader) + innerBytes);
+                        auto* bh = reinterpret_cast<PacketHeader*>(muxFrame.data());
+                        bh->magic = kMagic;
+                        bh->msg_type = static_cast<uint16_t>(MsgType::AudioBatch);
+                        bh->flags = 0;
+                        bh->instance_id = static_cast<uint32_t>(count);
+                        bh->payload_len = static_cast<uint32_t>(innerBytes);
+                        size_t off = sizeof(PacketHeader);
+                        for (size_t j = 0; j < count; ++j)
+                        {
+                            const auto& p = audioBatch[idx + j];
+                            std::memcpy(muxFrame.data() + off, p.data(), p.size());
+                            off += p.size();
+                        }
+                        if (!writeAll(*sock_, muxFrame.data(), static_cast<int>(muxFrame.size())))
+                            connected_.store(false);
+                    }
+                    idx += count;
                 }
                 audioBatch.clear();
             }
 
             const int64_t nowMs = juce::Time::currentTimeMillis();
+            if (connected_.load() && nowMs - sessionStartMs_.load(std::memory_order_relaxed) >= 4000)
+            {
+                const int64_t lastRx = lastRxAnyMs_.load(std::memory_order_relaxed);
+                if (lastRx > 0 && nowMs - lastRx >= 4000)
+                {
+                    setLastError("rx_stale");
+                    connected_.store(false);
+                }
+            }
             if (connected_.load() && nowMs - lastHbMs >= 500)
             {
                 lastHbMs = nowMs;
@@ -702,6 +722,7 @@ private:
     std::atomic<bool> sessionVerified_{ false };
     std::atomic<bool> gracefulOffline_{ false };
     std::atomic<int64_t> sessionStartMs_{ 0 };
+    std::atomic<int64_t> lastRxAnyMs_{ 0 };
     std::atomic<int> reconnectBackoffMs_{ 300 };
 
     std::mutex txMutex_;

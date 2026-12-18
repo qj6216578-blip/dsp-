@@ -57,7 +57,6 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
             preWarmLocal_.store(true);
             wantAndroid_.store(false);
             scriptSyncedOnConn_.store(false);
-    scriptConfirmedOnPhone_.store(false);
             scriptConfirmedOnPhone_.store(false);
         },
         [this](bool ok) {
@@ -689,7 +688,6 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             if (outSlot.seqId < targetSeq)
             {
                 rxFifo_.finishedRead(1);
-                mux.recordDrop();
                 continue;
             }
             if (outSlot.seqId > targetSeq)
@@ -734,13 +732,12 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         rxPrimed_.store(false);
     }
 
-    // Same-timeline micro-hold (NO 128ms double-delay jump backwards into localDelayBuf_!)
+    // Same-timeline micro-hold (up to 2 blocks of gentle fade to absorb brief USB/adbd jitter)
     bool usingMicroHold = false;
-    if (!remoteReady && shouldSendAndroid && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ == 0)
+    if (!remoteReady && shouldSendAndroid && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < 2)
     {
         usingMicroHold = true;
         ++lateHoldStreak_;
-        mux.recordDrop();
     }
 
     const bool needLocal = (!remoteReady && !usingMicroHold) || crossfadeMix_ < 0.999f || !wantAndroid_.load() || preWarmLocal_.load();
@@ -751,13 +748,19 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         processLocalDouble(ins, outs, numSamples, useCh);
     }
 
-    const float targetMix = (remoteReady || usingMicroHold) ? 1.0f : 0.0f;
-    bool prevRoute = activeRouteAndroid_.exchange(remoteReady || usingMicroHold);
-    if (prevRoute != (remoteReady || usingMicroHold))
+    const bool nowAndroid = (remoteReady || usingMicroHold);
+    const float targetMix = nowAndroid ? 1.0f : 0.0f;
+    bool prevRoute = activeRouteAndroid_.exchange(nowAndroid);
+    if (prevRoute != nowAndroid)
+    {
+        if (!nowAndroid) mux.recordDrop();
         RJ_LOG("ROUTE", "inst=" + juce::String(instanceId_)
-            + ((remoteReady || usingMicroHold) ? " PC->Android" : " Android->PC")
+            + (nowAndroid ? " PC->Android" : " Android->PC")
             + " drops=" + juce::String(mux.getDropCount())
-            + " bw=" + juce::String(mux.getBandwidthMBs(), 1) + "MB/s");
+            + " bw=" + juce::String(mux.getBandwidthMBs(), 1) + "MB/s"
+            + " rtt=" + juce::String(lastRttMs_.load(), 1) + "ms"
+            + " rxQ=" + juce::String(rxFifo_.getNumReady()));
+    }
 
     const float startMix = crossfadeMix_;
     const float endMix = (std::abs(targetMix - startMix) > 0.001f) ? targetMix : startMix;
