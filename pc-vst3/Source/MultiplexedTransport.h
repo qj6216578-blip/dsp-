@@ -4,6 +4,7 @@
 #include "wire_codec.h"
 #include "AiCoordinator.h"
 #include "DiagnosticLog.h"
+#include "MacUsbAoa.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -90,7 +91,7 @@ public:
     void setTransportMode(const juce::String& rawMode)
     {
         juce::String m = rawMode.trim().toLowerCase();
-        if (m != "usb" && m != "lan") m = "auto";
+        if (m != "usb" && m != "lan" && m != "aoa") m = "auto";
         bool changed = false;
         juce::String hostNow;
         {
@@ -171,6 +172,11 @@ public:
     bool isLanMode() const
     {
         return activeLinkIsLan_.load(std::memory_order_relaxed);
+    }
+
+    bool isActiveAoa() const
+    {
+        return activeLinkIsAoa_.load(std::memory_order_relaxed);
     }
 
     bool sendPacket(MsgType type, uint16_t flags, uint32_t instanceId, const void* payload, uint32_t size)
@@ -387,7 +393,7 @@ private:
             if (l.startsWith("mode="))
             {
                 juce::String m = l.substring(5).trim().toLowerCase();
-                if (m == "auto" || m == "usb" || m == "lan")
+                if (m == "auto" || m == "usb" || m == "lan" || m == "aoa")
                     transportMode_ = m;
             }
             else if (l.startsWith("host="))
@@ -471,9 +477,166 @@ private:
         stopReader_.store(false);
         connectionEpoch_.fetch_add(1, std::memory_order_release);
         connected_.store(true);
+        activeLinkIsAoa_.store(false, std::memory_order_relaxed);
         RJ_LOG("CONN_TRY", (isLan ? "mode=LAN ip=" : "mode=USB ip=") + ip);
         readerThread_ = std::thread([this, cand]() { readerLoop(cand); });
         return true;
+    }
+
+    int tryConnectAoa()
+    {
+#if !JUCE_MAC
+        setLastError("aoa_mac_only");
+        return -1;
+#else
+        auto cand = std::make_shared<MacUsbAoa>();
+        int st = cand->openOrSwitch();
+        if (st == 1)
+        {
+            aoa_ = cand;
+            activeLinkIsLan_.store(false, std::memory_order_relaxed);
+            activeLinkIsAoa_.store(true, std::memory_order_relaxed);
+            sessionVerified_.store(false);
+            gracefulOffline_.store(false);
+            const int64_t connNow = juce::Time::currentTimeMillis();
+            sessionStartMs_.store(connNow);
+            lastRxAnyMs_.store(connNow);
+            stopReader_.store(false);
+            connectionEpoch_.fetch_add(1, std::memory_order_release);
+            connected_.store(true);
+            RJ_LOG("CONN_TRY", "mode=AOA");
+            readerThread_ = std::thread([this, cand]() { readerLoopAoa(cand); });
+            return 1;
+        }
+        return st;
+#endif
+    }
+
+    void processParsedPacket(const PacketHeader& hdr, const std::vector<uint8_t>& rxBuf, std::vector<uint8_t>& decompBuf, bool& stopNow)
+    {
+        stopNow = false;
+        lastRxAnyMs_.store(juce::Time::currentTimeMillis(), std::memory_order_relaxed);
+        const auto type = static_cast<MsgType>(hdr.msg_type);
+        if (type == MsgType::GoingOffline)
+        {
+            gracefulOffline_.store(true);
+            setLastError("offline");
+            connected_.store(false);
+            std::lock_guard<std::mutex> lock(clientsMutex_);
+            for (auto& kv : clients_)
+                if (kv.second.onGoingOffline) kv.second.onGoingOffline();
+            stopNow = true;
+            return;
+        }
+
+        if (type == MsgType::ScriptInfo || type == MsgType::HeartbeatRes || type == MsgType::AudioRes)
+        {
+            if (!sessionVerified_.exchange(true))
+            {
+                reconnectBackoffMs_.store(300);
+                const auto ep = connectionEpoch_.load(std::memory_order_acquire);
+                RJ_LOG("CONN_OK", juce::String(activeLinkIsAoa_.load() ? "AOA verified epoch=" : "verified epoch=") + juce::String(ep));
+                GlobalScheduler::instance().reportConnectionVerified(kDefaultPort, juce::Time::currentTimeMillis());
+            }
+        }
+        if (type == MsgType::ScriptInfo)
+        {
+            ScriptAckCallback ack;
+            {
+                std::lock_guard<std::mutex> lock(clientsMutex_);
+                auto it = clients_.find(hdr.instance_id);
+                if (it != clients_.end()) ack = it->second.onScriptAck;
+            }
+            if (ack) ack((hdr.flags & 1u) != 0);
+        }
+        else if (type == MsgType::HeartbeatRes && hdr.payload_len >= sizeof(HeartbeatResPayload))
+        {
+            HeartbeatResPayload hb{};
+            std::memcpy(&hb, rxBuf.data(), sizeof(hb));
+            phoneLoadPct_.store(hb.cpu_load_pct);
+
+            GlobalScheduler::PhoneTelemetry pt;
+            pt.port = kDefaultPort;
+            pt.deviceId = juce::String(hb.device_id, strnlen(hb.device_id, sizeof(hb.device_id)));
+            pt.cpuLoadPct = hb.cpu_load_pct;
+            pt.jitterMs = hb.jitter_ms;
+            pt.thermalHeadroom = hb.thermal_headroom;
+            pt.bigCores = hb.big_cores > 0 ? hb.big_cores : 2;
+            pt.littleCores = hb.little_cores;
+            pt.memPressure = hb.mem_pressure;
+            pt.crashFlag = hb.crash_flag;
+            pt.activeInstances = hb.active_instances;
+            pt.nowMs = juce::Time::currentTimeMillis();
+            GlobalScheduler::instance().reportPhoneTelemetry(pt);
+        }
+        else if (type == MsgType::AudioRes)
+        {
+            handleAudioRes(hdr, rxBuf.data(), hdr.payload_len, decompBuf);
+        }
+    }
+
+    void readerLoopAoa(std::shared_ptr<MacUsbAoa> aoa)
+    {
+        std::vector<uint8_t> streamBuf;
+        streamBuf.reserve(262144);
+        std::vector<uint8_t> chunk(16384);
+        std::vector<uint8_t> rxBuf(131072);
+        std::vector<uint8_t> decompBuf(65536);
+
+        while (!stopReader_.load() && !threadShouldExit() && connected_.load())
+        {
+            int n = aoa->readSome(chunk.data(), static_cast<int>(chunk.size()), 150);
+            if (n < 0)
+            {
+                setLastError("aoa_rx");
+                connected_.store(false);
+                break;
+            }
+            if (n == 0) continue;
+
+            addBytesCount(static_cast<size_t>(n));
+            streamBuf.insert(streamBuf.end(), chunk.begin(), chunk.begin() + n);
+
+            size_t off = 0;
+            while (streamBuf.size() - off >= sizeof(PacketHeader))
+            {
+                PacketHeader hdr{};
+                std::memcpy(&hdr, streamBuf.data() + off, sizeof(hdr));
+                if (hdr.magic != kMagic)
+                {
+                    setLastError("aoa_magic");
+                    connected_.store(false);
+                    break;
+                }
+                if (hdr.payload_len > 8 * 1024 * 1024)
+                {
+                    setLastError("aoa_len");
+                    connected_.store(false);
+                    break;
+                }
+                const size_t totalLen = sizeof(PacketHeader) + hdr.payload_len;
+                if (streamBuf.size() - off < totalLen) break;
+
+                if (rxBuf.size() < hdr.payload_len) rxBuf.resize(hdr.payload_len);
+                if (hdr.payload_len > 0)
+                    std::memcpy(rxBuf.data(), streamBuf.data() + off + sizeof(PacketHeader), hdr.payload_len);
+                off += totalLen;
+
+                bool stopNow = false;
+                processParsedPacket(hdr, rxBuf, decompBuf, stopNow);
+                if (stopNow)
+                {
+                    connected_.store(false);
+                    break;
+                }
+            }
+            if (off > 0)
+                streamBuf.erase(streamBuf.begin(), streamBuf.begin() + static_cast<ptrdiff_t>(off));
+        }
+
+        std::lock_guard<std::mutex> lock(offlineMutex_);
+        for (auto& kv : offlineWaiters_)
+            kv.second->cv.notify_all();
     }
 
     void ensureAdbForward()
@@ -781,10 +944,10 @@ private:
 
         while (!threadShouldExit())
         {
-            if (!connected_.load() || !sock_ || !sock_->isConnected())
+            if (!connected_.load() || (!sock_ && !aoa_) || (sock_ && !sock_->isConnected()) || (aoa_ && !aoa_->isOpen()))
             {
                 const int64_t discNowMs = juce::Time::currentTimeMillis();
-                const bool hadSocket = (sock_ != nullptr);
+                const bool hadSocket = (sock_ != nullptr || aoa_ != nullptr);
                 const bool wasVerified = sessionVerified_.exchange(false);
                 const bool wasGraceful = gracefulOffline_.exchange(false);
                 const int64_t sessDurMs = (sessionStartMs_.load() > 0) ? (discNowMs - sessionStartMs_.load()) : 0;
@@ -797,8 +960,11 @@ private:
 
                 connected_.store(false);
                 stopReader_.store(true);
+                if (aoa_) { aoa_->close(); }
                 if (readerThread_.joinable()) readerThread_.join();
                 if (sock_) { sock_->close(); sock_.reset(); }
+                if (aoa_) { aoa_.reset(); }
+                activeLinkIsAoa_.store(false, std::memory_order_relaxed);
 
                 {
                     std::lock_guard<std::mutex> lock(txMutex_);
@@ -832,7 +998,14 @@ private:
                                              : discIp;
 
                 bool ok = false;
-                if (mode == "usb")
+                bool aoaSwitching = false;
+                if (mode == "aoa")
+                {
+                    int aoaRes = tryConnectAoa();
+                    if (aoaRes == 1) ok = true;
+                    else if (aoaRes == 0) aoaSwitching = true;
+                }
+                else if (mode == "usb")
                 {
                     ensureAdbForward();
                     ok = tryConnectTarget("127.0.0.1", false, 200);
@@ -856,7 +1029,14 @@ private:
                 }
                 else
                 {
-                    setLastError(mode == "lan" && lanTarget.isEmpty() ? "no_beacon" : "conn");
+                    if (aoaSwitching)
+                    {
+                        setLastError("aoa_wait");
+                        wait(800);
+                        continue;
+                    }
+                    setLastError(mode == "lan" && lanTarget.isEmpty() ? "no_beacon"
+                               : (mode == "aoa" ? "aoa_none" : "conn"));
                     const int delay = reconnectBackoffMs_.load();
                     reconnectBackoffMs_.store(std::min(delay * 2, 2000));
                     wait(delay);
@@ -870,11 +1050,27 @@ private:
                 audioBatch.swap(txAudioQueue_);
             }
 
-            if (!ctrlBatch.empty() && sock_)
+            auto sendRaw = [&](const std::vector<uint8_t>& pkt) -> bool {
+                if (aoa_)
+                {
+                    if (!aoa_->writeAll(pkt.data(), static_cast<int>(pkt.size()), 2500))
+                    {
+                        setLastError("aoa_tx");
+                        return false;
+                    }
+                    addBytesCount(pkt.size());
+                    return true;
+                }
+                if (sock_)
+                    return writeAll(*sock_, pkt.data(), static_cast<int>(pkt.size()));
+                return false;
+            };
+
+            if (!ctrlBatch.empty() && (sock_ || aoa_))
             {
                 for (const auto& pkt : ctrlBatch)
                 {
-                    if (!writeAll(*sock_, pkt.data(), static_cast<int>(pkt.size())))
+                    if (!sendRaw(pkt))
                     {
                         connected_.store(false);
                         break;
@@ -884,12 +1080,12 @@ private:
             }
 
             // v5.5: Send individual AudioReq packets (~16 KB each, matching v4.7) instead of big AudioBatch bursts.
-            if (connected_.load() && !audioBatch.empty() && sock_)
+            if (connected_.load() && !audioBatch.empty() && (sock_ || aoa_))
             {
                 for (const auto& pkt : audioBatch)
                 {
                     if (!connected_.load()) break;
-                    if (!writeAll(*sock_, pkt.data(), static_cast<int>(pkt.size())))
+                    if (!sendRaw(pkt))
                     {
                         connected_.store(false);
                         break;
@@ -919,11 +1115,14 @@ private:
         }
 
         stopReader_.store(true);
+        if (aoa_) { aoa_->close(); }
         if (sock_) { sock_->close(); sock_.reset(); }
         if (readerThread_.joinable()) readerThread_.join();
+        if (aoa_) { aoa_.reset(); }
     }
 
     std::shared_ptr<juce::StreamingSocket> sock_;
+    std::shared_ptr<MacUsbAoa> aoa_;
     std::thread readerThread_;
     std::atomic<bool> stopReader_{ false };
     std::atomic<bool> connected_{ false };
@@ -953,6 +1152,7 @@ private:
     juce::String discoveredIp_;
     std::atomic<int64_t> lastBeaconMs_{ 0 };
     std::atomic<bool> activeLinkIsLan_{ false };
+    std::atomic<bool> activeLinkIsAoa_{ false };
     std::atomic<bool> forceReconnect_{ false };
     std::thread discoveryThread_;
     std::atomic<bool> discoveryStarted_{ false };

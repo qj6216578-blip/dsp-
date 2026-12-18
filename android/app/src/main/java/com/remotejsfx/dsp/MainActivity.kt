@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.hardware.usb.UsbAccessory
+import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -55,6 +57,7 @@ class MainActivity : AppCompatActivity() {
             if (stats.size >= 9) {
                 val running = stats[0] > 0.5
                 val connected = stats[1] > 0.5
+                val aoaActive = DspForegroundService.aoaConnected
                 val cpuLoad = stats[2]
                 val headroom = max(0.0, 100.0 - cpuLoad)
                 val latencyMs = stats[3]
@@ -74,8 +77,9 @@ class MainActivity : AppCompatActivity() {
 
                 statusView.text = when {
                     !running -> "状态：服务未启动"
-                    connected -> "状态：已连接电脑 (v5.8 多路复用)"
-                    else -> "状态：等待电脑连接 (USB / 热点自动发现 19876)"
+                    connected && aoaActive -> "状态：已连接电脑 (v6.0 USB AOA 直连)"
+                    connected -> "状态：已连接电脑 (v6.0 多路复用)"
+                    else -> "状态：等待电脑连接 (USB / AOA / 局域网 19876)"
                 }
                 statusView.setTextColor(
                     when {
@@ -102,7 +106,6 @@ class MainActivity : AppCompatActivity() {
                 )
             }
 
-            // Poll thermal headroom every ~3s (very low overhead)
             if (++thermalTick >= 6) {
                 thermalTick = 0
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -123,6 +126,34 @@ class MainActivity : AppCompatActivity() {
             }
 
             handler.postDelayed(this, 500)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleAccessoryIntent(intent: Intent?) {
+        if (intent?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
+        val acc: UsbAccessory? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
+        } else {
+            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
+        }
+        startDspSvc(acc)
+    }
+
+    private fun startDspSvc(acc: UsbAccessory? = null) {
+        try {
+            val svcIntent = Intent(this@MainActivity, DspForegroundService::class.java).apply {
+                if (acc != null) putExtra(UsbManager.EXTRA_ACCESSORY, acc)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(svcIntent)
+            } else {
+                startService(svcIntent)
+            }
+        } catch (_: Throwable) {
+            if (::statusView.isInitialized) {
+                statusView.text = "状态：启动失败，请稍后重试"
+            }
         }
     }
 
@@ -174,7 +205,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "RemoteJSFX v5.8 外部 DSP 处理器"
+            text = "RemoteJSFX v6.0 外部 DSP 处理器"
             textSize = 20f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -209,16 +240,7 @@ class MainActivity : AppCompatActivity() {
                 if (now - lastBtnClickMs < 600L) return@setOnClickListener
                 lastBtnClickMs = now
                 statusView.text = "状态：正在启动 DSP 服务..."
-                try {
-                    val intent = Intent(this@MainActivity, DspForegroundService::class.java)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        startForegroundService(intent)
-                    } else {
-                        startService(intent)
-                    }
-                } catch (_: Throwable) {
-                    statusView.text = "状态：启动失败，请稍后重试"
-                }
+                startDspSvc(null)
             }
         }
 
@@ -245,6 +267,14 @@ class MainActivity : AppCompatActivity() {
         layout.addView(statsView)
         layout.addView(btnRow)
         setContentView(layout)
+
+        handleAccessoryIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleAccessoryIntent(intent)
     }
 
     override fun onResume() {

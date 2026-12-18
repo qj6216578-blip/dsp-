@@ -74,3 +74,10 @@ target_link_libraries(RemoteJSFX PRIVATE
     juce::juce_recommended_lto_flags
     juce::juce_recommended_warning_flags
 )
+
+if(APPLE)
+    target_link_libraries(RemoteJSFX PRIVATE
+        "-framework IOKit"
+        "-framework CoreFoundation"
+    )
+endif()

@@ -174,13 +174,15 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     modeCombo_.addItem("Auto", 1);
     modeCombo_.addItem("USB", 2);
     modeCombo_.addItem("LAN", 3);
+    modeCombo_.addItem("AOA", 4);
     {
         auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
-        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : 1), juce::dontSendNotification);
+        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : (m == "aoa" ? 4 : 1)), juce::dontSendNotification);
     }
     modeCombo_.onChange = [this] {
         int id = modeCombo_.getSelectedId();
-        remotejsfx::MultiplexedTransport::instance().setTransportMode(id == 2 ? "usb" : (id == 3 ? "lan" : "auto"));
+        remotejsfx::MultiplexedTransport::instance().setTransportMode(
+            id == 2 ? "usb" : (id == 3 ? "lan" : (id == 4 ? "aoa" : "auto")));
     };
     addAndMakeVisible(modeCombo_);
 
@@ -190,14 +192,14 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     targetHostEditor_.onReturnKey = [this] {
         remotejsfx::MultiplexedTransport::instance().setTargetHost(targetHostEditor_.getText());
         auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
-        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : 1), juce::dontSendNotification);
+        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : (m == "aoa" ? 4 : 1)), juce::dontSendNotification);
     };
     addAndMakeVisible(targetHostEditor_);
 
     applyHostButton_.onClick = [this] {
         remotejsfx::MultiplexedTransport::instance().setTargetHost(targetHostEditor_.getText());
         auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
-        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : 1), juce::dontSendNotification);
+        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : (m == "aoa" ? 4 : 1)), juce::dontSendNotification);
     };
     addAndMakeVisible(applyHostButton_);
 
@@ -423,11 +425,12 @@ void RemoteJSFXEditor::timerCallback()
         : juce::String();
 
     const bool isLan = remotejsfx::MultiplexedTransport::instance().isActiveLan();
+    const bool isAoa = remotejsfx::MultiplexedTransport::instance().isActiveAoa();
     const juce::String selMode = remotejsfx::MultiplexedTransport::instance().getTransportMode();
-    const int wantId = (selMode == "usb") ? 2 : ((selMode == "lan") ? 3 : 1);
+    const int wantId = (selMode == "usb") ? 2 : ((selMode == "lan") ? 3 : ((selMode == "aoa") ? 4 : 1));
     if (modeCombo_.getSelectedId() != wantId)
         modeCombo_.setSelectedId(wantId, juce::dontSendNotification);
-    const juce::String linkTag = processor_.isConnected() ? (isLan ? " LAN" : " USB")
+    const juce::String linkTag = processor_.isConnected() ? (isAoa ? " AOA" : (isLan ? " LAN" : " USB"))
                                                         : (" " + selMode.toUpperCase());
     juce::String mode;
     if (processor_.isUsingAndroid())
