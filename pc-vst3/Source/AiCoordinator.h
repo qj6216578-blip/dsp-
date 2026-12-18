@@ -145,7 +145,7 @@ public:
             dev.safeBandwidthMBs = juce::jlimit(8.0f, 38.0f, std::min(dev.safeBandwidthMBs, peakB * 0.88f));
         }
 
-        static constexpr int kHoldMs[] = { 10000, 20000, 40000, 80000, 120000 };
+        static constexpr int kHoldMs[] = { 5000, 10000, 20000, 30000, 30000 };
         dev.reclaimHoldUntilMs = nowMs + kHoldMs[std::min(dev.tripStreak - 1, 4)];
         dev.peakLoadBeforeTrip = 0.0f;
         dev.peakBwBeforeTrip = 0.0f;
@@ -154,6 +154,21 @@ public:
             + " safeBW=" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
             + " holdMs=" + juce::String(kHoldMs[std::min(dev.tripStreak - 1, 4)]));
         saveProfileLocked(dev);
+    }
+
+    void reportConnectionVerified(int port, int64_t nowMs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = phones_[port];
+        // Once a real handshake succeeds again, never keep a stale long lockout alive.
+        const int64_t maxSettle = nowMs + 2000;
+        if (dev.reclaimHoldUntilMs > maxSettle)
+            dev.reclaimHoldUntilMs = maxSettle;
+        if (dev.tripStreak > 0 && nowMs - dev.lastTripMs > 15000)
+            dev.tripStreak = 0;
+        RJ_LOG("AI_CONN_VERIFIED", "port=" + juce::String(port)
+            + " holdLeftMs=" + juce::String(std::max<int64_t>(0, dev.reclaimHoldUntilMs - nowMs))
+            + " streak=" + juce::String(dev.tripStreak));
     }
 
     AiDecision evaluate(const TrackSnapshot& snap)
@@ -345,6 +360,9 @@ private:
             auto& dev = pkv.second;
             if (nowMs - dev.lastSeenMs > 5000) continue;
 
+            if (dev.tripStreak > 0 && nowMs - dev.lastTripMs > 20000)
+                dev.tripStreak = 0;
+
             if (dev.ewmaLoad > dev.peakLoadBeforeTrip) dev.peakLoadBeforeTrip = dev.ewmaLoad;
             if (dev.ewmaBandwidthMBs > dev.peakBwBeforeTrip) dev.peakBwBeforeTrip = dev.ewmaBandwidthMBs;
 
@@ -383,7 +401,7 @@ private:
                     victim->consecutiveFallbacks = std::min(victim->consecutiveFallbacks + 1, 5);
                     victim->cooldownUntilMs = nowMs + kBackoffMs[victim->consecutiveFallbacks];
                     dev.tripStreak = std::min(dev.tripStreak + 1, 5);
-                    static constexpr int kHoldMs[] = { 10000, 20000, 40000, 80000, 120000 };
+                    static constexpr int kHoldMs[] = { 5000, 10000, 20000, 30000, 30000 };
                     dev.reclaimHoldUntilMs = nowMs + kHoldMs[std::min(dev.tripStreak - 1, 4)];
                     dev.lastShedMs = nowMs;
                     ++dev.totalSheds;

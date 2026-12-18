@@ -4,6 +4,7 @@
 #include "wire_codec.h"
 #include "AiCoordinator.h"
 #include "DiagnosticLog.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -498,12 +499,24 @@ private:
             const auto type = static_cast<MsgType>(hdr.msg_type);
             if (type == MsgType::GoingOffline)
             {
+                gracefulOffline_.store(true);
                 setLastError("offline");
                 connected_.store(false);
                 std::lock_guard<std::mutex> lock(clientsMutex_);
                 for (auto& kv : clients_)
                     if (kv.second.onGoingOffline) kv.second.onGoingOffline();
                 break;
+            }
+
+            if (type == MsgType::ScriptInfo || type == MsgType::HeartbeatRes || type == MsgType::AudioRes)
+            {
+                if (!sessionVerified_.exchange(true))
+                {
+                    reconnectBackoffMs_.store(300);
+                    const auto ep = connectionEpoch_.load(std::memory_order_acquire);
+                    RJ_LOG("CONN_OK", "verified epoch=" + juce::String(ep));
+                    GlobalScheduler::instance().reportConnectionVerified(kDefaultPort, juce::Time::currentTimeMillis());
+                }
             }
             if (type == MsgType::ScriptInfo)
             {
@@ -558,8 +571,17 @@ private:
         {
             if (!connected_.load() || !sock_ || !sock_->isConnected())
             {
-                if (sock_)
-                    GlobalScheduler::instance().reportConnectionDrop(kDefaultPort, juce::Time::currentTimeMillis());
+                const int64_t discNowMs = juce::Time::currentTimeMillis();
+                const bool hadSocket = (sock_ != nullptr);
+                const bool wasVerified = sessionVerified_.exchange(false);
+                const bool wasGraceful = gracefulOffline_.exchange(false);
+                const int64_t sessDurMs = (sessionStartMs_.load() > 0) ? (discNowMs - sessionStartMs_.load()) : 0;
+
+                // Only penalize AI safe ceilings on real mid-session drops, never on fake adb-forward EOFs
+                // or graceful Android foreground-service restarts.
+                if (hadSocket && wasVerified && !wasGraceful && sessDurMs >= 500)
+                    GlobalScheduler::instance().reportConnectionDrop(kDefaultPort, discNowMs);
+
                 connected_.store(false);
                 stopReader_.store(true);
                 if (readerThread_.joinable()) readerThread_.join();
@@ -572,15 +594,27 @@ private:
                     sendTimes_.clear();
                 }
 
+                // Always back off after an unverified EOF / disconnect to prevent adbd reconnect storms
+                if (hadSocket)
+                {
+                    const int delay = reconnectBackoffMs_.load();
+                    const int nextDelay = std::min(delay * 2, 2000);
+                    reconnectBackoffMs_.store(nextDelay);
+                    wait(delay);
+                    if (threadShouldExit()) break;
+                }
+
                 ensureAdbForward();
                 auto cand = std::make_shared<juce::StreamingSocket>();
                 if (cand->connect("127.0.0.1", kDefaultPort, 200))
                 {
                     tuneSocket(*cand);
                     sock_ = cand;
+                    sessionVerified_.store(false);
+                    gracefulOffline_.store(false);
+                    sessionStartMs_.store(juce::Time::currentTimeMillis());
                     stopReader_.store(false);
-                    auto ep = connectionEpoch_.fetch_add(1, std::memory_order_release) + 1;
-                    RJ_LOG("CONN_OK", "epoch=" + juce::String(ep));
+                    connectionEpoch_.fetch_add(1, std::memory_order_release);
                     connected_.store(true);
                     lastHbMs = 0;
                     readerThread_ = std::thread([this, cand]() { readerLoop(cand); });
@@ -588,7 +622,9 @@ private:
                 else
                 {
                     setLastError("conn");
-                    wait(300);
+                    const int delay = reconnectBackoffMs_.load();
+                    reconnectBackoffMs_.store(std::min(delay * 2, 2000));
+                    wait(delay);
                     continue;
                 }
             }
@@ -663,6 +699,10 @@ private:
     std::atomic<bool> stopReader_{ false };
     std::atomic<bool> connected_{ false };
     std::atomic<uint32_t> connectionEpoch_{ 0 };
+    std::atomic<bool> sessionVerified_{ false };
+    std::atomic<bool> gracefulOffline_{ false };
+    std::atomic<int64_t> sessionStartMs_{ 0 };
+    std::atomic<int> reconnectBackoffMs_{ 300 };
 
     std::mutex txMutex_;
     std::vector<std::vector<uint8_t>> txCtrlQueue_;
