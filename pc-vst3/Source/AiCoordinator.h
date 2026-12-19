@@ -557,6 +557,7 @@ private:
         int64_t      lastTripMs              = 0;
         int64_t      reclaimHoldUntilMs      = 0;
         int64_t      reclaimRampUntilMs      = 0;
+        int64_t      lastSkipLogMs           = 0;
     };
 
     static float defaultBaseBw(bool isAoa) { return isAoa ? 22.0f : 18.0f; }
@@ -595,7 +596,21 @@ private:
         {
             const int port = pkv.first;
             auto& dev = pkv.second;
-            if (nowMs - dev.lastSeenMs > 5000) continue;
+            if (nowMs - dev.lastSeenMs > 5000)
+            {
+                bool hasWaitingTrack = false;
+                for (const auto& kv : tracks_)
+                    if (kv.second.port == port && kv.second.connected && !kv.second.targetAndroid && !kv.second.isOfflineRender)
+                        { hasWaitingTrack = true; break; }
+                if (hasWaitingTrack && nowMs - dev.lastSkipLogMs >= 3000)
+                {
+                    dev.lastSkipLogMs = nowMs;
+                    RJ_LOG("AI_SKIP", "reason=stale_hb ageMs="
+                        + juce::String(dev.lastSeenMs == 0 ? -1 : (nowMs - dev.lastSeenMs))
+                        + " port=" + juce::String(port));
+                }
+                continue;
+            }
 
             if (dev.tripStreak > 0 && nowMs - dev.lastTripMs > 20000)
                 dev.tripStreak = 0;
@@ -662,7 +677,7 @@ private:
                         + (congDanger ? " [CONG]" : (bwDanger ? " [BW]" : " [CPU]")));
                 }
             }
-            else if (!thermalDanger && !memDanger && !congDanger && !inGrace
+            else if (!thermalDanger && !memDanger && !congDanger
                      && (dev.lastCongestionMs == 0 || nowMs - dev.lastCongestionMs >= 3500)
                      && nowMs >= dev.reclaimHoldUntilMs
                      && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1200 : 700))
@@ -695,6 +710,40 @@ private:
                             + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1) + "/" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
                             + " qDelay=" + juce::String(ewmaQDelay, 1) + "ms");
                     }
+                    else if (nowMs - dev.lastSkipLogMs >= 3000)
+                    {
+                        dev.lastSkipLogMs = nowMs;
+                        RJ_LOG("AI_SKIP", "reason=no_candidate cpuHead=" + juce::String(cpuHeadroom, 1)
+                            + " bwHead=" + juce::String(bwHeadroom, 1)
+                            + " load=" + juce::String(dev.ewmaLoad, 1)
+                            + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1));
+                    }
+                }
+                else if (nowMs - dev.lastSkipLogMs >= 3000)
+                {
+                    dev.lastSkipLogMs = nowMs;
+                    RJ_LOG("AI_SKIP", "reason=headroom rttSpk=" + juce::String(rttSpiking ? 1 : 0)
+                        + " qDelay=" + juce::String(ewmaQDelay, 1)
+                        + " cpuHead=" + juce::String(cpuHeadroom, 1)
+                        + " bwHead=" + juce::String(bwHeadroom, 1)
+                        + " load=" + juce::String(dev.ewmaLoad, 1));
+                }
+            }
+            else if (nowMs - dev.lastSkipLogMs >= 3000)
+            {
+                bool hasWaitingTrack = false;
+                for (const auto& kv : tracks_)
+                    if (kv.second.port == port && kv.second.connected && !kv.second.targetAndroid && !kv.second.isOfflineRender)
+                        { hasWaitingTrack = true; break; }
+                if (hasWaitingTrack)
+                {
+                    dev.lastSkipLogMs = nowMs;
+                    RJ_LOG("AI_SKIP", "reason=gate therm=" + juce::String(thermalDanger ? 1 : 0)
+                        + " mem=" + juce::String(memDanger ? 1 : 0)
+                        + " cong=" + juce::String(congDanger ? 1 : 0)
+                        + " holdLeft=" + juce::String(std::max<int64_t>(0, dev.reclaimHoldUntilMs - nowMs))
+                        + " load=" + juce::String(dev.ewmaLoad, 1)
+                        + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1));
                 }
             }
         }
