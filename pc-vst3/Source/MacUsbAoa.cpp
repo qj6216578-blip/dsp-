@@ -119,6 +119,16 @@ bool openBulkInterfaceOnDevice(IOUSBDeviceInterface** dev, void*& outIface, uint
                     }
                     if (foundIn != 0 && foundOut != 0)
                     {
+                        (*intf)->ClearPipeStall(intf, foundIn);
+                        (*intf)->ClearPipeStall(intf, foundOut);
+                        // Drain any stale leftover bytes from a previous session (e.g. LAN->AOA switchback)
+                        uint8_t drainBuf[4096];
+                        for (int d = 0; d < 8; ++d)
+                        {
+                            UInt32 drainSz = sizeof(drainBuf);
+                            IOReturn dkr = (*intf)->ReadPipeTO(intf, foundIn, drainBuf, &drainSz, 5, 5);
+                            if (dkr != kIOReturnSuccess || drainSz == 0) break;
+                        }
                         outIface = reinterpret_cast<void*>(intf);
                         outInPipe = static_cast<uint8_t>(foundIn);
                         outOutPipe = static_cast<uint8_t>(foundOut);
@@ -163,7 +173,9 @@ bool tryOpenAoaDevice(void*& outIface, uint8_t& outInPipe, uint8_t& outOutPipe)
         {
             if ((*dev)->USBDeviceOpen(dev) == kIOReturnSuccess || (*dev)->USBDeviceOpenSeize(dev) == kIOReturnSuccess)
             {
-                (*dev)->SetConfiguration(dev, 1);
+                UInt8 curCfg = 0;
+                if ((*dev)->GetConfiguration(dev, &curCfg) != kIOReturnSuccess || curCfg != 1)
+                    (*dev)->SetConfiguration(dev, 1);
                 if (openBulkInterfaceOnDevice(dev, outIface, outInPipe, outOutPipe))
                     opened = true;
                 (*dev)->USBDeviceClose(dev);
@@ -272,6 +284,8 @@ void MacUsbAoa::close()
         auto** intf = reinterpret_cast<IOUSBInterfaceInterface182**>(iface_);
         (*intf)->AbortPipe(intf, inPipe_);
         (*intf)->AbortPipe(intf, outPipe_);
+        (*intf)->ClearPipeStall(intf, inPipe_);
+        (*intf)->ClearPipeStall(intf, outPipe_);
         (*intf)->USBInterfaceClose(intf);
         (*intf)->Release(intf);
         iface_ = nullptr;

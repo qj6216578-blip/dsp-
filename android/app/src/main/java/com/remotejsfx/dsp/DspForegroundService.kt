@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
@@ -51,6 +52,7 @@ class DspForegroundService : Service() {
     private var aoaThread: Thread? = null
     private var receiverRegistered = false
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -86,7 +88,7 @@ class DspForegroundService : Service() {
         super.onCreate()
         createNotificationChannel()
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("RemoteJSFX v6.4.5 DSP Running")
+            .setContentTitle("RemoteJSFX v6.4.7 DSP Running")
             .setContentText("USB AOA / TCP 19876 Ready")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setOngoing(true)
@@ -106,6 +108,21 @@ class DspForegroundService : Service() {
             }
         } catch (t: Throwable) {
             Log.w(TAG, "WakeLock acquire failed", t)
+        }
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            val lockMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(lockMode, "RemoteJSFX::DspWifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "WifiLock acquire failed", t)
         }
 
         val filter = IntentFilter().apply {
@@ -278,6 +295,10 @@ class DspForegroundService : Service() {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Throwable) {}
         wakeLock = null
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {}
+        wifiLock = null
         if (receiverRegistered) {
             try { unregisterReceiver(usbReceiver) } catch (_: Throwable) {}
             receiverRegistered = false

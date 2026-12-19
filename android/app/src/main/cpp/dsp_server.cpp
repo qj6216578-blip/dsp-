@@ -870,6 +870,11 @@ Java_com_remotejsfx_dsp_MainActivity_getDspStats(JNIEnv* env, jobject) {
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_remotejsfx_dsp_MainActivity_getMeterFrame(JNIEnv* env, jobject) {
     if (!gHasMeterFrame.load(std::memory_order_acquire)) return nullptr;
+    if (gActiveClients.load(std::memory_order_relaxed) <= 0) return nullptr;
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t lastMs = gLastMeterMs.load(std::memory_order_relaxed);
+    if (lastMs <= 0 || nowMs - lastMs > 500) return nullptr;
     remotejsfx::MeterFramePayload mf{};
     {
         std::lock_guard<std::mutex> mlock(gMeterMutex);

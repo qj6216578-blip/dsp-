@@ -127,7 +127,9 @@ public:
             const size_t fp = static_cast<size_t>(fifoPos_);
             fftInL_[fp]   = sL;
             fftInR_[fp]   = sR;
-            fftInAvg_[fp] = static_cast<float>(m);
+            // Waves PAZ Analyzer "L+R" mode sums L and R directly (not (L+R)/2),
+            // giving +6 dB for correlated/mono content and +3 dB for uncorrelated stereo.
+            fftInAvg_[fp] = sL + sR;
             if (++fifoPos_ >= kFftSize)
             {
                 computeSpectrum();
@@ -361,20 +363,17 @@ private:
             }
         };
 
-        std::array<float, kMeterSpectrumBands> curAvg{}, curL{}, curR{};
-        runFft(fftInAvg_, curAvg);
-        runFft(fftInL_, curL);
-        runFft(fftInR_, curR);
+        std::array<float, kMeterSpectrumBands> curSum{};
+        runFft(fftInAvg_, curSum);
 
         for (int b = 0; b < kMeterSpectrumBands; ++b)
         {
             const size_t idx = static_cast<size_t>(b);
-            const float curMax = std::max(curL[idx], curR[idx]);
-            avgSmooth_[idx] = (curAvg[idx] > avgSmooth_[idx])
-                ? (avgSmooth_[idx] * 0.35f + curAvg[idx] * 0.65f)
-                : (avgSmooth_[idx] * 0.78f + curAvg[idx] * 0.22f);
-            // True Max hold (no auto-decay, matches Waves PAZ Max L+R behavior)
-            if (curMax > peakHold_[idx]) peakHold_[idx] = curMax;
+            avgSmooth_[idx] = (curSum[idx] > avgSmooth_[idx])
+                ? (avgSmooth_[idx] * 0.35f + curSum[idx] * 0.65f)
+                : (avgSmooth_[idx] * 0.78f + curSum[idx] * 0.22f);
+            // True Max hold of L+R sum (matches Waves PAZ Max L+R behavior)
+            if (curSum[idx] > peakHold_[idx]) peakHold_[idx] = curSum[idx];
             lastFrame_.spectrum_avg[b] = avgSmooth_[idx];
             lastFrame_.spectrum_max[b] = peakHold_[idx];
         }

@@ -291,11 +291,10 @@ class LoudnessRadarView(context: Context) : View(context) {
         val scaleLblPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textSize = max(16f, radarR * 0.080f)
             typeface = Typeface.MONOSPACE
-            textAlign = Paint.Align.RIGHT
+            textAlign = Paint.Align.CENTER
             setShadowLayer(4f, 0f, 1f, Color.BLACK)
         }
         val fm = scaleLblPaint.fontMetrics
-        val labelRightX = cx + scaleLblPaint.measureText("-36") * 0.5f
         for (db in refs) {
             val r = lufsToRadius(db, innerR, radarR)
             val label = "${db.toInt()}"
@@ -306,7 +305,7 @@ class LoudnessRadarView(context: Context) : View(context) {
                 0f -> Color.parseColor("#FF5252")
                 else -> Color.parseColor("#E6EDF3")
             }
-            canvas.drawText(label, labelRightX, ly - (fm.ascent + fm.descent) * 0.5f, scaleLblPaint)
+            canvas.drawText(label, cx, ly - (fm.ascent + fm.descent) * 0.5f, scaleLblPaint)
         }
 
         // Sweep window selector bar (30s / 1m / 3m / 4m / 6m / 10m) to fit full songs
@@ -486,12 +485,13 @@ class PazAnalyzerView(context: Context) : View(context) {
         for (i in 0 until 64) {
             val wOffset = if (weightA) aWeightOffset(i) else 0f
             val vAvg = (m.spectrumAvg[i] + wOffset).coerceIn(-85f, 6f)
-            val vMax = (m.spectrumMax[i] + wOffset).coerceIn(-85f, 6f)
             localAvg[i] = localAvg[i] * (1f - alpha) + vAvg * alpha
+            // Track localPeak from live vAvg so tapping Clear immediately clears Max L+R
+            // without snapping back to PC's un-reset peakHold_.
             if (peakHold) {
-                localPeak[i] = max(localPeak[i], vMax)
+                localPeak[i] = max(localPeak[i], vAvg)
             } else {
-                localPeak[i] = max(vMax, localPeak[i] - 0.55f)
+                localPeak[i] = max(vAvg, localPeak[i] - 0.55f)
             }
         }
 
