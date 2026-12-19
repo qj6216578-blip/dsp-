@@ -55,6 +55,13 @@ else()
     set(RJFX_OPUS_INCLUDE "${opus_SOURCE_DIR}/include")
 endif()
 
+if(TARGET opus)
+    target_compile_options(opus PRIVATE -O2)
+endif()
+if(TARGET wavpack)
+    target_compile_options(wavpack PRIVATE -O2)
+endif()
+
 add_library(remotejsfx_dsp SHARED
     dsp_server.cpp
 )

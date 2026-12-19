@@ -347,10 +347,17 @@ private:
                 const float f1 = std::exp(logMin + logSpan * (static_cast<float>(b + 1) / kMeterSpectrumBands));
                 int k0 = std::clamp(static_cast<int>(f0 * kFftSize / sampleRate_), 1, kFftSize / 2 - 1);
                 int k1 = std::clamp(static_cast<int>(f1 * kFftSize / sampleRate_), k0 + 1, kFftSize / 2);
-                float mag = 0.0f;
+                // Total perceptual band energy sum with Hann ENBW correction (1.5):
+                // - Pure sine wave at 0 dBFS reads 0.0 dBFS (0.25 + 1.0 + 0.25 = 1.5 -> sqrt(1.5/1.5) = 1.0)
+                // - Broadband music sums all bins in each constant-Q band, matching Waves PAZ HF levels!
+                double pwrSum = 0.0;
                 for (int k = k0; k < k1; ++k)
-                    mag = std::max(mag, fftBuf_[static_cast<size_t>(k)] * scale);
-                bands[static_cast<size_t>(b)] = ampToDb(mag);
+                {
+                    const double m = static_cast<double>(fftBuf_[static_cast<size_t>(k)] * scale);
+                    pwrSum += m * m;
+                }
+                const float bandAmp = static_cast<float>(std::sqrt(pwrSum / 1.5));
+                bands[static_cast<size_t>(b)] = ampToDb(bandAmp);
             }
         };
 

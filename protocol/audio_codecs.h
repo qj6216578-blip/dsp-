@@ -214,11 +214,15 @@ public:
         if (dec_) { opus_decoder_destroy(dec_); dec_ = nullptr; }
 #endif
         curChannels_ = 0;
+        curDecChannels_ = 0;
         curBitrate_ = 0;
+        encFifo_.clear();
+        decFifo_.clear();
     }
 
-    // Encodes stereo (or mono) 48kHz float32 block into Opus low-delay frames (10ms = 480 samples).
-    // If block has arbitrary length, pads the tail cleanly and decoder trims back to expectedSamples.
+    // Continuous zero-padding-free Opus low-delay encoder (5ms = 240 samples @ 48kHz).
+    // Uses a persistent sample FIFO across blocks so arbitrary DAW buffer sizes (e.g. 2048)
+    // NEVER inject silence/zeros into Opus MDCT overlap state!
     bool encode(const float* interleaved, int numSamples, int numChannels,
                 int sampleRate, int bitrateBps, std::vector<uint8_t>& out)
     {
@@ -226,6 +230,7 @@ public:
         if (!interleaved || numSamples <= 0 || (numChannels != 1 && numChannels != 2)) return false;
         if (sampleRate != 48000) return false; // Strict 48kHz low-delay path
 
+        constexpr int kFrameSamples = 240; // 5ms @ 48kHz (valid for RESTRICTED_LOWDELAY)
         bitrateBps = std::clamp(bitrateBps, 256000, 510000);
         std::lock_guard<std::mutex> lock(mutex_);
         if (!enc_ || curChannels_ != numChannels || curBitrate_ != bitrateBps)
@@ -237,51 +242,53 @@ public:
             opus_encoder_ctl(enc_, OPUS_SET_BITRATE(bitrateBps));
             opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(1));
             opus_encoder_ctl(enc_, OPUS_SET_VBR(1));
-            opus_encoder_ctl(enc_, OPUS_SET_VBR_CONSTRAINT(1)); // CVBR for steady wire pacing
+            opus_encoder_ctl(enc_, OPUS_SET_VBR_CONSTRAINT(1));
             opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
             curChannels_ = numChannels;
             curBitrate_ = bitrateBps;
+            // Pre-seed exactly 1 frame of leading silence? No — just clear FIFO cleanly.
+            encFifo_.clear();
         }
 
-        // Peak scaling guard for >0 dBFS tracks so Opus never hard-clips hot stems
+        // Append sanitized samples directly into persistent FIFO (never zero-pad!)
         const size_t totalFloats = static_cast<size_t>(numSamples) * static_cast<size_t>(numChannels);
-        float peak = 0.0f;
+        const size_t oldSize = encFifo_.size();
+        encFifo_.resize(oldSize + totalFloats);
         for (size_t i = 0; i < totalFloats; ++i)
         {
-            const float a = std::fabs(interleaved[i]);
-            if (std::isfinite(a) && a > peak) peak = a;
+            const float s = interleaved[i];
+            encFifo_[oldSize + i] = std::isfinite(s) ? s : 0.0f;
+        }
+
+        const size_t frameFloats = static_cast<size_t>(kFrameSamples * numChannels);
+        const int numFrames = static_cast<int>(encFifo_.size() / frameFloats);
+        if (numFrames <= 0 || numFrames > 32) return false;
+
+        // Peak scaling guard across ONLY the frames we are about to emit
+        const size_t consumeFloats = static_cast<size_t>(numFrames) * frameFloats;
+        float peak = 0.0f;
+        for (size_t i = 0; i < consumeFloats; ++i)
+        {
+            const float a = std::fabs(encFifo_[i]);
+            if (a > peak) peak = a;
         }
         const float gainScale = (peak > 0.98f) ? (peak / 0.95f) : 1.0f;
         const float invScale = 1.0f / gainScale;
 
-        constexpr int kFrameSamples = 480; // 10ms @ 48kHz
-        const int numFrames = (numSamples + kFrameSamples - 1) / kFrameSamples;
-        if (numFrames <= 0 || numFrames > 16) return false;
-
         out.clear();
-        out.reserve(static_cast<size_t>(numFrames) * 900 + 16);
+        out.reserve(static_cast<size_t>(numFrames) * 600 + 16);
         out.resize(sizeof(float) + sizeof(uint16_t));
         std::memcpy(out.data(), &gainScale, sizeof(float));
         const uint16_t nf16 = static_cast<uint16_t>(numFrames);
         std::memcpy(out.data() + sizeof(float), &nf16, sizeof(uint16_t));
 
-        // Do NOT reset Opus state per block: OPUS_RESET_STATE wipes MDCT overlap history
-        // and creates a periodic ~2.5 ms dip/chop every block (e.g. 23.4 Hz @ 2048/48kHz).
-        // State is reset only when encoder is recreated (channel/bitrate change).
-
-        const size_t frameFloats = static_cast<size_t>(kFrameSamples * numChannels);
         if (frameIn_.size() < frameFloats) frameIn_.resize(frameFloats);
         uint8_t pktBuf[1500];
         for (int f = 0; f < numFrames; ++f)
         {
-            const int start = f * kFrameSamples;
-            const int copyN = std::min(kFrameSamples, numSamples - start);
-            std::fill_n(frameIn_.data(), frameFloats, 0.0f);
-            for (int i = 0; i < copyN * numChannels; ++i)
-            {
-                const float s = interleaved[start * numChannels + i];
-                frameIn_[static_cast<size_t>(i)] = std::isfinite(s) ? (s * invScale) : 0.0f;
-            }
+            const size_t base = static_cast<size_t>(f) * frameFloats;
+            for (size_t i = 0; i < frameFloats; ++i)
+                frameIn_[i] = encFifo_[base + i] * invScale;
             const int encoded = opus_encode_float(enc_, frameIn_.data(), kFrameSamples, pktBuf, sizeof(pktBuf));
             if (encoded <= 0 || encoded > 1500) return false;
             const uint16_t sz16 = static_cast<uint16_t>(encoded);
@@ -289,6 +296,8 @@ public:
             out.push_back(static_cast<uint8_t>((sz16 >> 8) & 0xFF));
             out.insert(out.end(), pktBuf, pktBuf + encoded);
         }
+        // Erase emitted complete frames; leftover (< 5ms) carries seamlessly into the next block!
+        encFifo_.erase(encFifo_.begin(), encFifo_.begin() + static_cast<std::ptrdiff_t>(consumeFloats));
         return true;
 #else
         (void)interleaved; (void)numSamples; (void)numChannels; (void)sampleRate; (void)bitrateBps; (void)out;
@@ -304,6 +313,7 @@ public:
             (numChannels != 1 && numChannels != 2))
             return false;
 
+        constexpr int kFrameSamples = 240; // 5ms @ 48kHz
         std::lock_guard<std::mutex> lock(mutex_);
         if (!dec_ || curDecChannels_ != numChannels)
         {
@@ -312,6 +322,7 @@ public:
             dec_ = opus_decoder_create(48000, numChannels, &err);
             if (!dec_ || err != OPUS_OK) { dec_ = nullptr; return false; }
             curDecChannels_ = numChannels;
+            decFifo_.clear();
         }
 
         float gainScale = 1.0f;
@@ -319,13 +330,10 @@ public:
         std::memcpy(&gainScale, src, sizeof(float));
         std::memcpy(&numFrames, src + sizeof(float), sizeof(uint16_t));
         if (!std::isfinite(gainScale) || gainScale <= 0.0f || gainScale > 64.0f) gainScale = 1.0f;
-        if (numFrames == 0 || numFrames > 16) return false;
+        if (numFrames == 0 || numFrames > 32) return false;
 
-        constexpr int kFrameSamples = 480;
-        // Keep decoder overlap state continuous across blocks to avoid periodic pops/stutter.
-
-        const size_t fullFloats = static_cast<size_t>(numFrames * kFrameSamples * numChannels);
-        if (fullOut_.size() < fullFloats) fullOut_.resize(fullFloats);
+        const size_t frameFloats = static_cast<size_t>(kFrameSamples * numChannels);
+        if (fullOut_.size() < frameFloats) fullOut_.resize(frameFloats);
         size_t off = sizeof(float) + sizeof(uint16_t);
         for (int f = 0; f < numFrames; ++f)
         {
@@ -333,21 +341,38 @@ public:
             const uint16_t sz = static_cast<uint16_t>(src[off]) | (static_cast<uint16_t>(src[off + 1]) << 8);
             off += 2;
             if (sz == 0 || off + sz > srcLen) return false;
-            float* outPtr = fullOut_.data() + static_cast<size_t>(f * kFrameSamples * numChannels);
-            const int got = opus_decode_float(dec_, src + off, sz, outPtr, kFrameSamples, 0);
+            const int got = opus_decode_float(dec_, src + off, sz, fullOut_.data(), kFrameSamples, 0);
             if (got <= 0) return false;
             off += sz;
+            const size_t gotFloats = static_cast<size_t>(got * numChannels);
+            const size_t oldSize = decFifo_.size();
+            decFifo_.resize(oldSize + gotFloats);
+            for (size_t i = 0; i < gotFloats; ++i)
+                decFifo_[oldSize + i] = fullOut_[i] * gainScale;
         }
 
         const size_t totalFloats = static_cast<size_t>(expectedSamples) * static_cast<size_t>(numChannels);
-        if (totalFloats > fullOut_.size()) return false;
-        if (gainScale != 1.0f)
-        {
-            for (size_t i = 0; i < totalFloats; ++i)
-                fullOut_[i] *= gainScale;
-        }
         dstBytes.resize(totalFloats * sizeof(float));
-        std::memcpy(dstBytes.data(), fullOut_.data(), totalFloats * sizeof(float));
+        float* dst = reinterpret_cast<float*>(dstBytes.data());
+        if (decFifo_.size() >= totalFloats)
+        {
+            std::memcpy(dst, decFifo_.data(), totalFloats * sizeof(float));
+            decFifo_.erase(decFifo_.begin(), decFifo_.begin() + static_cast<std::ptrdiff_t>(totalFloats));
+        }
+        else
+        {
+            // Very first block startup only: pad leading silence once while FIFO primes.
+            const size_t pad = totalFloats - decFifo_.size();
+            std::fill_n(dst, pad, 0.0f);
+            if (!decFifo_.empty())
+            {
+                std::memcpy(dst + pad, decFifo_.data(), decFifo_.size() * sizeof(float));
+                decFifo_.clear();
+            }
+        }
+        // Cap FIFO runaway in case of dropped packets
+        if (decFifo_.size() > frameFloats * 16)
+            decFifo_.erase(decFifo_.begin(), decFifo_.end() - static_cast<std::ptrdiff_t>(frameFloats * 8));
         return true;
 #else
         (void)src; (void)srcLen; (void)expectedSamples; (void)numChannels; (void)dstBytes;
@@ -366,6 +391,8 @@ private:
     int curBitrate_ = 0;
     std::vector<float> frameIn_;
     std::vector<float> fullOut_;
+    std::vector<float> encFifo_;
+    std::vector<float> decFifo_;
 };
 
 } // namespace audio_codec
