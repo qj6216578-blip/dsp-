@@ -2,6 +2,7 @@
 #include <JuceHeader.h>
 #include "protocol.h"
 #include "wire_codec.h"
+#include "audio_codecs.h"
 #include "AiCoordinator.h"
 #include "DiagnosticLog.h"
 #include "MacUsbAoa.h"
@@ -69,6 +70,8 @@ public:
         sendPacket(MsgType::Unload, 0, instanceId, nullptr, 0);
         std::lock_guard<std::mutex> lock(clientsMutex_);
         clients_.erase(instanceId);
+        std::lock_guard<std::mutex> ol(opusMutex_);
+        opusCodecs_.erase(instanceId);
     }
 
     bool isConnected() const { return connected_.load(); }
@@ -76,6 +79,62 @@ public:
     float getPhoneLoadPct() const { return phoneLoadPct_.load(); }
     float getBandwidthMBs() const { return bandwidthMBs_.load(); }
     int getCompRatioPct() const { return compRatioPct_.load(); }
+    void setAudioCodecMode(AudioCodecMode mode)
+    {
+        codecMode_.store(static_cast<int>(mode), std::memory_order_relaxed);
+        saveTransportConfig(getTransportMode(), getTargetHost());
+        RJ_LOG("CODEC_MODE", "mode=" + juce::String(static_cast<int>(mode)));
+    }
+
+    AudioCodecMode getAudioCodecMode() const
+    {
+        return static_cast<AudioCodecMode>(codecMode_.load(std::memory_order_relaxed));
+    }
+
+    void sendMeterFrame(const MeterFramePayload& frame)
+    {
+        if (!connected_.load()) return;
+        sendPacket(MsgType::MeterFrame, kFlagMeterOnly, 0, &frame, static_cast<uint32_t>(sizeof(frame)));
+    }
+
+    void sendMonitorAudio(int numSamples, int numChannels, int sampleRate, const float* interleaved)
+    {
+        if (!connected_.load() || !interleaved || numSamples <= 0 || numChannels <= 0) return;
+        uint16_t flags = kFlagMeterOnly;
+        const size_t rawBytes = static_cast<size_t>(numSamples * numChannels) * sizeof(float);
+        std::vector<uint8_t> opusOut;
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(interleaved);
+        size_t len = rawBytes;
+        if (sampleRate == 48000 && numChannels <= 2 &&
+            monitorOpus_.encode(interleaved, numSamples, numChannels, sampleRate, 256000, opusOut) &&
+            opusOut.size() < rawBytes)
+        {
+            flags |= kFlagCodecOpus;
+            ptr = opusOut.data();
+            len = opusOut.size();
+        }
+        const uint32_t totalPayload = static_cast<uint32_t>(sizeof(AudioPayloadHeader) + len);
+        std::vector<uint8_t> pkt(sizeof(PacketHeader) + totalPayload);
+        auto* ph = reinterpret_cast<PacketHeader*>(pkt.data());
+        ph->magic = kMagic;
+        ph->msg_type = static_cast<uint16_t>(MsgType::MonitorAudio);
+        ph->flags = flags;
+        ph->instance_id = 0;
+        ph->payload_len = totalPayload;
+        auto* ah = reinterpret_cast<AudioPayloadHeader*>(pkt.data() + sizeof(PacketHeader));
+        ah->seq_id = 0;
+        ah->num_samples = static_cast<uint32_t>(numSamples);
+        ah->num_channels = static_cast<uint16_t>(numChannels);
+        ah->proc_ms_x100 = 0;
+        std::memcpy(pkt.data() + sizeof(PacketHeader) + sizeof(AudioPayloadHeader), ptr, len);
+        {
+            std::lock_guard<std::mutex> lock(txMutex_);
+            if (txAudioQueue_.size() < 64)
+                txAudioQueue_.push_back(std::move(pkt));
+        }
+        notify();
+    }
+
     int getDropCount() const { return dropCount_.load(); }
     void recordDrop() { dropCount_.fetch_add(1, std::memory_order_relaxed); }
 
@@ -217,9 +276,43 @@ public:
         size_t wireBytes = sampleBytes;
         std::vector<uint8_t> compBuf;
 
-        // v5.5: Plain uncompressed 32-bit float wire format (matches v4.7 stability, zero codec CPU overhead).
-        juce::ignoreUnused(allowCompress, compBuf);
-        compRatioPct_.store(100, std::memory_order_relaxed);
+        // v6.4: Offline (isDouble) ALWAYS uncompressed 64-bit double.
+        // Online 32f uses WavPack pure lossless (default) or Opus RESTRICTED_LOWDELAY (optional), auto raw fallback.
+        if (!isDouble && allowCompress && sampleBytes >= 256)
+        {
+            const auto mode = getAudioCodecMode();
+            const float* fPtr = static_cast<const float*>(sampleData);
+            if (mode == AudioCodecMode::LosslessWavPack)
+            {
+                if (audio_codec::encodeWavPackLossless32f(fPtr, numSamples, numChannels, 48000, compBuf)
+                    && compBuf.size() < sampleBytes)
+                {
+                    flags |= kFlagCodecWavPack;
+                    wirePtr = compBuf.data();
+                    wireBytes = compBuf.size();
+                }
+            }
+            else if (mode == AudioCodecMode::OpusLowDelay && numChannels <= 2)
+            {
+                std::shared_ptr<audio_codec::OpusBlockCodec> oc;
+                {
+                    std::lock_guard<std::mutex> lock(opusMutex_);
+                    auto& slot = opusCodecs_[instanceId];
+                    if (!slot) slot = std::make_shared<audio_codec::OpusBlockCodec>();
+                    oc = slot;
+                }
+                if (oc && oc->encode(fPtr, numSamples, numChannels, 48000, 320000, compBuf)
+                    && compBuf.size() < sampleBytes)
+                {
+                    flags |= kFlagCodecOpus;
+                    wirePtr = compBuf.data();
+                    wireBytes = compBuf.size();
+                }
+            }
+        }
+        const int ratioNow = (sampleBytes > 0) ? static_cast<int>((wireBytes * 100) / sampleBytes) : 100;
+        const int prevRatio = compRatioPct_.load(std::memory_order_relaxed);
+        compRatioPct_.store((prevRatio * 7 + ratioNow * 3) / 10, std::memory_order_relaxed);
 
         const uint32_t totalPayload = static_cast<uint32_t>(sizeof(AudioPayloadHeader) + wireBytes);
         std::vector<uint8_t> pkt(sizeof(PacketHeader) + totalPayload);
@@ -788,11 +881,40 @@ private:
         const auto* ah = reinterpret_cast<const AudioPayloadHeader*>(payload);
         const bool isDbl = (hdr.flags & kFlagDoublePrecision) != 0;
         const bool isComp = (hdr.flags & kFlagCompressed) != 0;
+        const bool isWv   = (hdr.flags & kFlagCodecWavPack) != 0;
+        const bool isOpus = (hdr.flags & kFlagCodecOpus) != 0;
         const float procMs = static_cast<float>(ah->proc_ms_x100) * 0.01f;
 
         const uint8_t* samplePtr = payload + sizeof(AudioPayloadHeader);
         size_t sampleBytes = payloadLen - sizeof(AudioPayloadHeader);
-        if (isComp)
+        if (isWv && !isDbl)
+        {
+            if (!audio_codec::decodeWavPackLossless32f(samplePtr, sampleBytes,
+                                                       static_cast<int>(ah->num_samples),
+                                                       static_cast<int>(ah->num_channels),
+                                                       decompBuf))
+                return;
+            samplePtr = decompBuf.data();
+            sampleBytes = decompBuf.size();
+        }
+        else if (isOpus && !isDbl)
+        {
+            std::shared_ptr<audio_codec::OpusBlockCodec> oc;
+            {
+                std::lock_guard<std::mutex> lock(opusMutex_);
+                auto& slot = opusCodecs_[hdr.instance_id];
+                if (!slot) slot = std::make_shared<audio_codec::OpusBlockCodec>();
+                oc = slot;
+            }
+            if (!oc || !oc->decode(samplePtr, sampleBytes,
+                                   static_cast<int>(ah->num_samples),
+                                   static_cast<int>(ah->num_channels),
+                                   decompBuf))
+                return;
+            samplePtr = decompBuf.data();
+            sampleBytes = decompBuf.size();
+        }
+        else if (isComp)
         {
             const size_t elemSize = isDbl ? sizeof(double) : sizeof(float);
             if (!codec::decompressBitExact(samplePtr, sampleBytes, elemSize, decompBuf))
@@ -1175,6 +1297,10 @@ private:
     std::atomic<float>    phoneLoadPct_{ 0.0f };
     std::atomic<float>    bandwidthMBs_{ 0.0f };
     std::atomic<int>      compRatioPct_{ 100 };
+    std::atomic<int>      codecMode_{ 0 }; // 0=WavPack lossless, 1=Opus low-delay, 2=Raw
+    std::mutex opusMutex_;
+    std::unordered_map<uint32_t, std::shared_ptr<audio_codec::OpusBlockCodec>> opusCodecs_;
+    audio_codec::OpusBlockCodec monitorOpus_;
     std::atomic<int>      dropCount_{ 0 };
     std::atomic<uint64_t> windowBytes_{ 0 };
     std::atomic<int64_t>  bwWindowStartMs_{ 0 };

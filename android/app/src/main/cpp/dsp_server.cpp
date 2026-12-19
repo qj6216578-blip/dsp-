@@ -31,6 +31,7 @@
 
 #include "protocol.h"
 #include "wire_codec.h"
+#include "audio_codecs.h"
 #include "ysfx.h"
 
 #define LOG_TAG "RemoteJSFXv5"
@@ -83,6 +84,26 @@ struct InstanceState {
 
 std::mutex gInstMutex;
 std::unordered_map<uint32_t, std::shared_ptr<InstanceState>> gInstances;
+
+std::mutex gMeterMutex;
+remotejsfx::MeterFramePayload gLastMeter{};
+std::atomic<bool> gHasMeterFrame{ false };
+std::atomic<int64_t> gLastMeterMs{ 0 };
+
+std::mutex gMonitorMutex;
+std::deque<float> gMonitorRing;
+remotejsfx::audio_codec::OpusBlockCodec gMonitorOpusDec;
+
+std::mutex gOpusInstMutex;
+std::unordered_map<uint32_t, std::shared_ptr<remotejsfx::audio_codec::OpusBlockCodec>> gOpusInst;
+
+std::shared_ptr<remotejsfx::audio_codec::OpusBlockCodec> getOpusCodec(uint32_t id) {
+    std::lock_guard<std::mutex> lock(gOpusInstMutex);
+    auto& slot = gOpusInst[id];
+    if (!slot) slot = std::make_shared<remotejsfx::audio_codec::OpusBlockCodec>();
+    return slot;
+}
+
 
 struct DspJob {
     int fd = -1;
@@ -226,9 +247,22 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
     if (n == 0 || ch == 0) return;
     const bool isDouble = (job.flags & remotejsfx::kFlagDoublePrecision) != 0;
     const bool isComp   = (job.flags & remotejsfx::kFlagCompressed) != 0;
+    const bool isWv     = (job.flags & remotejsfx::kFlagCodecWavPack) != 0;
+    const bool isOpus   = (job.flags & remotejsfx::kFlagCodecOpus) != 0;
     const uint8_t* rawInPtr = job.payload.data() + sizeof(*ahdr);
     size_t rawInBytes = job.payload.size() - sizeof(*ahdr);
-    if (isComp) {
+    if (isWv && !isDouble) {
+        if (!remotejsfx::audio_codec::decodeWavPackLossless32f(rawInPtr, rawInBytes, static_cast<int>(n), static_cast<int>(ch), decompBuf))
+            return;
+        rawInPtr = decompBuf.data();
+        rawInBytes = decompBuf.size();
+    } else if (isOpus && !isDouble) {
+        auto oc = getOpusCodec(job.instanceId);
+        if (!oc || !oc->decode(rawInPtr, rawInBytes, static_cast<int>(n), static_cast<int>(ch), decompBuf))
+            return;
+        rawInPtr = decompBuf.data();
+        rawInBytes = decompBuf.size();
+    } else if (isComp) {
         const size_t elemSz = isDouble ? sizeof(double) : sizeof(float);
         if (!remotejsfx::codec::decompressBitExact(rawInPtr, rawInBytes, elemSz, decompBuf))
             return;
@@ -325,11 +359,27 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
     if (!isDouble && respPayload.size() > sizeof(remotejsfx::AudioPayloadHeader) + 64) {
         const uint8_t* rawOut = respPayload.data() + sizeof(remotejsfx::AudioPayloadHeader);
         const size_t rawOutLen = respPayload.size() - sizeof(remotejsfx::AudioPayloadHeader);
-        if (remotejsfx::codec::compressBitExact(rawOut, rawOutLen, sizeof(float), compOut)) {
+        const float* outF = reinterpret_cast<const float*>(rawOut);
+        bool encoded = false;
+        if (isWv && remotejsfx::audio_codec::encodeWavPackLossless32f(outF, static_cast<int>(n), 2, 48000, compOut)
+            && compOut.size() < rawOutLen) {
+            rflags |= remotejsfx::kFlagCodecWavPack;
+            encoded = true;
+        } else if (isOpus) {
+            auto oc = getOpusCodec(job.instanceId);
+            if (oc && oc->encode(outF, static_cast<int>(n), 2, 48000, 320000, compOut)
+                && compOut.size() < rawOutLen) {
+                rflags |= remotejsfx::kFlagCodecOpus;
+                encoded = true;
+            }
+        } else if (isComp && remotejsfx::codec::compressBitExact(rawOut, rawOutLen, sizeof(float), compOut)) {
+            rflags |= remotejsfx::kFlagCompressed;
+            encoded = true;
+        }
+        if (encoded) {
             packed.resize(sizeof(remotejsfx::AudioPayloadHeader) + compOut.size());
             std::memcpy(packed.data(), respPayload.data(), sizeof(remotejsfx::AudioPayloadHeader));
             std::memcpy(packed.data() + sizeof(remotejsfx::AudioPayloadHeader), compOut.data(), compOut.size());
-            rflags |= remotejsfx::kFlagCompressed;
             sendPacket(job.fd, remotejsfx::MsgType::AudioRes, rflags, job.instanceId,
                        packed.data(), static_cast<uint32_t>(packed.size()));
             return;
@@ -589,6 +639,32 @@ void handleMuxConnection(int fd) {
                 }
                 off += sizeof(sh) + sh.payload_len;
             }
+        } else if (type == remotejsfx::MsgType::MeterFrame && payload.size() >= sizeof(remotejsfx::MeterFramePayload)) {
+            std::lock_guard<std::mutex> mlock(gMeterMutex);
+            std::memcpy(&gLastMeter, payload.data(), sizeof(remotejsfx::MeterFramePayload));
+            gHasMeterFrame.store(true, std::memory_order_release);
+            gLastMeterMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+        } else if (type == remotejsfx::MsgType::MonitorAudio && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
+            auto* ah = reinterpret_cast<const remotejsfx::AudioPayloadHeader*>(payload.data());
+            const uint8_t* ptr = payload.data() + sizeof(*ah);
+            size_t len = payload.size() - sizeof(*ah);
+            std::vector<uint8_t> dec;
+            if ((hdr.flags & remotejsfx::kFlagCodecOpus) != 0) {
+                if (!gMonitorOpusDec.decode(ptr, len, static_cast<int>(ah->num_samples), static_cast<int>(ah->num_channels), dec))
+                    continue;
+                ptr = dec.data();
+                len = dec.size();
+            }
+            const size_t nFloats = len / sizeof(float);
+            const float* fPtr = reinterpret_cast<const float*>(ptr);
+            std::lock_guard<std::mutex> rlock(gMonitorMutex);
+            constexpr size_t kMaxRing = 48000 * 2; // 1s stereo safety cap
+            for (size_t i = 0; i < nFloats; ++i) {
+                const float s = std::isfinite(fPtr[i]) ? std::clamp(fPtr[i], -1.0f, 1.0f) : 0.0f;
+                gMonitorRing.push_back(s);
+            }
+            while (gMonitorRing.size() > kMaxRing) gMonitorRing.pop_front();
         } else if (type == remotejsfx::MsgType::Unload) {
             std::lock_guard<std::mutex> lock(gInstMutex);
             auto it = gInstances.find(hdr.instance_id);
@@ -607,6 +683,7 @@ void handleMuxConnection(int fd) {
         std::lock_guard<std::mutex> lock(gInstMutex);
         gInstances.clear();
         gActiveInstances.store(0);
+        { std::lock_guard<std::mutex> ol(gOpusInstMutex); gOpusInst.clear(); }
     }
     {
         std::lock_guard<std::mutex> flock(gClientFdMutex);
@@ -788,4 +865,54 @@ Java_com_remotejsfx_dsp_MainActivity_getDspStats(JNIEnv* env, jobject) {
     jdoubleArray arr = env->NewDoubleArray(9);
     env->SetDoubleArrayRegion(arr, 0, 9, vals);
     return arr;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_remotejsfx_dsp_MainActivity_getMeterFrame(JNIEnv* env, jobject) {
+    if (!gHasMeterFrame.load(std::memory_order_acquire)) return nullptr;
+    remotejsfx::MeterFramePayload mf{};
+    {
+        std::lock_guard<std::mutex> mlock(gMeterMutex);
+        mf = gLastMeter;
+    }
+    constexpr int kOutLen = 12 + remotejsfx::kMeterSpectrumBands * 2;
+    float out[kOutLen];
+    out[0]  = mf.momentary_lufs;
+    out[1]  = mf.short_term_lufs;
+    out[2]  = mf.integrated_lufs;
+    out[3]  = mf.lra_lu;
+    out[4]  = mf.true_peak_l_db;
+    out[5]  = mf.true_peak_r_db;
+    out[6]  = mf.rms_l_db;
+    out[7]  = mf.rms_r_db;
+    out[8]  = mf.rms_m_db;
+    out[9]  = mf.phase_corr;
+    out[10] = mf.stereo_width;
+    out[11] = (mf.flags & 1u) ? 1.0f : 0.0f;
+    for (int i = 0; i < remotejsfx::kMeterSpectrumBands; ++i) {
+        out[12 + i] = mf.spectrum_avg[i];
+        out[12 + remotejsfx::kMeterSpectrumBands + i] = mf.spectrum_max[i];
+    }
+    jfloatArray arr = env->NewFloatArray(kOutLen);
+    env->SetFloatArrayRegion(arr, 0, kOutLen, out);
+    return arr;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_remotejsfx_dsp_MainActivity_pullMonitorAudio(JNIEnv* env, jobject, jfloatArray dst) {
+    const jsize cap = env->GetArrayLength(dst);
+    if (cap <= 0) return 0;
+    std::vector<float> tmp;
+    {
+        std::lock_guard<std::mutex> rlock(gMonitorMutex);
+        const size_t n = std::min<size_t>(static_cast<size_t>(cap), gMonitorRing.size());
+        if (n == 0) return 0;
+        tmp.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            tmp.push_back(gMonitorRing.front());
+            gMonitorRing.pop_front();
+        }
+    }
+    env->SetFloatArrayRegion(dst, 0, static_cast<jsize>(tmp.size()), tmp.data());
+    return static_cast<jint>(tmp.size());
 }

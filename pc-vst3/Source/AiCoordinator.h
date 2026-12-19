@@ -38,6 +38,8 @@ public:
         float    blockBudgetMs   = 42.67f;
         float    lastRttMs       = 0.0f;
         float    curBandwidthMBs = 0.0f;
+        float    compRatio       = 1.0f; // compressed/raw ratio (0.2..1.0)
+        juce::String pluginName;
         int64_t  nowMs           = 0;
     };
 
@@ -386,6 +388,38 @@ public:
             + " rampMs=12000 streak=" + juce::String(dev.tripStreak));
     }
 
+
+    void reportTrackGlitch(uint32_t instanceId, const juce::String& pluginName)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = tracks_.find(instanceId);
+        if (it != tracks_.end())
+            it->second.recentGlitches = std::min(it->second.recentGlitches + 1, 20);
+        if (pluginName.isNotEmpty())
+        {
+            auto& fp = pluginDb_[pluginName];
+            fp.glitchCount += 1;
+            pluginDbDirty_ = true;
+        }
+    }
+
+    float predictGlitchRiskLocked(const PhoneEntry& dev) const
+    {
+        const float loadRatio = dev.ewmaLoad / std::max(1.0f, dev.safeLoadCeiling);
+        const float bwRatio   = dev.ewmaBandwidthMBs / std::max(1.0f, dev.safeBandwidthMBs);
+        const float qDelay    = std::max(0.0f, dev.ewmaRttMs - effectiveBaseRtt(dev)) / 100.0f;
+        const float jitter    = dev.jitterMs / 30.0f;
+        const float therm     = dev.thermalHeadroom;
+        // Logistic risk estimator tuned for Redmi 12 5G / USB 2.0 real telemetry
+        const float z = -3.4f
+                      + 2.2f * std::max(0.0f, loadRatio - 0.55f)
+                      + 3.1f * std::max(0.0f, bwRatio - 0.70f)
+                      + 2.0f * qDelay
+                      + 1.4f * std::max(0.0f, jitter - 0.35f)
+                      + 2.5f * std::max(0.0f, therm - 0.70f);
+        return 1.0f / (1.0f + std::exp(-z));
+    }
+
     AiDecision evaluate(const TrackSnapshot& snap)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -405,6 +439,25 @@ public:
         tr.blockBudgetMs = snap.blockBudgetMs > 0.0f ? snap.blockBudgetMs : 42.67f;
         tr.lastRttMs = snap.lastRttMs;
         tr.lastUpdateMs = snap.nowMs;
+        if (snap.pluginName.isNotEmpty())
+            tr.pluginName = snap.pluginName;
+        if (snap.compRatio > 0.05f && snap.compRatio <= 1.2f)
+            tr.compRatio = tr.compRatio * 0.85f + snap.compRatio * 0.15f;
+        if (!pluginDbLoaded_)
+        {
+            pluginDbLoaded_ = true;
+            loadPluginDbLocked();
+        }
+        if (tr.pluginName.isNotEmpty() && snap.localCostMs > 0.02f)
+        {
+            auto& fp = pluginDb_[tr.pluginName];
+            fp.pcMs = (fp.samples > 0) ? (fp.pcMs * 0.90f + tr.localCostMs * 0.10f) : tr.localCostMs;
+            if (snap.androidCostMs > 0.02f)
+                fp.androidMs = (fp.androidMs > 0.02f) ? (fp.androidMs * 0.90f + snap.androidCostMs * 0.10f) : snap.androidCostMs;
+            fp.compRatio = (fp.samples > 0) ? (fp.compRatio * 0.90f + tr.compRatio * 0.10f) : tr.compRatio;
+            ++fp.samples;
+            if (fp.samples % 25 == 0) pluginDbDirty_ = true;
+        }
 
         auto& dev = phones_[snap.port];
         if (snap.curBandwidthMBs > 0.0f)
@@ -419,7 +472,8 @@ public:
         const float trackBwMBs = (tr.blockBudgetMs > 0.0f)
             ? ((2048.0f * 2.0f * 4.0f * 2.0f) / (1024.0f * 1024.0f)) / (tr.blockBudgetMs * 0.001f)
             : 0.75f;
-        tr.estBwMBs = std::max(0.15f, trackBwMBs);
+        const float effComp = juce::jlimit(0.12f, 1.0f, tr.compRatio);
+        tr.estBwMBs = std::max(0.08f, trackBwMBs * effComp);
         tr.roiScore = tr.localCostMs / tr.estBwMBs;
 
         if (!tr.initialized)
@@ -511,6 +565,9 @@ private:
         float    estBwMBs             = 0.75f;
         float    roiScore             = 0.1f;
         float    lastRttMs            = 0.0f;
+        juce::String pluginName;
+        float    compRatio            = 1.0f;
+        int      recentGlitches       = 0;
         int      consecutiveFallbacks = 0;
         int64_t  cooldownUntilMs      = 0;
         int64_t  preWarmUntilMs       = 0;
@@ -620,6 +677,13 @@ private:
                 dev.profileDirty = false;
                 saveProfileLocked(dev);
             }
+            if (pluginDbDirty_ && nowMs - lastDbSaveMs_ > 10000)
+            {
+                pluginDbDirty_ = false;
+                lastDbSaveMs_ = nowMs;
+                savePluginDbLocked();
+            }
+            const float glitchRisk = predictGlitchRiskLocked(dev);
 
             if (dev.ewmaLoad > dev.peakLoadBeforeTrip) dev.peakLoadBeforeTrip = dev.ewmaLoad;
             if (dev.ewmaBandwidthMBs > dev.peakBwBeforeTrip) dev.peakBwBeforeTrip = dev.ewmaBandwidthMBs;
@@ -683,9 +747,10 @@ private:
                      && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1200 : 700))
             {
                 const bool rttSpiking = (ewmaQDelay > 60.0f);
+                const bool riskHigh   = (glitchRisk > 0.72f);
                 const float cpuHeadroom = (dev.safeLoadCeiling - 5.0f) - dev.ewmaLoad;
                 const float bwHeadroom  = (dev.safeBandwidthMBs - 1.5f) - dev.ewmaBandwidthMBs;
-                if (!rttSpiking && cpuHeadroom > 0.5f && bwHeadroom > 0.4f)
+                if (!rttSpiking && !riskHigh && cpuHeadroom > 0.5f && bwHeadroom > 0.4f)
                 {
                     // Value-density reclaiming: ALWAYS put the HIGHEST ROI (heaviest) track on Android first!
                     TrackEntry* best = nullptr;
@@ -712,21 +777,36 @@ private:
                     }
                     else if (nowMs - dev.lastSkipLogMs >= 3000)
                     {
-                        dev.lastSkipLogMs = nowMs;
-                        RJ_LOG("AI_SKIP", "reason=no_candidate cpuHead=" + juce::String(cpuHeadroom, 1)
-                            + " bwHead=" + juce::String(bwHeadroom, 1)
-                            + " load=" + juce::String(dev.ewmaLoad, 1)
-                            + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1));
+                        bool hasWaitingTrack = false;
+                        for (const auto& kv : tracks_)
+                            if (kv.second.port == port && kv.second.connected && !kv.second.targetAndroid && !kv.second.isSilent && !kv.second.isOfflineRender)
+                                { hasWaitingTrack = true; break; }
+                        if (hasWaitingTrack)
+                        {
+                            dev.lastSkipLogMs = nowMs;
+                            RJ_LOG("AI_SKIP", "reason=no_candidate cpuHead=" + juce::String(cpuHeadroom, 1)
+                                + " bwHead=" + juce::String(bwHeadroom, 1)
+                                + " load=" + juce::String(dev.ewmaLoad, 1)
+                                + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1));
+                        }
                     }
                 }
                 else if (nowMs - dev.lastSkipLogMs >= 3000)
                 {
-                    dev.lastSkipLogMs = nowMs;
-                    RJ_LOG("AI_SKIP", "reason=headroom rttSpk=" + juce::String(rttSpiking ? 1 : 0)
-                        + " qDelay=" + juce::String(ewmaQDelay, 1)
-                        + " cpuHead=" + juce::String(cpuHeadroom, 1)
-                        + " bwHead=" + juce::String(bwHeadroom, 1)
-                        + " load=" + juce::String(dev.ewmaLoad, 1));
+                    bool hasWaitingTrack = false;
+                    for (const auto& kv : tracks_)
+                        if (kv.second.port == port && kv.second.connected && !kv.second.targetAndroid && !kv.second.isSilent && !kv.second.isOfflineRender)
+                            { hasWaitingTrack = true; break; }
+                    if (hasWaitingTrack)
+                    {
+                        dev.lastSkipLogMs = nowMs;
+                        RJ_LOG("AI_SKIP", "reason=headroom rttSpk=" + juce::String(rttSpiking ? 1 : 0)
+                            + " risk=" + juce::String(glitchRisk, 2)
+                            + " qDelay=" + juce::String(ewmaQDelay, 1)
+                            + " cpuHead=" + juce::String(cpuHeadroom, 1)
+                            + " bwHead=" + juce::String(bwHeadroom, 1)
+                            + " load=" + juce::String(dev.ewmaLoad, 1));
+                    }
                 }
             }
             else if (nowMs - dev.lastSkipLogMs >= 3000)
@@ -788,9 +868,66 @@ private:
         f.replaceWithText(txt);
     }
 
+
+    struct PluginFingerprint {
+        float pcMs      = 0.1f;
+        float androidMs = 0.0f;
+        float compRatio = 1.0f;
+        int   samples   = 0;
+        int   glitchCount = 0;
+    };
+
+    static juce::File getPluginDbFile()
+    {
+        auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                       .getChildFile("RemoteJSFX");
+        dir.createDirectory();
+        return dir.getChildFile("plugin_db.cfg");
+    }
+
+    void loadPluginDbLocked()
+    {
+        auto f = getPluginDbFile();
+        if (!f.existsAsFile()) return;
+        for (const auto& l : juce::StringArray::fromLines(f.loadFileAsString()))
+        {
+            auto parts = juce::StringArray::fromTokens(l, "|", "");
+            if (parts.size() >= 5)
+            {
+                PluginFingerprint fp;
+                fp.pcMs = parts[1].getFloatValue();
+                fp.androidMs = parts[2].getFloatValue();
+                fp.compRatio = juce::jlimit(0.10f, 1.0f, parts[3].getFloatValue());
+                fp.samples = parts[4].getIntValue();
+                if (parts.size() >= 6) fp.glitchCount = parts[5].getIntValue();
+                pluginDb_[parts[0]] = fp;
+            }
+        }
+    }
+
+    void savePluginDbLocked()
+    {
+        juce::String txt;
+        for (const auto& kv : pluginDb_)
+        {
+            const auto& fp = kv.second;
+            txt << kv.first << "|" << juce::String(fp.pcMs, 3) << "|"
+                << juce::String(fp.androidMs, 3) << "|"
+                << juce::String(fp.compRatio, 3) << "|"
+                << juce::String(fp.samples) << "|"
+                << juce::String(fp.glitchCount) << "
+";
+        }
+        getPluginDbFile().replaceWithText(txt);
+    }
+
     std::mutex mutex_;
     std::unordered_map<uint32_t, TrackEntry> tracks_;
     std::unordered_map<int, PhoneEntry> phones_;
+    std::unordered_map<juce::String, PluginFingerprint> pluginDb_;
+    bool pluginDbLoaded_ = false;
+    bool pluginDbDirty_ = false;
+    int64_t lastDbSaveMs_ = 0;
     int64_t lastRebalanceMs_ = 0;
 };
 

@@ -4,7 +4,7 @@
 namespace remotejsfx {
 
 constexpr uint32_t kMagic = 0x4A534658; // "JSFX"
-constexpr uint16_t kProtocolVersion = 5;
+constexpr uint16_t kProtocolVersion = 6;
 constexpr int kDefaultPort = 19876;
 
 // PacketHeader::flags bits
@@ -13,7 +13,18 @@ constexpr uint16_t kFlagOverload        = 1u << 1; // Android reports high overl
 constexpr uint16_t kFlagSilence         = 1u << 2; // input block is silent
 constexpr uint16_t kFlagSidechain       = 1u << 3; // 4 channels (spl0..spl3)
 constexpr uint16_t kFlagHeavyCore       = 1u << 4; // route job to big/performance core pool
-constexpr uint16_t kFlagCompressed      = 1u << 5; // sample payload is bit-exact shuffled+LZ compressed
+constexpr uint16_t kFlagCompressed      = 1u << 5; // legacy byte-shuffle + RLE
+constexpr uint16_t kFlagCodecWavPack    = 1u << 6; // WavPack pure lossless 32-bit float (bit-exact)
+constexpr uint16_t kFlagCodecOpus       = 1u << 7; // Opus RESTRICTED_LOWDELAY (monitoring / high track count)
+constexpr uint16_t kFlagMeterOnly       = 1u << 8; // Master Meter / Monitor mode
+
+constexpr int kMeterSpectrumBands = 64;
+
+enum class AudioCodecMode : uint8_t {
+    LosslessWavPack = 0, // Default: WavPack pure lossless 32f, auto raw fallback
+    OpusLowDelay    = 1, // Optional: Opus RESTRICTED_LOWDELAY 48kHz stereo w/ peak guard
+    RawUncompressed = 2  // Uncompressed 32-bit float
+};
 
 enum class MsgType : uint16_t {
     LoadScript    = 0x01,
@@ -28,7 +39,9 @@ enum class MsgType : uint16_t {
     ControlHint   = 0x07,
     LoadDepFile   = 0x08,
     AudioBatch    = 0x09, // Coalesced batch of multiple AudioReq sub-packets
-    AudioBatchRes = 0x89
+    AudioBatchRes = 0x89,
+    MeterFrame    = 0x0A, // One-way Master Loudness / Spectrum / Phase telemetry (PC -> Android)
+    MonitorAudio  = 0x0B  // One-way phone speaker monitor audio tee (PC -> Android)
 };
 
 #pragma pack(push, 1)
@@ -84,6 +97,25 @@ struct LoadDepFileHeader {
     uint16_t rel_path_len;
     uint16_t reserved;
     uint32_t data_len;
+};
+
+// Lightweight Master Meter telemetry (~560 bytes/frame @ ~25 Hz = ~14 KB/s one-way)
+struct MeterFramePayload {
+    float    momentary_lufs;   // BS.1770 400ms
+    float    short_term_lufs;  // BS.1770 3s
+    float    integrated_lufs;  // Gated integrated
+    float    lra_lu;           // Loudness range estimate
+    float    true_peak_l_db;   // Oversampled peak L (dBTP approx)
+    float    true_peak_r_db;   // Oversampled peak R (dBTP approx)
+    float    rms_l_db;
+    float    rms_r_db;
+    float    rms_m_db;         // L+R mono sum RMS
+    float    phase_corr;       // -1.0 (anti-phase) .. +1.0 (in-phase)
+    float    stereo_width;     // 0.0 (mono) .. 1.0 (wide)
+    float    sample_rate;
+    uint32_t flags;            // bit 0: monitor_enabled
+    float    spectrum_avg[kMeterSpectrumBands]; // 20Hz..20kHz log-spaced dBFS (-90..+6)
+    float    spectrum_max[kMeterSpectrumBands]; // Peak hold / max L+R per band
 };
 #pragma pack(pop)
 

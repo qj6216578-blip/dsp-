@@ -186,6 +186,44 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     };
     addAndMakeVisible(modeCombo_);
 
+    codecCombo_.addItem("WV", 1);   // WavPack pure lossless 32f (default)
+    codecCombo_.addItem("Opus", 2); // Opus RESTRICTED_LOWDELAY
+    codecCombo_.addItem("Raw", 3);  // Uncompressed 32f
+    {
+        auto cm = remotejsfx::MultiplexedTransport::instance().getAudioCodecMode();
+        codecCombo_.setSelectedId(static_cast<int>(cm) + 1, juce::dontSendNotification);
+    }
+    codecCombo_.setTooltip("Online codec: WV (lossless 32f), Opus (ultra-low-delay), Raw (uncompressed). Offline export always forces 64-bit double.");
+    codecCombo_.onChange = [this] {
+        int id = codecCombo_.getSelectedId();
+        remotejsfx::MultiplexedTransport::instance().setAudioCodecMode(
+            id == 2 ? remotejsfx::AudioCodecMode::OpusLowDelay
+                    : (id == 3 ? remotejsfx::AudioCodecMode::RawUncompressed
+                               : remotejsfx::AudioCodecMode::LosslessWavPack));
+    };
+    addAndMakeVisible(codecCombo_);
+
+    meterButton_.setToggleState(processor_.isMeterOnlyMode(), juce::dontSendNotification);
+    meterButton_.setTooltip("Stream Master Loudness Radar & Spectrum to Android (~15 KB/s one-way)");
+    meterButton_.onClick = [this] {
+        processor_.setMeterOnlyMode(meterButton_.getToggleState());
+    };
+    addAndMakeVisible(meterButton_);
+
+    spkButton_.setToggleState(processor_.isPhoneMonitorEnabled(), juce::dontSendNotification);
+    spkButton_.setTooltip("1-click real-time audio monitor through phone speaker");
+    spkButton_.onClick = [this] {
+        processor_.setPhoneMonitorEnabled(spkButton_.getToggleState());
+    };
+    addAndMakeVisible(spkButton_);
+
+    reportButton_.setTooltip("Export objective Anomaly Digest to Desktop/RemoteJSFX_report.txt");
+    reportButton_.onClick = [this] {
+        auto f = remotejsfx::DiagnosticLog::instance().exportAnomalyReport();
+        statusLabel_.setText("Exported: " + f.getFileName(), juce::dontSendNotification);
+    };
+    addAndMakeVisible(reportButton_);
+
     targetHostEditor_.setText(remotejsfx::MultiplexedTransport::instance().getTargetHost(), false);
     targetHostEditor_.setTextToShowWhenEmpty("Auto IP", juce::Colours::grey);
     targetHostEditor_.setTooltip("Optional manual IP override (leave blank for automatic UDP discovery)");
@@ -394,7 +432,7 @@ void RemoteJSFXEditor::updateEditorLayoutSize()
 {
     int rowCount = static_cast<int>(paramRows_.size());
     int paramHeight = (rowCount > 0) ? juce::jmin(450, rowCount * 30 + 16) : 0;
-    int w = hasGfx_ ? juce::jmax(680, targetGfxW_ + 24) : 680;
+    int w = hasGfx_ ? juce::jmax(760, targetGfxW_ + 24) : 760;
     int h = 64 + paramHeight + (hasGfx_ ? (targetGfxH_ + 12) : 0);
     setSize(w, juce::jmax(200, h));
 }
@@ -577,12 +615,20 @@ void RemoteJSFXEditor::resized()
         lockButton_.setBounds(top.removeFromRight(105));
         top.removeFromRight(8);
     }
-    applyHostButton_.setBounds(top.removeFromRight(48));
-    top.removeFromRight(4);
-    targetHostEditor_.setBounds(top.removeFromRight(96));
-    top.removeFromRight(4);
-    modeCombo_.setBounds(top.removeFromRight(66));
-    top.removeFromRight(8);
+    reportButton_.setBounds(top.removeFromRight(36));
+    top.removeFromRight(3);
+    spkButton_.setBounds(top.removeFromRight(46));
+    top.removeFromRight(3);
+    meterButton_.setBounds(top.removeFromRight(58));
+    top.removeFromRight(3);
+    codecCombo_.setBounds(top.removeFromRight(58));
+    top.removeFromRight(3);
+    applyHostButton_.setBounds(top.removeFromRight(44));
+    top.removeFromRight(3);
+    targetHostEditor_.setBounds(top.removeFromRight(78));
+    top.removeFromRight(3);
+    modeCombo_.setBounds(top.removeFromRight(58));
+    top.removeFromRight(6);
     statusLabel_.setBounds(top);
 
     if (warningLabel_.isVisible())

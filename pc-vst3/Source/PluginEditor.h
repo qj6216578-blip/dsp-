@@ -57,6 +57,10 @@ private:
     RemoteJSFXProcessor& processor_;
     juce::TextButton loadButton_{ "Load .jsfx" };
     juce::ComboBox modeCombo_;
+    juce::ComboBox codecCombo_;
+    juce::ToggleButton meterButton_{ "Meter" };
+    juce::ToggleButton spkButton_{ "Spk" };
+    juce::TextButton reportButton_{ "Rpt" };
     juce::TextEditor targetHostEditor_;
     juce::TextButton applyHostButton_{ "Apply" };
     juce::ToggleButton lockButton_{ "Export Lock" };

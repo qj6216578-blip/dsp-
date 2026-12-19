@@ -3,6 +3,7 @@
 #include "protocol.h"
 #include "AiCoordinator.h"
 #include "MultiplexedTransport.h"
+#include "MasterMeter.h"
 #include "ysfx.h"
 #include <array>
 #include <atomic>
@@ -76,6 +77,11 @@ public:
     juce::String getExportWarning() const;
     void clearExportWarning();
 
+    void setMeterOnlyMode(bool enabled) { meterOnlyMode_.store(enabled, std::memory_order_relaxed); }
+    bool isMeterOnlyMode() const { return meterOnlyMode_.load(std::memory_order_relaxed); }
+    void setPhoneMonitorEnabled(bool enabled) { phoneMonitorEnabled_.store(enabled, std::memory_order_relaxed); }
+    bool isPhoneMonitorEnabled() const { return phoneMonitorEnabled_.load(std::memory_order_relaxed); }
+
     static bool isGlobalExportLocked() { return gGlobalExportLock.load(); }
     static void setGlobalExportLocked(bool locked) { gGlobalExportLock.store(locked); }
 
@@ -131,6 +137,11 @@ private:
     std::atomic<float> androidCostMs_{ 0.0f };
     std::atomic<float> lastRttMs_{ 0.0f };
     std::atomic<bool> inputSilent_{ false };
+    std::atomic<bool> meterOnlyMode_{ false };
+    std::atomic<bool> phoneMonitorEnabled_{ false };
+    remotejsfx::MasterMeterAnalyzer masterMeter_;
+    std::vector<float> meterL_, meterR_, monitorInterleaved_;
+    int64_t lastMeterSendMs_ = 0;
     std::atomic<int> tracksOnPhone_{ 0 };
     std::atomic<int> totalTracks_{ 0 };
 

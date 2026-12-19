@@ -137,6 +137,10 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     blockCounter_ = 0;
 
     setLatencySamples(localDelayLen_);
+    masterMeter_.reset(sampleRate);
+    meterL_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock)), 0.0f);
+    meterR_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock)), 0.0f);
+    monitorInterleaved_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock) * 2), 0.0f);
     pendingLocalReload_.store(true);
     pendingScriptSend_.store(true);
     scriptSyncedOnConn_.store(false);
@@ -342,6 +346,8 @@ void RemoteJSFXProcessor::timerCallback()
     st.androidCostMs = androidCostMs_.load();
     st.lastRttMs = lastRttMs_.load();
     st.curBandwidthMBs = mux.getBandwidthMBs();
+    st.compRatio = static_cast<float>(mux.getCompRatioPct()) * 0.01f;
+    st.pluginName = getLoadedScriptName();
     st.nowMs = juce::Time::currentTimeMillis();
 
     auto dec = remotejsfx::GlobalScheduler::instance().evaluate(st);
@@ -622,6 +628,55 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     const bool isOffline = isNonRealtime();
     const bool connReady = mux.isConnected() && scriptConfirmedOnPhone_.load();
 
+
+    // --- v6.4 Master Meter Only & 1-click Phone Speaker Monitor ---
+    const bool doMeter = meterOnlyMode_.load(std::memory_order_relaxed);
+    const bool doMon   = phoneMonitorEnabled_.load(std::memory_order_relaxed);
+    if ((doMeter || doMon) && mux.isConnected() && !isNonRealtime())
+    {
+        if (static_cast<int>(meterL_.size()) < numSamples)
+        {
+            meterL_.resize(static_cast<size_t>(numSamples), 0.0f);
+            meterR_.resize(static_cast<size_t>(numSamples), 0.0f);
+            monitorInterleaved_.resize(static_cast<size_t>(numSamples * 2), 0.0f);
+        }
+        const double* sL = buffer.getReadPointer(0);
+        const double* sR = buffer.getReadPointer(std::min(1, numOut - 1));
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float l = static_cast<float>(sL[i]);
+            const float r = static_cast<float>(sR[i]);
+            meterL_[static_cast<size_t>(i)] = l;
+            meterR_[static_cast<size_t>(i)] = r;
+            monitorInterleaved_[static_cast<size_t>(i * 2)]     = l;
+            monitorInterleaved_[static_cast<size_t>(i * 2 + 1)] = r;
+        }
+        if (doMeter)
+        {
+            masterMeter_.pushBlock(meterL_.data(), meterR_.data(), numSamples, doMon);
+            const int64_t nowMs = juce::Time::currentTimeMillis();
+            if (nowMs - lastMeterSendMs_ >= 35)
+            {
+                remotejsfx::MeterFramePayload mf{};
+                if (masterMeter_.consumeFrame(mf))
+                {
+                    lastMeterSendMs_ = nowMs;
+                    mux.sendMeterFrame(mf);
+                }
+            }
+        }
+        if (doMon)
+        {
+            const int sr = static_cast<int>(currentSampleRate_.load());
+            mux.sendMonitorAudio(numSamples, 2, sr > 0 ? sr : 48000, monitorInterleaved_.data());
+        }
+        if (doMeter && scriptVersion_.load(std::memory_order_relaxed) == 0)
+        {
+            activeRouteAndroid_.store(false);
+            return;
+        }
+    }
+
     // --- OFFLINE RENDER: Synchronous uncompressed 64-bit double processing on Android ---
     if (isOffline && connReady)
     {
@@ -782,6 +837,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 + " lag=" + juce::String(lastLag)
                 + " rxQ=" + juce::String(rxFifo_.getNumReady())
                 + " rtt=" + juce::String(lastRttMs_.load(), 1) + "ms");
+            remotejsfx::GlobalScheduler::instance().reportTrackGlitch(instanceId_, getLoadedScriptName());
             remotejsfx::GlobalScheduler::instance().reportLinkCongestion(
                 remotejsfx::kDefaultPort,
                 juce::Time::currentTimeMillis(),
