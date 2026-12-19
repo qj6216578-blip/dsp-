@@ -128,7 +128,8 @@ inline bool encodeWavPackLossless32f(const float* interleaved, int numSamples, i
     }
 
     const size_t totalFloats = static_cast<size_t>(numSamples) * static_cast<size_t>(numChannels);
-    std::vector<int32_t> bitBuf(totalFloats);
+    thread_local std::vector<int32_t> bitBuf;
+    if (bitBuf.size() < totalFloats) bitBuf.resize(totalFloats);
     std::memcpy(bitBuf.data(), interleaved, rawBytes);
 
     const int ok1 = WavpackPackSamples(ctx, bitBuf.data(), static_cast<uint32_t>(numSamples));
@@ -175,7 +176,8 @@ inline bool decodeWavPackLossless32f(const uint8_t* src, size_t srcLen, int expe
 
     if (ch == expectedChannels)
     {
-        std::vector<int32_t> tmp(totalFloats);
+        thread_local std::vector<int32_t> tmp;
+        if (tmp.size() < totalFloats) tmp.resize(totalFloats);
         const uint32_t got = WavpackUnpackSamples(ctx, tmp.data(), static_cast<uint32_t>(expectedSamples));
         WavpackCloseFile(ctx);
         if (got != static_cast<uint32_t>(expectedSamples)) return false;
@@ -233,7 +235,7 @@ public:
             enc_ = opus_encoder_create(48000, numChannels, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
             if (!enc_ || err != OPUS_OK) { enc_ = nullptr; return false; }
             opus_encoder_ctl(enc_, OPUS_SET_BITRATE(bitrateBps));
-            opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(3));
+            opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(1));
             opus_encoder_ctl(enc_, OPUS_SET_VBR(1));
             opus_encoder_ctl(enc_, OPUS_SET_VBR_CONSTRAINT(1)); // CVBR for steady wire pacing
             opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(OPUS_SIGNAL_MUSIC));
@@ -263,19 +265,25 @@ public:
         const uint16_t nf16 = static_cast<uint16_t>(numFrames);
         std::memcpy(out.data() + sizeof(float), &nf16, sizeof(uint16_t));
 
-        std::vector<float> frameIn(static_cast<size_t>(kFrameSamples * numChannels), 0.0f);
+        // Reset encoder state when tail-padding non-multiple blocks (e.g. 2048 % 480 != 0)
+        // so zero-padded tail samples never corrupt the next block's waveform continuity.
+        if (numSamples % kFrameSamples != 0)
+            opus_encoder_ctl(enc_, OPUS_RESET_STATE);
+
+        const size_t frameFloats = static_cast<size_t>(kFrameSamples * numChannels);
+        if (frameIn_.size() < frameFloats) frameIn_.resize(frameFloats);
         uint8_t pktBuf[1500];
         for (int f = 0; f < numFrames; ++f)
         {
             const int start = f * kFrameSamples;
             const int copyN = std::min(kFrameSamples, numSamples - start);
-            std::fill(frameIn.begin(), frameIn.end(), 0.0f);
+            std::fill_n(frameIn_.data(), frameFloats, 0.0f);
             for (int i = 0; i < copyN * numChannels; ++i)
             {
                 const float s = interleaved[start * numChannels + i];
-                frameIn[static_cast<size_t>(i)] = std::isfinite(s) ? (s * invScale) : 0.0f;
+                frameIn_[static_cast<size_t>(i)] = std::isfinite(s) ? (s * invScale) : 0.0f;
             }
-            const int encoded = opus_encode_float(enc_, frameIn.data(), kFrameSamples, pktBuf, sizeof(pktBuf));
+            const int encoded = opus_encode_float(enc_, frameIn_.data(), kFrameSamples, pktBuf, sizeof(pktBuf));
             if (encoded <= 0 || encoded > 1500) return false;
             const uint16_t sz16 = static_cast<uint16_t>(encoded);
             out.push_back(static_cast<uint8_t>(sz16 & 0xFF));
@@ -315,7 +323,11 @@ public:
         if (numFrames == 0 || numFrames > 16) return false;
 
         constexpr int kFrameSamples = 480;
-        std::vector<float> fullOut(static_cast<size_t>(numFrames * kFrameSamples * numChannels), 0.0f);
+        if (expectedSamples % kFrameSamples != 0)
+            opus_decoder_ctl(dec_, OPUS_RESET_STATE);
+
+        const size_t fullFloats = static_cast<size_t>(numFrames * kFrameSamples * numChannels);
+        if (fullOut_.size() < fullFloats) fullOut_.resize(fullFloats);
         size_t off = sizeof(float) + sizeof(uint16_t);
         for (int f = 0; f < numFrames; ++f)
         {
@@ -323,21 +335,21 @@ public:
             const uint16_t sz = static_cast<uint16_t>(src[off]) | (static_cast<uint16_t>(src[off + 1]) << 8);
             off += 2;
             if (sz == 0 || off + sz > srcLen) return false;
-            float* outPtr = fullOut.data() + static_cast<size_t>(f * kFrameSamples * numChannels);
+            float* outPtr = fullOut_.data() + static_cast<size_t>(f * kFrameSamples * numChannels);
             const int got = opus_decode_float(dec_, src + off, sz, outPtr, kFrameSamples, 0);
             if (got <= 0) return false;
             off += sz;
         }
 
         const size_t totalFloats = static_cast<size_t>(expectedSamples) * static_cast<size_t>(numChannels);
-        if (totalFloats > fullOut.size()) return false;
+        if (totalFloats > fullOut_.size()) return false;
         if (gainScale != 1.0f)
         {
             for (size_t i = 0; i < totalFloats; ++i)
-                fullOut[i] *= gainScale;
+                fullOut_[i] *= gainScale;
         }
         dstBytes.resize(totalFloats * sizeof(float));
-        std::memcpy(dstBytes.data(), fullOut.data(), totalFloats * sizeof(float));
+        std::memcpy(dstBytes.data(), fullOut_.data(), totalFloats * sizeof(float));
         return true;
 #else
         (void)src; (void)srcLen; (void)expectedSamples; (void)numChannels; (void)dstBytes;
@@ -354,6 +366,8 @@ private:
     int curChannels_ = 0;
     int curDecChannels_ = 0;
     int curBitrate_ = 0;
+    std::vector<float> frameIn_;
+    std::vector<float> fullOut_;
 };
 
 } // namespace audio_codec

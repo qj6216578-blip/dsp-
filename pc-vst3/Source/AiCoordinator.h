@@ -158,8 +158,9 @@ public:
             else
                 dev.ewmaRttMs = dev.ewmaRttMs * 0.88f + rttMs * 0.12f;
 
-            // Learn rolling minimum healthy baseline RTT (BBR RTprop).
-            if (!inGrace && (dev.baselineRttMs <= 0.1f || rttMs < dev.baselineRttMs))
+            // Learn rolling minimum healthy baseline RTT (BBR RTprop), ignoring extreme fluke low outliers.
+            const float minValidBase = dev.isAoaLink ? 8.0f : 5.0f;
+            if (!inGrace && rttMs >= minValidBase && (dev.baselineRttMs <= 0.1f || rttMs < dev.baselineRttMs))
             {
                 dev.baselineRttMs = rttMs;
                 dev.lastBaseRttRefreshMs = nowMs;
@@ -337,7 +338,7 @@ public:
         // Transport disconnects (rx_eof, rx_stale, tx_to, etc.) must NOT be misclassified as CPU overload
         // or slash safeBandwidthMBs due to stale EWMA left over from a prior session.
         const bool isTransportErr =
-            reason.startsWith("rx_") || reason.startsWith("tx_") || reason == "offline" || reason == "conn";
+            reason.startsWith("rx_") || reason.startsWith("tx_") || reason.startsWith("aoa_") || reason == "offline" || reason == "conn";
         const bool bwBound = (curB > dev.safeBandwidthMBs * 0.85f) && (peakL < 65.0f);
         const char* learnedType = "TRANSPORT";
         if (bwBound)
@@ -606,7 +607,8 @@ private:
     static float maxBwCap(bool isAoa)      { return isAoa ? 80.0f : 40.0f; }
     static float effectiveBaseRtt(const PhoneEntry& dev)
     {
-        return (dev.baselineRttMs > 2.0f) ? dev.baselineRttMs : 20.0f;
+        const float floorMs = dev.isAoaLink ? 8.0f : 5.0f;
+        return (dev.baselineRttMs > floorMs) ? dev.baselineRttMs : std::max(floorMs, 20.0f);
     }
 
     float predictGlitchRiskLocked(const PhoneEntry& dev) const
@@ -768,7 +770,8 @@ private:
                                 best = &tr;
                         }
                     }
-                    if (best)
+                    const bool qCalm = (ewmaQDelay < 35.0f) && (cpuHeadroom >= 4.0f);
+                    if (best && qCalm)
                     {
                         best->targetAndroid = true;
                         dev.lastReclaimMs = nowMs;
