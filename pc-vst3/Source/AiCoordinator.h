@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -403,23 +404,6 @@ public:
         }
     }
 
-    float predictGlitchRiskLocked(const PhoneEntry& dev) const
-    {
-        const float loadRatio = dev.ewmaLoad / std::max(1.0f, dev.safeLoadCeiling);
-        const float bwRatio   = dev.ewmaBandwidthMBs / std::max(1.0f, dev.safeBandwidthMBs);
-        const float qDelay    = std::max(0.0f, dev.ewmaRttMs - effectiveBaseRtt(dev)) / 100.0f;
-        const float jitter    = dev.jitterMs / 30.0f;
-        const float therm     = dev.thermalHeadroom;
-        // Logistic risk estimator tuned for Redmi 12 5G / USB 2.0 real telemetry
-        const float z = -3.4f
-                      + 2.2f * std::max(0.0f, loadRatio - 0.55f)
-                      + 3.1f * std::max(0.0f, bwRatio - 0.70f)
-                      + 2.0f * qDelay
-                      + 1.4f * std::max(0.0f, jitter - 0.35f)
-                      + 2.5f * std::max(0.0f, therm - 0.70f);
-        return 1.0f / (1.0f + std::exp(-z));
-    }
-
     AiDecision evaluate(const TrackSnapshot& snap)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -624,6 +608,25 @@ private:
     {
         return (dev.baselineRttMs > 2.0f) ? dev.baselineRttMs : 20.0f;
     }
+
+    float predictGlitchRiskLocked(const PhoneEntry& dev) const
+    {
+        const float loadRatio = dev.ewmaLoad / std::max(1.0f, dev.safeLoadCeiling);
+        const float bwRatio   = dev.ewmaBandwidthMBs / std::max(1.0f, dev.safeBandwidthMBs);
+        const float qDelay    = std::max(0.0f, dev.ewmaRttMs - effectiveBaseRtt(dev)) / 100.0f;
+        const float jitter    = dev.jitterMs / 30.0f;
+        const float therm     = dev.thermalHeadroom;
+        // Logistic risk estimator tuned for Redmi 12 5G / USB 2.0 real telemetry
+        const float z = -3.4f
+                      + 2.2f * std::max(0.0f, loadRatio - 0.55f)
+                      + 3.1f * std::max(0.0f, bwRatio - 0.70f)
+                      + 2.0f * qDelay
+                      + 1.4f * std::max(0.0f, jitter - 0.35f)
+                      + 2.5f * std::max(0.0f, therm - 0.70f);
+        return 1.0f / (1.0f + std::exp(-z));
+    }
+
+
 
     void rebalanceAllLocked(int64_t nowMs)
     {
@@ -915,8 +918,7 @@ private:
                 << juce::String(fp.androidMs, 3) << "|"
                 << juce::String(fp.compRatio, 3) << "|"
                 << juce::String(fp.samples) << "|"
-                << juce::String(fp.glitchCount) << "
-";
+                << juce::String(fp.glitchCount) << "\n";
         }
         getPluginDbFile().replaceWithText(txt);
     }
@@ -924,7 +926,7 @@ private:
     std::mutex mutex_;
     std::unordered_map<uint32_t, TrackEntry> tracks_;
     std::unordered_map<int, PhoneEntry> phones_;
-    std::unordered_map<juce::String, PluginFingerprint> pluginDb_;
+    std::map<juce::String, PluginFingerprint> pluginDb_;
     bool pluginDbLoaded_ = false;
     bool pluginDbDirty_ = false;
     int64_t lastDbSaveMs_ = 0;

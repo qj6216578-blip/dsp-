@@ -9,7 +9,7 @@
 #include <vector>
 
 #if defined(RJFX_HAS_WAVPACK) && RJFX_HAS_WAVPACK
-#include <wavpack/wavpack.h>
+#include "wavpack.h"
 #endif
 
 #if defined(RJFX_HAS_OPUS) && RJFX_HAS_OPUS
