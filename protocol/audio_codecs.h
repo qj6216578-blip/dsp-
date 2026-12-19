@@ -265,10 +265,9 @@ public:
         const uint16_t nf16 = static_cast<uint16_t>(numFrames);
         std::memcpy(out.data() + sizeof(float), &nf16, sizeof(uint16_t));
 
-        // Reset encoder state when tail-padding non-multiple blocks (e.g. 2048 % 480 != 0)
-        // so zero-padded tail samples never corrupt the next block's waveform continuity.
-        if (numSamples % kFrameSamples != 0)
-            opus_encoder_ctl(enc_, OPUS_RESET_STATE);
+        // Do NOT reset Opus state per block: OPUS_RESET_STATE wipes MDCT overlap history
+        // and creates a periodic ~2.5 ms dip/chop every block (e.g. 23.4 Hz @ 2048/48kHz).
+        // State is reset only when encoder is recreated (channel/bitrate change).
 
         const size_t frameFloats = static_cast<size_t>(kFrameSamples * numChannels);
         if (frameIn_.size() < frameFloats) frameIn_.resize(frameFloats);
@@ -323,8 +322,7 @@ public:
         if (numFrames == 0 || numFrames > 16) return false;
 
         constexpr int kFrameSamples = 480;
-        if (expectedSamples % kFrameSamples != 0)
-            opus_decoder_ctl(dec_, OPUS_RESET_STATE);
+        // Keep decoder overlap state continuous across blocks to avoid periodic pops/stutter.
 
         const size_t fullFloats = static_cast<size_t>(numFrames * kFrameSamples * numChannels);
         if (fullOut_.size() < fullFloats) fullOut_.resize(fullFloats);

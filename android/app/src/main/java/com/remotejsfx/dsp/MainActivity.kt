@@ -193,7 +193,7 @@ class MainActivity : AppCompatActivity() {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
-                    .setBufferSizeInBytes(max(minBuf, 4096 * 4))
+                    .setBufferSizeInBytes(max(minBuf * 2, 48000 * 2 * 4 / 8)) // ~125ms anti-jitter buffer
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
             } catch (_: Throwable) {
@@ -204,17 +204,51 @@ class MainActivity : AppCompatActivity() {
             }
             try {
                 track.play()
-                val buf = FloatArray(1024)
+                val buf = FloatArray(2048) // 1024 stereo frames (~21.3ms)
+                var prebuffering = true
+                var bufferedFloats = 0
+                val prebufTarget = 8192 // 4096 stereo frames (~85.3ms) before playing / after underrun
+                val prebufChunk = FloatArray(prebufTarget)
                 while (monitorPlaying) {
-                    val got = pullMonitorAudio(buf)
-                    if (got > 0) {
-                        val vol = monitorVolume
-                        if (vol != 1f) {
-                            for (i in 0 until got) buf[i] = (buf[i] * vol).coerceIn(-1f, 1f)
+                    if (prebuffering) {
+                        val got = pullMonitorAudio(buf)
+                        if (got > 0) {
+                            val space = prebufTarget - bufferedFloats
+                            val copyN = min(got, space)
+                            System.arraycopy(buf, 0, prebufChunk, bufferedFloats, copyN)
+                            bufferedFloats += copyN
+                            if (bufferedFloats >= prebufTarget) {
+                                val vol = monitorVolume
+                                if (vol != 1f) {
+                                    for (i in 0 until bufferedFloats) prebufChunk[i] = (prebufChunk[i] * vol).coerceIn(-1f, 1f)
+                                }
+                                track.write(prebufChunk, 0, bufferedFloats, AudioTrack.WRITE_BLOCKING)
+                                if (got > copyN) {
+                                    if (vol != 1f) {
+                                        for (i in copyN until got) buf[i] = (buf[i] * vol).coerceIn(-1f, 1f)
+                                    }
+                                    track.write(buf, copyN, got - copyN, AudioTrack.WRITE_BLOCKING)
+                                }
+                                bufferedFloats = 0
+                                prebuffering = false
+                            }
+                        } else {
+                            Thread.sleep(6)
                         }
-                        track.write(buf, 0, got, AudioTrack.WRITE_BLOCKING)
                     } else {
-                        Thread.sleep(6)
+                        val got = pullMonitorAudio(buf)
+                        if (got > 0) {
+                            val vol = monitorVolume
+                            if (vol != 1f) {
+                                for (i in 0 until got) buf[i] = (buf[i] * vol).coerceIn(-1f, 1f)
+                            }
+                            track.write(buf, 0, got, AudioTrack.WRITE_BLOCKING)
+                        } else {
+                            // Underrun detected: re-enter pre-buffer to avoid rapid chop/clicks
+                            prebuffering = true
+                            bufferedFloats = 0
+                            Thread.sleep(8)
+                        }
                     }
                 }
             } catch (_: Throwable) {

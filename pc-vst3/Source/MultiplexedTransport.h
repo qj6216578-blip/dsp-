@@ -100,19 +100,13 @@ public:
     void sendMonitorAudio(int numSamples, int numChannels, int sampleRate, const float* interleaved)
     {
         if (!connected_.load() || !interleaved || numSamples <= 0 || numChannels <= 0) return;
-        uint16_t flags = kFlagMeterOnly;
+        // Always send single stereo monitor stream as uncompressed Raw float32 (~0.37 MB/s @ 48kHz)
+        // to eliminate Opus stutter and save CPU on both PC audio thread and Android.
+        (void)sampleRate;
+        const uint16_t flags = kFlagMeterOnly;
         const size_t rawBytes = static_cast<size_t>(numSamples * numChannels) * sizeof(float);
-        std::vector<uint8_t> opusOut;
         const uint8_t* ptr = reinterpret_cast<const uint8_t*>(interleaved);
-        size_t len = rawBytes;
-        if (sampleRate == 48000 && numChannels <= 2 &&
-            monitorOpus_.encode(interleaved, numSamples, numChannels, sampleRate, 256000, opusOut) &&
-            opusOut.size() < rawBytes)
-        {
-            flags |= kFlagCodecOpus;
-            ptr = opusOut.data();
-            len = opusOut.size();
-        }
+        const size_t len = rawBytes;
         const uint32_t totalPayload = static_cast<uint32_t>(sizeof(AudioPayloadHeader) + len);
         std::vector<uint8_t> pkt(sizeof(PacketHeader) + totalPayload);
         auto* ph = reinterpret_cast<PacketHeader*>(pkt.data());

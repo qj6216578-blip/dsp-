@@ -700,7 +700,7 @@ private:
             const float predictedLoad = dev.ewmaLoad + dev.loadSlope * 3.0f;
             const bool thermalDanger = (dev.thermalHeadroom >= dev.safeThermalCeiling);
             const bool memDanger = (dev.memPressure >= 2);
-            const bool bwDanger = !inGrace && (dev.ewmaBandwidthMBs > dev.safeBandwidthMBs);
+            const bool bwDanger = !inGrace && (dev.ewmaBandwidthMBs > dev.safeBandwidthMBs) && (ewmaQDelay >= 35.0f);
             const bool congDanger = !inGrace && ((nowMs < dev.congestionDangerUntilMs)
                                     || (ewmaQDelay > 105.0f && dev.ewmaBandwidthMBs > 12.0f));
             const bool overloaded = thermalDanger || memDanger || bwDanger || congDanger ||
