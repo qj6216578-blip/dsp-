@@ -10,13 +10,19 @@
 
 namespace remotejsfx {
 
-// Lightweight Master Loudness (BS.1770 K-weighted) + True Peak + Stereo Phase + 64-band Spectrum Analyzer.
+// Standards-compliant Master Loudness (ITU-R BS.1770-4 gated Integrated + EBU R 128 Tech 3342
+// global LRA) + True Peak + Stereo Phase + Hann-compensated 64-band Spectrum Analyzer.
 // Runs only when Master Meter mode is enabled (zero overhead for normal DSP tracks).
 class MasterMeterAnalyzer
 {
 public:
     static constexpr int kFftOrder = 11; // 2048-point FFT
     static constexpr int kFftSize  = 1 << kFftOrder;
+
+    // 0.1 LU resolution histogram from -70.0 to +10.0 LUFS (800 bins) for global BS.1770-4 / EBU Tech 3342 gating.
+    static constexpr int   kHistBins  = 800;
+    static constexpr float kHistMinLu = -70.0f;
+    static constexpr float kHistStep  = 0.1f;
 
     MasterMeterAnalyzer() : fft_(kFftOrder)
     {
@@ -36,11 +42,17 @@ public:
         prevL_ = prevR_ = 0.0f;
         momentaryWin_.clear();
         shortTermWin_.clear();
-        integratedSum_ = 0.0;
-        integratedCnt_ = 0;
-        lraBlocks_.clear();
+        intHist_.fill(0);
+        intHistEnergy_.fill(0.0);
+        lraHist_.fill(0);
+        lraHistEnergy_.fill(0.0);
+        lastLraAccumSec_ = 0.0;
+        totalElapsedSec_ = 0.0;
+        lastIntLufs_ = -70.0f;
+        lastLraLu_ = 0.0f;
         peakHold_.fill(-90.0f);
         avgSmooth_.fill(-90.0f);
+        phaseSmooth_.fill(-90.0f);
         lastFrame_ = {};
         lastFrame_.momentary_lufs = -70.0f;
         lastFrame_.short_term_lufs = -70.0f;
@@ -57,6 +69,8 @@ public:
             lastFrame_.spectrum_avg[i] = -90.0f;
             lastFrame_.spectrum_max[i] = -90.0f;
         }
+        for (int i = 0; i < kMeterPhaseBins; ++i)
+            lastFrame_.phase_bins[i] = -90.0f;
     }
 
     void pushBlock(const float* inL, const float* inR, int numSamples, bool monitorEnabled)
@@ -68,13 +82,14 @@ public:
         double sumL2 = 0.0, sumR2 = 0.0, sumM2 = 0.0, sumLR = 0.0, sumDiff2 = 0.0;
         double sumK = 0.0;
         float tpL = 0.0f, tpR = 0.0f;
+        std::array<float, kMeterPhaseBins> blockPhasePeak{};
 
         for (int i = 0; i < numSamples; ++i)
         {
             const float sL = std::isfinite(inL[i]) ? inL[i] : 0.0f;
             const float sR = std::isfinite(inR[i]) ? inR[i] : 0.0f;
 
-            // Simple 4x linear/cubic midpoint oversampled peak approximation (dBTP approx)
+            // Oversampled inter-sample peak approximation (dBTP approx)
             const float mL = 0.5f * (sL + prevL_);
             const float mR = 0.5f * (sR + prevR_);
             tpL = std::max(tpL, std::max(std::fabs(sL), std::fabs(mL)));
@@ -90,14 +105,29 @@ public:
             sumDiff2 += d * d;
             sumLR += static_cast<double>(sL) * sR;
 
+            // Real Waves PAZ Position polar histogram: atan2(R - L, |L + R|) -> -90..+90 deg
+            // 0 deg = mono/center, -45 deg = hard L, +45 deg = hard R, ±45..±90 deg = instant Anti-Phase.
+            const float side = sR - sL;
+            const float midAbs = std::fabs(sL + sR);
+            const float pAmp = std::sqrt(0.5f * (sL * sL + sR * sR));
+            if (pAmp > 1e-4f)
+            {
+                const float angDeg = std::atan2(side, midAbs) * (180.0f / juce::MathConstants<float>::pi);
+                const int pb = std::clamp(static_cast<int>(((angDeg + 90.0f) / 180.0f) * kMeterPhaseBins), 0, kMeterPhaseBins - 1);
+                if (pAmp > blockPhasePeak[static_cast<size_t>(pb)])
+                    blockPhasePeak[static_cast<size_t>(pb)] = pAmp;
+            }
+
             // BS.1770 K-weighting biquad cascade (stage 1: high-shelf, stage 2: RLB high-pass)
             const double kL = applyBiquad(applyBiquad(sL, b1_, a1_, kStateL1_, kStateL2_), b2_, a2_, kStateL3_, kStateL4_);
             const double kR = applyBiquad(applyBiquad(sR, b1_, a1_, kStateR1_, kStateR2_), b2_, a2_, kStateR3_, kStateR4_);
             sumK += (kL * kL + kR * kR);
 
-            // Feed FFT FIFO (L+R mono and Max L/R)
-            fftInAvg_[static_cast<size_t>(fifoPos_)] = static_cast<float>(m);
-            fftInMax_[static_cast<size_t>(fifoPos_)] = (std::fabs(sL) >= std::fabs(sR)) ? sL : sR;
+            // Feed separate L / R / L+R FFT FIFOs
+            const size_t fp = static_cast<size_t>(fifoPos_);
+            fftInL_[fp]   = sL;
+            fftInR_[fp]   = sR;
+            fftInAvg_[fp] = static_cast<float>(m);
             if (++fifoPos_ >= kFftSize)
             {
                 computeSpectrum();
@@ -107,6 +137,8 @@ public:
 
         const double blockEnergyK = sumK / static_cast<double>(numSamples);
         const double blockSec = static_cast<double>(numSamples) / sampleRate_;
+        totalElapsedSec_ += blockSec;
+
         const int momCap = std::max(1, static_cast<int>(std::round(0.400 / blockSec)));
         const int stCap  = std::max(1, static_cast<int>(std::round(3.000 / blockSec)));
 
@@ -127,26 +159,23 @@ public:
         const float momLufs = energyToLufs(momMean);
         const float stLufs  = energyToLufs(stMean);
 
+        // 1) BS.1770-4 Integrated LUFS global histogram (absolute gate -70 LUFS, relative gate -10 LU)
         if (momLufs > -70.0f)
         {
-            integratedSum_ += momMean;
-            ++integratedCnt_;
-            if (stLufs > -60.0f)
-            {
-                lraBlocks_.push_back(stLufs);
-                if (lraBlocks_.size() > 200) lraBlocks_.pop_front();
-            }
+            const int bin = lufsToBin(momLufs);
+            intHist_[static_cast<size_t>(bin)] += 1;
+            intHistEnergy_[static_cast<size_t>(bin)] += momMean;
+            lastIntLufs_ = computeGatedIntegrated();
         }
 
-        const float intLufs = (integratedCnt_ > 0) ? energyToLufs(integratedSum_ / integratedCnt_) : -70.0f;
-        float lra = 0.0f;
-        if (lraBlocks_.size() >= 10)
+        // 2) EBU R 128 Tech 3342 global LRA histogram (sampled every >= 0.2s over entire song)
+        if (stLufs > -70.0f && (totalElapsedSec_ - lastLraAccumSec_) >= 0.20)
         {
-            std::vector<float> sorted(lraBlocks_.begin(), lraBlocks_.end());
-            std::sort(sorted.begin(), sorted.end());
-            const float p10 = sorted[sorted.size() / 10];
-            const float p95 = sorted[std::min(sorted.size() - 1, (sorted.size() * 95) / 100)];
-            lra = std::max(0.0f, p95 - p10);
+            lastLraAccumSec_ = totalElapsedSec_;
+            const int bin = lufsToBin(stLufs);
+            lraHist_[static_cast<size_t>(bin)] += 1;
+            lraHistEnergy_[static_cast<size_t>(bin)] += stMean;
+            lastLraLu_ = computeGlobalLra();
         }
 
         const double denom = std::sqrt(sumL2 * sumR2) + 1e-12;
@@ -155,8 +184,8 @@ public:
 
         lastFrame_.momentary_lufs  = momLufs;
         lastFrame_.short_term_lufs = stLufs;
-        lastFrame_.integrated_lufs = intLufs;
-        lastFrame_.lra_lu          = lra;
+        lastFrame_.integrated_lufs = lastIntLufs_;
+        lastFrame_.lra_lu          = lastLraLu_;
         lastFrame_.true_peak_l_db  = ampToDb(tpL);
         lastFrame_.true_peak_r_db  = ampToDb(tpR);
         lastFrame_.rms_l_db        = ampToDb(static_cast<float>(std::sqrt(sumL2 / numSamples)));
@@ -165,6 +194,15 @@ public:
         lastFrame_.phase_corr      = phase;
         lastFrame_.stereo_width    = width;
         lastFrame_.sample_rate     = static_cast<float>(sampleRate_);
+        for (int b = 0; b < kMeterPhaseBins; ++b)
+        {
+            const size_t idx = static_cast<size_t>(b);
+            const float curDb = ampToDb(blockPhasePeak[idx]);
+            phaseSmooth_[idx] = (curDb > phaseSmooth_[idx])
+                ? curDb
+                : std::max(-90.0f, phaseSmooth_[idx] - 2.2f);
+            lastFrame_.phase_bins[b] = phaseSmooth_[idx];
+        }
         lastFrame_.flags           = monitorEnabled ? 1u : 0u;
         hasNewFrame_ = true;
     }
@@ -179,6 +217,70 @@ public:
     }
 
 private:
+    static int lufsToBin(float lufs)
+    {
+        const int b = static_cast<int>(std::floor((lufs - kHistMinLu) / kHistStep));
+        return std::clamp(b, 0, kHistBins - 1);
+    }
+
+    static float binToLufs(int bin)
+    {
+        return kHistMinLu + (static_cast<float>(bin) + 0.5f) * kHistStep;
+    }
+
+    float computeGatedIntegrated() const
+    {
+        double ungatedSum = 0.0;
+        uint64_t ungatedCnt = 0;
+        for (int b = 0; b < kHistBins; ++b)
+        {
+            const uint32_t c = intHist_[static_cast<size_t>(b)];
+            if (c > 0) { ungatedSum += intHistEnergy_[static_cast<size_t>(b)]; ungatedCnt += c; }
+        }
+        if (ungatedCnt == 0) return -70.0f;
+        const float relGate = energyToLufs(ungatedSum / static_cast<double>(ungatedCnt)) - 10.0f;
+        const int startBin = lufsToBin(relGate);
+        double gatedSum = 0.0;
+        uint64_t gatedCnt = 0;
+        for (int b = startBin; b < kHistBins; ++b)
+        {
+            const uint32_t c = intHist_[static_cast<size_t>(b)];
+            if (c > 0) { gatedSum += intHistEnergy_[static_cast<size_t>(b)]; gatedCnt += c; }
+        }
+        return (gatedCnt > 0) ? energyToLufs(gatedSum / static_cast<double>(gatedCnt)) : -70.0f;
+    }
+
+    float computeGlobalLra() const
+    {
+        double ungatedSum = 0.0;
+        uint64_t ungatedCnt = 0;
+        for (int b = 0; b < kHistBins; ++b)
+        {
+            const uint32_t c = lraHist_[static_cast<size_t>(b)];
+            if (c > 0) { ungatedSum += lraHistEnergy_[static_cast<size_t>(b)]; ungatedCnt += c; }
+        }
+        if (ungatedCnt < 5) return 0.0f;
+        const float relGate = energyToLufs(ungatedSum / static_cast<double>(ungatedCnt)) - 20.0f;
+        const int startBin = lufsToBin(relGate);
+        uint64_t total = 0;
+        for (int b = startBin; b < kHistBins; ++b)
+            total += lraHist_[static_cast<size_t>(b)];
+        if (total < 5) return 0.0f;
+
+        const uint64_t p10Idx = total / 10;
+        const uint64_t p95Idx = (total * 95) / 100;
+        uint64_t acc = 0;
+        float p10 = 0.0f, p95 = 0.0f;
+        bool got10 = false, got95 = false;
+        for (int b = startBin; b < kHistBins; ++b)
+        {
+            acc += lraHist_[static_cast<size_t>(b)];
+            if (!got10 && acc >= p10Idx) { p10 = binToLufs(b); got10 = true; }
+            if (!got95 && acc >= p95Idx) { p95 = binToLufs(b); got95 = true; break; }
+        }
+        return (got10 && got95) ? std::max(0.0f, p95 - p10) : 0.0f;
+    }
+
     static float ampToDb(float a)
     {
         return (a > 1e-5f) ? juce::jlimit(-90.0f, 12.0f, 20.0f * std::log10(a)) : -90.0f;
@@ -226,17 +328,18 @@ private:
 
     void computeSpectrum()
     {
+        // Hann window coherent gain is 0.5 -> scale = 4.0 / N for true sine-wave 0 dBFS calibration!
+        const float scale = 4.0f / static_cast<float>(kFftSize);
         auto runFft = [&](const std::array<float, kFftSize>& in, std::array<float, kMeterSpectrumBands>& bands) {
             std::fill(fftBuf_.begin(), fftBuf_.end(), 0.0f);
             for (int i = 0; i < kFftSize; ++i)
                 fftBuf_[static_cast<size_t>(i)] = in[static_cast<size_t>(i)] * window_[static_cast<size_t>(i)];
             fft_.performFrequencyOnlyForwardTransform(fftBuf_.data());
 
-            const float minF = 20.0f;
+            const float minF = 16.0f;
             const float maxF = std::min(20000.0f, static_cast<float>(sampleRate_ * 0.48));
             const float logMin = std::log(minF);
             const float logSpan = std::log(maxF / minF);
-            const float scale = 2.0f / static_cast<float>(kFftSize);
 
             for (int b = 0; b < kMeterSpectrumBands; ++b)
             {
@@ -251,17 +354,20 @@ private:
             }
         };
 
-        std::array<float, kMeterSpectrumBands> curAvg{}, curMax{};
+        std::array<float, kMeterSpectrumBands> curAvg{}, curL{}, curR{};
         runFft(fftInAvg_, curAvg);
-        runFft(fftInMax_, curMax);
+        runFft(fftInL_, curL);
+        runFft(fftInR_, curR);
 
         for (int b = 0; b < kMeterSpectrumBands; ++b)
         {
             const size_t idx = static_cast<size_t>(b);
+            const float curMax = std::max(curL[idx], curR[idx]);
             avgSmooth_[idx] = (curAvg[idx] > avgSmooth_[idx])
-                ? (avgSmooth_[idx] * 0.40f + curAvg[idx] * 0.60f)
+                ? (avgSmooth_[idx] * 0.35f + curAvg[idx] * 0.65f)
                 : (avgSmooth_[idx] * 0.78f + curAvg[idx] * 0.22f);
-            peakHold_[idx] = std::max(curMax[idx], peakHold_[idx] - 0.35f);
+            // True Max hold (no auto-decay, matches Waves PAZ Max L+R behavior)
+            if (curMax > peakHold_[idx]) peakHold_[idx] = curMax;
             lastFrame_.spectrum_avg[b] = avgSmooth_[idx];
             lastFrame_.spectrum_max[b] = peakHold_[idx];
         }
@@ -276,19 +382,26 @@ private:
     float prevL_ = 0.0f, prevR_ = 0.0f;
 
     std::array<float, kFftSize> window_{};
+    std::array<float, kFftSize> fftInL_{};
+    std::array<float, kFftSize> fftInR_{};
     std::array<float, kFftSize> fftInAvg_{};
-    std::array<float, kFftSize> fftInMax_{};
     std::array<float, kFftSize * 2> fftBuf_{};
     int fifoPos_ = 0;
 
     std::deque<double> momentaryWin_;
     std::deque<double> shortTermWin_;
-    double integratedSum_ = 0.0;
-    int integratedCnt_ = 0;
-    std::deque<float> lraBlocks_;
+    std::array<uint32_t, kHistBins> intHist_{};
+    std::array<double,   kHistBins> intHistEnergy_{};
+    std::array<uint32_t, kHistBins> lraHist_{};
+    std::array<double,   kHistBins> lraHistEnergy_{};
+    double lastLraAccumSec_ = 0.0;
+    double totalElapsedSec_ = 0.0;
+    float lastIntLufs_ = -70.0f;
+    float lastLraLu_ = 0.0f;
 
     std::array<float, kMeterSpectrumBands> avgSmooth_{};
     std::array<float, kMeterSpectrumBands> peakHold_{};
+    std::array<float, kMeterPhaseBins>     phaseSmooth_{};
     MeterFramePayload lastFrame_{};
     bool hasNewFrame_ = false;
 };

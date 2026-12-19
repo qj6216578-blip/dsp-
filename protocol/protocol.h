@@ -19,6 +19,7 @@ constexpr uint16_t kFlagCodecOpus       = 1u << 7; // Opus RESTRICTED_LOWDELAY (
 constexpr uint16_t kFlagMeterOnly       = 1u << 8; // Master Meter / Monitor mode
 
 constexpr int kMeterSpectrumBands = 64;
+constexpr int kMeterPhaseBins = 64;
 
 enum class AudioCodecMode : uint8_t {
     LosslessWavPack = 0, // Default: WavPack pure lossless 32f, auto raw fallback
@@ -116,6 +117,7 @@ struct MeterFramePayload {
     uint32_t flags;            // bit 0: monitor_enabled
     float    spectrum_avg[kMeterSpectrumBands]; // 20Hz..20kHz log-spaced dBFS (-90..+6)
     float    spectrum_max[kMeterSpectrumBands]; // Peak hold / max L+R per band
+    float    phase_bins[kMeterPhaseBins];       // Real sample-level polar histogram -90..+90 deg (dBFS)
 };
 #pragma pack(pop)
 

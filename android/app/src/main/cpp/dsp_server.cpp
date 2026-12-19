@@ -875,7 +875,7 @@ Java_com_remotejsfx_dsp_MainActivity_getMeterFrame(JNIEnv* env, jobject) {
         std::lock_guard<std::mutex> mlock(gMeterMutex);
         mf = gLastMeter;
     }
-    constexpr int kOutLen = 12 + remotejsfx::kMeterSpectrumBands * 2;
+    constexpr int kOutLen = 12 + remotejsfx::kMeterSpectrumBands * 2 + remotejsfx::kMeterPhaseBins;
     float out[kOutLen];
     out[0]  = mf.momentary_lufs;
     out[1]  = mf.short_term_lufs;
@@ -892,6 +892,9 @@ Java_com_remotejsfx_dsp_MainActivity_getMeterFrame(JNIEnv* env, jobject) {
     for (int i = 0; i < remotejsfx::kMeterSpectrumBands; ++i) {
         out[12 + i] = mf.spectrum_avg[i];
         out[12 + remotejsfx::kMeterSpectrumBands + i] = mf.spectrum_max[i];
+    }
+    for (int i = 0; i < remotejsfx::kMeterPhaseBins; ++i) {
+        out[12 + remotejsfx::kMeterSpectrumBands * 2 + i] = mf.phase_bins[i];
     }
     jfloatArray arr = env->NewFloatArray(kOutLen);
     env->SetFloatArrayRegion(arr, 0, kOutLen, out);

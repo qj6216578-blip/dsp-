@@ -35,7 +35,8 @@ data class MeterSnapshot(
     val phaseCorr: Float = 1f,
     val stereoWidth: Float = 0f,
     val spectrumAvg: FloatArray = FloatArray(64) { -90f },
-    val spectrumMax: FloatArray = FloatArray(64) { -90f }
+    val spectrumMax: FloatArray = FloatArray(64) { -90f },
+    val phaseBins: FloatArray = FloatArray(64) { -90f }
 )
 
 /**
@@ -213,7 +214,7 @@ class LoudnessRadarView(context: Context) : View(context) {
         }
         canvas.drawCircle(cx, cy, radarR, discBg)
 
-        // Crosshairs & 12-o'clock / 30-deg radial guidelines
+        // Crosshairs & 12-o'clock / 30-deg radial guidelines (UNDER sweep wedges)
         for (k in 0 until 12) {
             val ang = k * (PI / 6.0) - PI / 2.0
             val x1 = cx + cos(ang).toFloat() * innerR
@@ -222,6 +223,20 @@ class LoudnessRadarView(context: Context) : View(context) {
             val y2 = cy + sin(ang).toFloat() * radarR
             spokePaint.color = if (k % 3 == 0) Color.parseColor("#2A3444") else Color.parseColor("#1B2230")
             canvas.drawLine(x1, y1, x2, y2, spokePaint)
+        }
+
+        // Concentric reference rings drawn UNDER the filled loudness sweep wedges
+        val refs = floatArrayOf(-36f, -23f, -18f, -14f, -6f, 0f)
+        for (db in refs) {
+            val r = lufsToRadius(db, innerR, radarR)
+            ringPaint.color = when (db) {
+                targetLufs -> Color.parseColor("#00E676")
+                -6f -> Color.parseColor("#88FFB300")
+                0f -> Color.parseColor("#AAFF5252")
+                else -> Color.parseColor("#44526A88")
+            }
+            ringPaint.strokeWidth = if (db == targetLufs) 2.6f else 1.5f
+            canvas.drawCircle(cx, cy, r, ringPaint)
         }
 
         // Smooth continuous filled radar slices (TC Clarity M phosphor sweep style, NO spiky spoke gaps!)
@@ -271,51 +286,28 @@ class LoudnessRadarView(context: Context) : View(context) {
         ringPaint.strokeWidth = 2f
         canvas.drawCircle(cx, cy, innerR, ringPaint)
 
-        // Concentric scale rings drawn ON TOP of sweep for crisp readability
-        val refs = floatArrayOf(-36f, -23f, -18f, -14f, -6f, 0f)
-        for (db in refs) {
-            val r = lufsToRadius(db, innerR, radarR)
-            ringPaint.color = when (db) {
-                targetLufs -> Color.parseColor("#00E676")
-                -6f -> Color.parseColor("#88FFB300")
-                0f -> Color.parseColor("#AAFF5252")
-                else -> Color.parseColor("#44526A88")
-            }
-            ringPaint.strokeWidth = if (db == targetLufs) 2.8f else 1.5f
-            canvas.drawCircle(cx, cy, r, ringPaint)
+        // Transparent scale labels aligned straight along 12-o'clock axis (NO black pill boxes, NO white needle)
+        // Use a dedicated paint with shadow for clean contrast and identical right-aligned numeric column so 0 aligns with -6/-14/-18/-23/-36.
+        val scaleLblPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = max(16f, radarR * 0.080f)
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.RIGHT
+            setShadowLayer(4f, 0f, 1f, Color.BLACK)
         }
-
-        // Vertically centered crisp scale labels with dark pill backing (zero collision, never crooked)
-        subPaint.textSize = max(16f, radarR * 0.082f)
-        subPaint.textAlign = Paint.Align.CENTER
-        val fm = subPaint.fontMetrics
-        val textH = fm.descent - fm.ascent
+        val fm = scaleLblPaint.fontMetrics
+        val labelRightX = cx + scaleLblPaint.measureText("-36") * 0.5f
         for (db in refs) {
             val r = lufsToRadius(db, innerR, radarR)
             val label = "${db.toInt()}"
-            val tw = subPaint.measureText(label)
             val ly = cy - r
-            val pill = RectF(cx - tw * 0.62f, ly - textH * 0.56f, cx + tw * 0.62f, ly + textH * 0.56f)
-            canvas.drawRoundRect(pill, 6f, 6f, pillPaint)
-            subPaint.color = when (db) {
+            scaleLblPaint.color = when (db) {
                 targetLufs -> Color.parseColor("#00E676")
                 -6f -> Color.parseColor("#FFB300")
                 0f -> Color.parseColor("#FF5252")
-                else -> Color.parseColor("#C9D1D9")
+                else -> Color.parseColor("#E6EDF3")
             }
-            canvas.drawText(label, cx, ly - (fm.ascent + fm.descent) * 0.5f, subPaint)
+            canvas.drawText(label, labelRightX, ly - (fm.ascent + fm.descent) * 0.5f, scaleLblPaint)
         }
-
-        // Leading sweep hand (clock needle) showing live position around the circle
-        val needleBin = if (latestBin >= 0) latestBin else 0
-        val needleRad = (needleBin.toFloat() / bins) * 2.0 * PI - PI / 2.0
-        canvas.drawLine(
-            cx + cos(needleRad).toFloat() * innerR,
-            cy + sin(needleRad).toFloat() * innerR,
-            cx + cos(needleRad).toFloat() * radarR,
-            cy + sin(needleRad).toFloat() * radarR,
-            needlePaint
-        )
 
         // Sweep window selector bar (30s / 1m / 3m / 4m / 6m / 10m) to fit full songs
         val winTop = cy + radarR + 14f
@@ -448,6 +440,8 @@ class PazAnalyzerView(context: Context) : View(context) {
     private val phaseBinsCount = 64
     private val phaseBins = FloatArray(phaseBinsCount) { 0f }
     private val phaseMaxBins = FloatArray(phaseBinsCount) { 0f }
+    private val clipLatched = BooleanArray(3) { false }
+    private val meterAreaRect = RectF()
 
     // 2x4 control states (Waves PAZ layout)
     var lfResOn = false
@@ -485,6 +479,9 @@ class PazAnalyzerView(context: Context) : View(context) {
     fun update(m: MeterSnapshot) {
         if (frozen) return
         snap = m
+        if (m.truePeakL >= -0.05f) clipLatched[0] = true
+        if (max(m.truePeakL, m.truePeakR) >= -0.05f) clipLatched[1] = true
+        if (m.truePeakR >= -0.05f) clipLatched[2] = true
         val alpha = if (fastResponse) 0.65f else 0.28f
         for (i in 0 until 64) {
             val wOffset = if (weightA) aWeightOffset(i) else 0f
@@ -498,32 +495,11 @@ class PazAnalyzerView(context: Context) : View(context) {
             }
         }
 
-        // Update 64-bin Waves PAZ Position polar energy distribution (-90..+90 deg)
-        val energy = ((m.rmsM + 80f) / 80f).coerceIn(0f, 1f)
-        val bal = ((m.rmsR - m.rmsL) / 14f).coerceIn(-0.85f, 0.85f)
-        val width = m.stereoWidth.coerceIn(0f, 1f)
-        val antiAmt = ((-m.phaseCorr).coerceIn(0f, 1f))
-        val centerIdx = (bal * 0.5f + 0.5f) * (phaseBinsCount - 1)
-        val spreadBins = 3.2f + width * 16.0f + antiAmt * 10.0f
-        val phaseAlpha = if (fastResponse) 0.60f else 0.30f
-
+        // Render REAL 64-bin sample-level polar histogram sent from PC MasterMeter.h (-90..+90 deg)
+        val phaseAlpha = if (fastResponse) 0.75f else 0.42f
         for (b in 0 until phaseBinsCount) {
-            val t = b.toFloat() / (phaseBinsCount - 1)
-            val deg = -90f + t * 180f // -90=Left Anti-Phase, 0=Center, +90=Right Anti-Phase
-            val absDeg = abs(deg)
-            val d = (b - centerIdx) / spreadBins
-            // Combine main lobe + subtle spiky angular texture from spectrum bands (matching PAZ Position shape)
-            val bandEnergy = ((localAvg[b] + 80f) / 80f).coerceIn(0f, 1f)
-            val spikeFactor = 0.62f + 0.52f * bandEnergy
-            val mainLobe = kotlin.math.exp((-0.5f * d * d).toDouble()).toFloat()
-            val antiBoost = if (absDeg > 45f) {
-                val sideFrac = ((absDeg - 45f) / 45f).coerceIn(0f, 1f)
-                (0.22f * width + 0.78f * antiAmt) * (1f - 0.35f * sideFrac)
-            } else 1f
-            val target = if (energy > 0.02f) {
-                (energy * mainLobe * antiBoost * spikeFactor).coerceIn(0f, 1f)
-            } else 0f
-            phaseBins[b] = phaseBins[b] * (1f - phaseAlpha) + target * phaseAlpha
+            val target = ((m.phaseBins[b] + 80f) / 80f).coerceIn(0f, 1f)
+            phaseBins[b] = if (target > phaseBins[b]) target else (phaseBins[b] * (1f - phaseAlpha) + target * phaseAlpha)
             if (peakHold) {
                 phaseMaxBins[b] = max(phaseMaxBins[b], phaseBins[b])
             } else {
@@ -555,6 +531,11 @@ class PazAnalyzerView(context: Context) : View(context) {
             val x = event.x
             val y = event.y
             for (i in 0 until 8) {
+                if (meterAreaRect.contains(x, y)) {
+                    clipLatched.fill(false)
+                    invalidate()
+                    return true
+                }
                 if (btnRects[i].contains(x, y)) {
                     when (i) {
                         0 -> lfResOn = !lfResOn
@@ -562,7 +543,7 @@ class PazAnalyzerView(context: Context) : View(context) {
                         2 -> frozen = !frozen
                         3 -> showMax = !showMax
                         4 -> peakHold = !peakHold
-                        5 -> { localPeak.fill(-85f); phaseMaxBins.fill(0f) }
+                        5 -> { localPeak.fill(-85f); phaseMaxBins.fill(0f); clipLatched.fill(false) }
                         6 -> detectPeak = !detectPeak
                         7 -> fastResponse = !fastResponse
                     }
@@ -595,21 +576,22 @@ class PazAnalyzerView(context: Context) : View(context) {
         val ctrlH = min(116f, h * 0.145f)
         val bodyH = h - ctrlH - pad * 3
 
-        // 1) Full-width Waves PAZ Frequency Spectrum (top 54% of body)
-        val specH = bodyH * 0.54f
+        // 1) Full-width Waves PAZ Frequency Spectrum (top 60% of body -> wider 2:1 Position semicircle below)
+        val specH = bodyH * 0.60f
         val specRect = RectF(pad, pad, w - pad, pad + specH)
         drawPazBackdrop(canvas, specRect)
         drawSpectrum(canvas, specRect)
 
-        // 2) Bottom row: PAZ Position semicircle (left 66%) + 3 vertical meters (right 34%, same height)
+        // 2) Bottom row: PAZ Position semicircle (left 71%) + 3 vertical meters (right 29%, same height)
         val bottomTop = specRect.bottom + pad
         val bottomBottom = pad + bodyH
-        val fanW = (w - pad * 3) * 0.66f
+        val fanW = (w - pad * 3) * 0.71f
         val fanRect = RectF(pad, bottomTop, pad + fanW, bottomBottom)
         drawPazBackdrop(canvas, fanRect)
         drawPhaseFan(canvas, fanRect)
 
         val meterRect = RectF(fanRect.right + pad, bottomTop, w - pad, bottomBottom)
+        meterAreaRect.set(meterRect)
         val mBg = Paint().apply { color = Color.parseColor("#181C22") }
         canvas.drawRect(meterRect, mBg)
         canvas.drawRect(meterRect, framePaint)
@@ -825,8 +807,8 @@ class PazAnalyzerView(context: Context) : View(context) {
     }
 
     private fun drawThreeMeters(canvas: Canvas, rect: RectF) {
-        val vals = floatArrayOf(snap.rmsL, snap.rmsM, snap.rmsR)
         val peaks = floatArrayOf(snap.truePeakL, max(snap.truePeakL, snap.truePeakR), snap.truePeakR)
+        val vals = if (detectPeak) peaks else floatArrayOf(snap.rmsL, snap.rmsM, snap.rmsR)
         val sidePad = 30f
         val innerLeft = rect.left + sidePad
         val innerRight = rect.right - sidePad
@@ -878,7 +860,7 @@ class PazAnalyzerView(context: Context) : View(context) {
             // Clip indicator cap above meter
             val clipRect = RectF(barLeft, barTop - clipH - 3f, barRight, barTop - 3f)
             val clipP = Paint().apply {
-                color = if (peaks[i] > -0.3f) Color.parseColor("#FF2E2E") else Color.parseColor("#2A0A0A")
+                color = if (clipLatched[i]) Color.parseColor("#FF1F1F") else Color.parseColor("#2A0A0A")
             }
             canvas.drawRect(clipRect, clipP)
             canvas.drawRect(clipRect, borderP)
