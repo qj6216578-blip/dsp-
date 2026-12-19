@@ -566,6 +566,7 @@ private:
         float        jitterMs                = 0.0f;
         float        thermalHeadroom         = 0.0f;
         float        ewmaRttMs               = 0.0f;
+        int64_t      lastIdleRttDecayMs      = 0;
         float        baselineRttMs           = 0.0f; // BBR RTprop
         float        ewmaBandwidthMBs        = 0.0f;
         float        maxGoodBW               = 22.0f; // BBR verified healthy BtlBw
@@ -694,7 +695,28 @@ private:
             if (dev.ewmaBandwidthMBs > dev.peakBwBeforeTrip) dev.peakBwBeforeTrip = dev.ewmaBandwidthMBs;
 
             const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs);
+            bool hasActiveOnPhone = false;
+            for (const auto& kv : tracks_)
+            {
+                const auto& tr = kv.second;
+                if (tr.port == port && tr.connected && tr.targetAndroid && !tr.isOfflineRender)
+                {
+                    hasActiveOnPhone = true;
+                    break;
+                }
+            }
             const float baseRtt = effectiveBaseRtt(dev);
+            if (!hasActiveOnPhone && dev.ewmaRttMs > baseRtt
+                && (dev.lastCongestionMs == 0 || nowMs - dev.lastCongestionMs >= 3500)
+                && nowMs >= dev.reclaimHoldUntilMs
+                && nowMs - dev.lastIdleRttDecayMs >= 500)
+            {
+                dev.lastIdleRttDecayMs = nowMs;
+                // No offloaded audio streams remain to refresh ewmaRttMs; decay stale spike toward baseline
+                dev.ewmaRttMs = baseRtt + (dev.ewmaRttMs - baseRtt) * 0.50f;
+                if (dev.ewmaRttMs - baseRtt < 2.0f)
+                    dev.ewmaRttMs = baseRtt;
+            }
             const float ewmaQDelay = std::max(0.0f, dev.ewmaRttMs - baseRtt);
 
             const float predictedLoad = dev.ewmaLoad + dev.loadSlope * 3.0f;

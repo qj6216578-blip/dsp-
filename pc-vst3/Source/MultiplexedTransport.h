@@ -697,8 +697,28 @@ private:
                 std::memcpy(&hdr, streamBuf.data() + off, sizeof(hdr));
                 if (hdr.magic != kMagic)
                 {
-                    setLastError("aoa_magic");
-                    connected_.store(false);
+                    // Scan forward to resync on kMagic in case stale tail bytes remain on the USB bulk pipe
+                    size_t found = off + 1;
+                    bool resynced = false;
+                    while (streamBuf.size() - found >= sizeof(hdr.magic))
+                    {
+                        decltype(hdr.magic) m = 0;
+                        std::memcpy(&m, streamBuf.data() + found, sizeof(m));
+                        if (m == kMagic)
+                        {
+                            resynced = true;
+                            break;
+                        }
+                        ++found;
+                    }
+                    if (resynced)
+                    {
+                        RJ_LOG("AOA_RESYNC", "skip=" + juce::String(static_cast<int>(found - off)));
+                        off = found;
+                        continue;
+                    }
+                    if (streamBuf.size() - off >= sizeof(hdr.magic))
+                        off = streamBuf.size() - (sizeof(hdr.magic) - 1);
                     break;
                 }
                 if (hdr.payload_len > 8 * 1024 * 1024)
