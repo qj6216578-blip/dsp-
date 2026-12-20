@@ -38,6 +38,9 @@ class SandboxReverbView(
         val clutter: Float, val wet: Float
     )
 
+    private data class RayPulse(var dist: Float, val intensity: Float, val isR: Boolean, val maxDist: Float)
+    private data class ClutterItem(val x: Float, val z: Float, val rM: Float)
+
     companion object {
         val MAT_NAMES = arrayOf("瓷砖", "混凝土", "石膏板", "木板", "吸音棉", "地毯帘")
         val CEIL_NAMES = arrayOf("平顶", "人字顶", "单坡顶", "圆拱顶")
@@ -559,7 +562,6 @@ class SandboxReverbView(
         private var resizeStartD = 7.0f
         private var resizeStartScale = 40f
         private var lastTapMs = 0L
-        private data class RayPulse(var dist: Float, val intensity: Float, val isR: Boolean, val maxDist: Float)
         private val pulses = mutableListOf<RayPulse>()
         private var prevIL = 0f
         private var prevIR = 0f
@@ -826,7 +828,6 @@ class SandboxReverbView(
             drawCrossSection(canvas, 18f, h - 118f, min(220f, w * 0.36f), 98f)
         }
 
-        private data class ClutterItem(val x: Float, val z: Float, val rM: Float)
         private val clutterItems = mutableListOf<ClutterItem>()
         private var lastClutterCount = -1
         private var lastClutterW = -1f
