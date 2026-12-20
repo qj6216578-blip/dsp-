@@ -5,11 +5,14 @@
 struct SandboxUiParams {
     float width = 5.5f, depth = 7.0f, height = 3.0f;
     float srcX = 2.75f, srcZ = 2.0f, srcY = 1.4f, srcWidth = 1.2f;
-    float micX = 2.75f, micZ = 5.0f, micY = 1.5f, micYaw = 0.0f;
+    float micX = 2.75f, micZ = 5.0f, micY = 1.5f, micYaw = 0.0f, srcYaw = 0.0f;
     float clutter = 0.20f, wet = 0.55f, dry = 0.85f;
     int sourceMode = 0; // 0=Mono, 1=Stereo L/R
     int micMode = 0;    // 0=Binaural, 1=ORTF, 2=AB, 3=XY, 4=MS, 5=Mono
     int wallMat = 2, floorMat = 3, ceilMat = 2, ceilShape = 0;
+    int polyCount = 4;
+    float polyX[16] = { 0.f, 1.f, 1.f, 0.f };
+    float polyZ[16] = { 0.f, 0.f, 1.f, 1.f };
 };
 #include <cmath>
 #include <memory>
@@ -323,9 +326,23 @@ private:
         static constexpr float kAlphaL[6] = { 0.015f, 0.020f, 0.100f, 0.150f, 0.320f, 0.180f };
         static constexpr float kAlphaH[6] = { 0.025f, 0.045f, 0.080f, 0.120f, 0.860f, 0.580f };
         const float W = params_.width, D = params_.depth, H = params_.height;
+        const int pc = juce::jlimit(3, 16, static_cast<int>(polyPts_.size()));
+        params_.polyCount = pc;
+        float area2 = 0.0f, perim = 0.0f;
+        for (int i = 0; i < pc; ++i)
+        {
+            const int j = (i + 1) % pc;
+            const auto& a = polyPts_[static_cast<size_t>(i)];
+            const auto& b = polyPts_[static_cast<size_t>(j)];
+            params_.polyX[i] = a.x;
+            params_.polyZ[i] = a.y;
+            area2 += (a.x * W) * (b.y * D) - (b.x * W) * (a.y * D);
+            perim += std::hypot((b.x - a.x) * W, (b.y - a.y) * D);
+        }
+        const float areaFloor = juce::jmax(1.0f, std::fabs(area2) * 0.5f);
         const float cVol = (params_.ceilShape == 0) ? 1.0f : (params_.ceilShape == 1 ? 1.25f : (params_.ceilShape == 2 ? 1.15f : 1.32f));
-        const float V = W * D * H * cVol;
-        const float aw = 2.0f * (W + D) * H, af = W * D, ac = W * D * ((params_.ceilShape == 0) ? 1.0f : 1.18f);
+        const float V = areaFloor * H * cVol;
+        const float aw = juce::jmax(4.0f, perim) * H, af = areaFloor, ac = areaFloor * ((params_.ceilShape == 0) ? 1.0f : 1.18f);
         const float S = aw + af + ac;
         const int wm = juce::jlimit(0, 5, params_.wallMat), fm = juce::jlimit(0, 5, params_.floorMat), cm = juce::jlimit(0, 5, params_.ceilMat);
         const float aL = juce::jlimit(0.015f, 0.92f, (aw * kAlphaL[wm] + af * kAlphaL[fm] + ac * kAlphaL[cm]) / S + params_.clutter * 0.16f);
@@ -365,10 +382,24 @@ private:
         if (canvas_) canvas_->repaint();
     }
 
-    class BlueprintCanvas : public juce::Component
+    class BlueprintCanvas : public juce::Component, private juce::Timer
     {
     public:
-        explicit BlueprintCanvas(SandboxReverbPanel& owner) : owner_(owner) {}
+        explicit BlueprintCanvas(SandboxReverbPanel& owner) : owner_(owner)
+        {
+            startTimerHz(30);
+        }
+        ~BlueprintCanvas() override { stopTimer(); }
+
+        void timerCallback() override
+        {
+            if (isShowing())
+            {
+                rayPhase_ += 0.015f;
+                if (rayPhase_ >= 1.0f) rayPhase_ -= 1.0f;
+                repaint();
+            }
+        }
 
         void paint(juce::Graphics& g) override
         {
@@ -388,7 +419,17 @@ private:
             // Room interior tint
             static const juce::uint32 kTints[6] = { 0xff102838, 0xff161e29, 0xff132234, 0xff241b14, 0xff14241e, 0xff211926 };
             g.setColour(juce::Colour(kTints[juce::jlimit(0, 5, p.wallMat)]));
-            g.fillRect(roomRect_);
+            juce::Path roomPoly;
+            if (owner_.polyPts_.size() >= 3) {
+                for (size_t i = 0; i < owner_.polyPts_.size(); ++i) {
+                    const auto& pt = owner_.polyPts_[i];
+                    const float px = roomRect_.getX() + pt.x * roomRect_.getWidth();
+                    const float pz = roomRect_.getY() + pt.y * roomRect_.getHeight();
+                    if (i == 0) roomPoly.startNewSubPath(px, pz); else roomPoly.lineTo(px, pz);
+                }
+                roomPoly.closeSubPath();
+                g.fillPath(roomPoly);
+            } else { g.fillRect(roomRect_); }
 
             // Clutter dots
             if (p.clutter > 0.05f)
@@ -407,7 +448,14 @@ private:
 
             // Room blueprint border
             g.setColour(juce::Colour(0xff38bdf8));
-            g.drawRect(roomRect_, 2.2f);
+            if (owner_.polyPts_.size() >= 3) {
+                g.strokePath(roomPoly, juce::PathStrokeType(2.2f));
+                for (const auto& pt : owner_.polyPts_) {
+                    const float px = roomRect_.getX() + pt.x * roomRect_.getWidth();
+                    const float pz = roomRect_.getY() + pt.y * roomRect_.getHeight();
+                    g.fillEllipse(px - 5.0f, pz - 5.0f, 10.0f, 10.0f);
+                }
+            } else { g.drawRect(roomRect_, 2.2f); }
 
             // Emitters & 1st-order dashed specular reflections
             const float mx = wx(p.micX);
@@ -448,12 +496,33 @@ private:
                     }
                 }
 
+                // Source directional emission fan + rotation handle
+                {
+                    const float dirAng = std::atan2(std::cos(p.srcYaw), std::sin(p.srcYaw));
+                    drawSector(g, sx, sz, dirAng, juce::degreesToRadians(52.0f), 46.0f,
+                               juce::Colour(em.isR ? 0xfffb7185 : 0xfff59e0b), 0.24f);
+                    if (!em.isR)
+                    {
+                        const float hx = sx + std::cos(dirAng) * 46.0f;
+                        const float hz = sz + std::sin(dirAng) * 46.0f;
+                        g.setColour(juce::Colour(0xfff59e0b));
+                        g.fillEllipse(hx - 5.5f, hz - 5.5f, 11.0f, 11.0f);
+                        g.setColour(juce::Colour(0xff0b0f14));
+                        g.fillEllipse(hx - 2.2f, hz - 2.2f, 4.4f, 4.4f);
+                    }
+                }
                 g.setColour(juce::Colour(em.isR ? 0xfffb7185 : 0xfff59e0b));
                 g.fillEllipse(sx - 11.0f, sz - 11.0f, 22.0f, 22.0f);
                 g.setColour(juce::Colour(0xff0b0f14));
                 g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
                 g.drawText(em.tag, static_cast<int>(sx - 11), static_cast<int>(sz - 11), 22, 22, juce::Justification::centred);
             }
+
+            // Real-time animated ray dots with fading tails bouncing off polygon walls
+            drawAnimatedRays(g, ems);
+
+            // Mic pickup pattern sectors (accurate per micMode) + rotation handle
+            drawMicPattern(g, mx, mz, p.micYaw, p.micMode);
 
             // Mic pin
             g.setColour(juce::Colour(0xff10b981));
@@ -490,13 +559,69 @@ private:
             const auto& p = owner_.params_;
             const float tx = e.position.x;
             const float ty = e.position.y;
+
+            // Hit test polygon vertices
+            int hitVert = -1;
+            for (int i = 0; i < static_cast<int>(owner_.polyPts_.size()); ++i)
+            {
+                const auto& pt = owner_.polyPts_[static_cast<size_t>(i)];
+                const float px = roomRect_.getX() + pt.x * roomRect_.getWidth();
+                const float pz = roomRect_.getY() + pt.y * roomRect_.getHeight();
+                if (std::hypot(tx - px, ty - pz) < 16.0f) { hitVert = i; break; }
+            }
+
+            // Right-click on a vertex deletes it (keep minimum triangle)
+            if (e.mods.isRightButtonDown() && hitVert >= 0 && owner_.polyPts_.size() > 3)
+            {
+                owner_.polyPts_.erase(owner_.polyPts_.begin() + hitVert);
+                owner_.syncState();
+                return;
+            }
+
+            const float srcAng = std::atan2(std::cos(p.srcYaw), std::sin(p.srcYaw));
+            const float sBaseX = (p.sourceMode == 1) ? juce::jlimit(0.2f, p.width - 0.2f, p.srcX - p.srcWidth * 0.5f) : p.srcX;
+            const float sHx = wx(sBaseX) + std::cos(srcAng) * 46.0f;
+            const float sHz = wz(p.srcZ) + std::sin(srcAng) * 46.0f;
+            const float micAng = std::atan2(-std::cos(p.micYaw), -std::sin(p.micYaw));
+            const float mHx = wx(p.micX) + std::cos(micAng) * 48.0f;
+            const float mHz = wz(p.micZ) + std::sin(micAng) * 48.0f;
+
+            const float dSrcHandle = std::hypot(tx - sHx, ty - sHz);
+            const float dMicHandle = std::hypot(tx - mHx, ty - mHz);
             const float dCorner = std::hypot(tx - roomRect_.getRight(), ty - roomRect_.getBottom());
             const float dSrc = std::hypot(tx - wx(p.srcX), ty - wz(p.srcZ));
             const float dMic = std::hypot(tx - wx(p.micX), ty - wz(p.micZ));
-            if (dCorner < 24.0f) dragMode_ = 3;
+            if (dSrcHandle < 18.0f) dragMode_ = 5;
+            else if (dMicHandle < 18.0f) dragMode_ = 6;
+            else if (dCorner < 24.0f) dragMode_ = 3;
             else if (dSrc < 26.0f) dragMode_ = 1;
             else if (dMic < 26.0f) dragMode_ = 2;
+            else if (hitVert >= 0) { dragVertex_ = hitVert; dragMode_ = 4; }
             else dragMode_ = 0;
+        }
+
+        void mouseDoubleClick(const juce::MouseEvent& e) override
+        {
+            if (owner_.polyPts_.size() >= 16 || roomRect_.getWidth() < 20.0f || roomRect_.getHeight() < 20.0f) return;
+            const float nx = juce::jlimit(0.0f, 1.0f, (e.position.x - roomRect_.getX()) / roomRect_.getWidth());
+            const float nz = juce::jlimit(0.0f, 1.0f, (e.position.y - roomRect_.getY()) / roomRect_.getHeight());
+            int bestEdge = -1;
+            float bestDist = 0.14f;
+            for (int i = 0; i < static_cast<int>(owner_.polyPts_.size()); ++i)
+            {
+                const auto& a = owner_.polyPts_[static_cast<size_t>(i)];
+                const auto& b = owner_.polyPts_[static_cast<size_t>((i + 1) % owner_.polyPts_.size())];
+                const float abx = b.x - a.x, abz = b.y - a.y;
+                const float len2 = abx * abx + abz * abz;
+                const float t = (len2 > 1e-5f) ? juce::jlimit(0.0f, 1.0f, ((nx - a.x) * abx + (nz - a.y) * abz) / len2) : 0.0f;
+                const float d = std::hypot(nx - (a.x + abx * t), nz - (a.y + abz * t));
+                if (d < bestDist) { bestDist = d; bestEdge = i; }
+            }
+            if (bestEdge >= 0)
+            {
+                owner_.polyPts_.insert(owner_.polyPts_.begin() + bestEdge + 1, { nx, nz });
+                owner_.syncState();
+            }
         }
 
         void mouseDrag(const juce::MouseEvent& e) override
@@ -516,19 +641,242 @@ private:
             }
             else if (dragMode_ == 3)
             {
-                p.width = juce::jlimit(2.0f, 30.0f, (e.position.x - roomRect_.getX()) / scale_);
-                p.depth = juce::jlimit(2.0f, 30.0f, (e.position.y - roomRect_.getY()) / scale_);
-                p.srcX = juce::jlimit(0.3f, p.width - 0.3f, p.srcX);
-                p.srcZ = juce::jlimit(0.3f, p.depth - 0.3f, p.srcZ);
-                p.micX = juce::jlimit(0.3f, p.width - 0.3f, p.micX);
-                p.micZ = juce::jlimit(0.3f, p.depth - 0.3f, p.micZ);
+                // Proportional scaling keeps S & M visually anchored in the room!
+                const float oldW = juce::jmax(0.5f, p.width);
+                const float oldD = juce::jmax(0.5f, p.depth);
+                const float nw = juce::jlimit(2.0f, 30.0f, (e.position.x - roomRect_.getX()) / scale_);
+                const float nd = juce::jlimit(2.0f, 30.0f, (e.position.y - roomRect_.getY()) / scale_);
+                const float rx = nw / oldW, rz = nd / oldD;
+                p.width = nw;
+                p.depth = nd;
+                p.srcX = juce::jlimit(0.3f, p.width - 0.3f, p.srcX * rx);
+                p.srcZ = juce::jlimit(0.3f, p.depth - 0.3f, p.srcZ * rz);
+                p.micX = juce::jlimit(0.3f, p.width - 0.3f, p.micX * rx);
+                p.micZ = juce::jlimit(0.3f, p.depth - 0.3f, p.micZ * rz);
+                owner_.syncState();
+            }
+            else if (dragMode_ == 5)
+            {
+                const float sBaseX = (p.sourceMode == 1) ? juce::jlimit(0.2f, p.width - 0.2f, p.srcX - p.srcWidth * 0.5f) : p.srcX;
+                p.srcYaw = std::atan2(e.position.x - wx(sBaseX), e.position.y - wz(p.srcZ));
+                owner_.syncState();
+            }
+            else if (dragMode_ == 6)
+            {
+                p.micYaw = std::atan2(-(e.position.x - wx(p.micX)), -(e.position.y - wz(p.micZ)));
+                owner_.syncState();
+            }
+            else if (dragMode_ == 4 && dragVertex_ >= 0 && dragVertex_ < static_cast<int>(owner_.polyPts_.size()))
+            {
+                owner_.polyPts_[static_cast<size_t>(dragVertex_)].x = juce::jlimit(0.0f, 1.0f, (e.position.x - roomRect_.getX()) / roomRect_.getWidth());
+                owner_.polyPts_[static_cast<size_t>(dragVertex_)].y = juce::jlimit(0.0f, 1.0f, (e.position.y - roomRect_.getY()) / roomRect_.getHeight());
                 owner_.syncState();
             }
         }
 
-        void mouseUp(const juce::MouseEvent&) override { dragMode_ = 0; }
+        void mouseUp(const juce::MouseEvent&) override { dragMode_ = 0; dragVertex_ = -1; }
 
     private:
+        static void drawSector(juce::Graphics& g, float cx, float cy, float centerAng, float halfSpread,
+                               float radius, juce::Colour col, float fillAlpha)
+        {
+            juce::Path path;
+            path.startNewSubPath(cx, cy);
+            const int segs = 16;
+            for (int i = 0; i <= segs; ++i)
+            {
+                const float a = centerAng - halfSpread + (2.0f * halfSpread * static_cast<float>(i) / segs);
+                path.lineTo(cx + std::cos(a) * radius, cy + std::sin(a) * radius);
+            }
+            path.closeSubPath();
+            g.setColour(col.withAlpha(fillAlpha));
+            g.fillPath(path);
+            g.setColour(col.withAlpha(juce::jmin(1.0f, fillAlpha * 2.8f)));
+            g.strokePath(path, juce::PathStrokeType(1.3f));
+        }
+
+        static void drawMicPattern(juce::Graphics& g, float mx, float mz, float micYaw, int mode)
+        {
+            // micYaw = 0 points upward (-Z)
+            const float fwd = std::atan2(-std::cos(micYaw), -std::sin(micYaw));
+            const float right = fwd + juce::MathConstants<float>::halfPi;
+            const juce::Colour colL(0xff22d3ee); // cyan
+            const juce::Colour colR(0xff10b981); // emerald
+            const juce::Colour colMid(0xff34d399);
+            const float R = 48.0f;
+
+            switch (mode)
+            {
+                case 0: // Binaural: dual opposing side ear lobes (±90°)
+                    drawSector(g, mx, mz, fwd - juce::MathConstants<float>::halfPi, juce::degreesToRadians(52.0f), R * 0.85f, colL, 0.22f);
+                    drawSector(g, mx, mz, fwd + juce::MathConstants<float>::halfPi, juce::degreesToRadians(52.0f), R * 0.85f, colR, 0.22f);
+                    break;
+                case 1: // ORTF: spaced cardioids angled ±55°
+                {
+                    const float off = 8.0f;
+                    drawSector(g, mx - std::cos(right) * off, mz - std::sin(right) * off, fwd - juce::degreesToRadians(55.0f), juce::degreesToRadians(48.0f), R * 0.92f, colL, 0.22f);
+                    drawSector(g, mx + std::cos(right) * off, mz + std::sin(right) * off, fwd + juce::degreesToRadians(55.0f), juce::degreesToRadians(48.0f), R * 0.92f, colR, 0.22f);
+                    break;
+                }
+                case 2: // AB: spaced omni circles
+                {
+                    const float off = 14.0f, orad = 26.0f;
+                    g.setColour(colL.withAlpha(0.18f));
+                    g.fillEllipse(mx - std::cos(right) * off - orad, mz - std::sin(right) * off - orad, orad * 2.0f, orad * 2.0f);
+                    g.setColour(colL.withAlpha(0.65f));
+                    g.drawEllipse(mx - std::cos(right) * off - orad, mz - std::sin(right) * off - orad, orad * 2.0f, orad * 2.0f, 1.3f);
+                    g.setColour(colR.withAlpha(0.18f));
+                    g.fillEllipse(mx + std::cos(right) * off - orad, mz + std::sin(right) * off - orad, orad * 2.0f, orad * 2.0f);
+                    g.setColour(colR.withAlpha(0.65f));
+                    g.drawEllipse(mx + std::cos(right) * off - orad, mz + std::sin(right) * off - orad, orad * 2.0f, orad * 2.0f, 1.3f);
+                    break;
+                }
+                case 3: // XY: crossed coincident cardioids (±45°, 90° crossed!)
+                    drawSector(g, mx, mz, fwd - juce::degreesToRadians(45.0f), juce::degreesToRadians(46.0f), R, colL, 0.24f);
+                    drawSector(g, mx, mz, fwd + juce::degreesToRadians(45.0f), juce::degreesToRadians(46.0f), R, colR, 0.24f);
+                    break;
+                case 4: // MS: forward cardioid Mid + side figure-8 lobes
+                    drawSector(g, mx, mz, fwd, juce::degreesToRadians(52.0f), R, colMid, 0.24f);
+                    drawSector(g, mx, mz, fwd - juce::MathConstants<float>::halfPi, juce::degreesToRadians(34.0f), R * 0.78f, colL, 0.19f);
+                    drawSector(g, mx, mz, fwd + juce::MathConstants<float>::halfPi, juce::degreesToRadians(34.0f), R * 0.78f, colR, 0.19f);
+                    break;
+                default: // Mono: single forward cardioid
+                    drawSector(g, mx, mz, fwd, juce::degreesToRadians(58.0f), R, colMid, 0.26f);
+                    break;
+            }
+
+            // Forward rotation handle dot
+            const float hx = mx + std::cos(fwd) * R;
+            const float hz = mz + std::sin(fwd) * R;
+            g.setColour(colMid);
+            g.fillEllipse(hx - 5.5f, hz - 5.5f, 11.0f, 11.0f);
+            g.setColour(juce::Colour(0xff0b0f14));
+            g.fillEllipse(hx - 2.2f, hz - 2.2f, 4.4f, 4.4f);
+        }
+
+        template <typename EmVec>
+        void drawAnimatedRays(juce::Graphics& g, const EmVec& ems)
+        {
+            const auto& p = owner_.params_;
+            const int nPoly = static_cast<int>(owner_.polyPts_.size());
+            if (nPoly < 3 || roomRect_.getWidth() < 10.0f || roomRect_.getHeight() < 10.0f) return;
+
+            const float W = p.width, D = p.depth;
+            const int numRays = (ems.size() > 1) ? 10 : 16;
+            const float roomSpan = juce::jmax(W, D);
+            const float maxDist = juce::jlimit(6.0f, 36.0f, roomSpan * 2.35f);
+            const float tailLen = juce::jlimit(1.4f, 6.5f, roomSpan * 0.52f);
+            const float sHead = rayPhase_ * maxDist;
+            const float sTail = sHead - tailLen;
+
+            for (const auto& em : ems)
+            {
+                const juce::Colour dirCol(em.isR ? 0xfffb7185 : 0xfff59e0b);
+                const juce::Colour refCol(0xff38bdf8);
+
+                for (int r = 0; r < numRays; ++r)
+                {
+                    const float baseAim = std::atan2(std::cos(p.srcYaw), std::sin(p.srcYaw));
+                    const float spread = juce::degreesToRadians(52.0f);
+                    const float frac = (numRays > 1) ? (static_cast<float>(r) / static_cast<float>(numRays - 1) - 0.5f) : 0.0f;
+                    const float angle = (r % 5 == 0)
+                        ? baseAim + frac * juce::MathConstants<float>::twoPi
+                        : baseAim + frac * spread * 2.0f;
+                    float ox = em.x, oz = em.z;
+                    float dx = std::cos(angle), dz = std::sin(angle);
+                    float distSoFar = 0.0f;
+
+                    for (int bounce = 0; bounce < 3 && distSoFar < maxDist; ++bounce)
+                    {
+                        float bestT = 1e9f;
+                        float hitNx = 0.0f, hitNz = 0.0f;
+                        for (int i = 0; i < nPoly; ++i)
+                        {
+                            const int j = (i + 1) % nPoly;
+                            const float ax = owner_.polyPts_[static_cast<size_t>(i)].x * W;
+                            const float az = owner_.polyPts_[static_cast<size_t>(i)].y * D;
+                            const float bx = owner_.polyPts_[static_cast<size_t>(j)].x * W;
+                            const float bz = owner_.polyPts_[static_cast<size_t>(j)].y * D;
+                            const float ex = bx - ax, ez = bz - az;
+                            const float denom = dx * ez - dz * ex;
+                            if (std::fabs(denom) < 1e-5f) continue;
+                            const float qx = ax - ox, qz = az - oz;
+                            const float t = (qx * ez - qz * ex) / denom;
+                            const float u = (qx * dz - qz * dx) / denom;
+                            if (t > 1e-3f && t < bestT && u >= 0.0f && u <= 1.0f)
+                            {
+                                bestT = t;
+                                const float elen = std::hypot(ex, ez);
+                                if (elen > 1e-5f) { hitNx = -ez / elen; hitNz = ex / elen; }
+                            }
+                        }
+                        if (bestT > 1e8f) break;
+
+                        const float nx = ox + dx * bestT;
+                        const float nz = oz + dz * bestT;
+                        const float d0 = distSoFar;
+                        const float d1 = distSoFar + bestT;
+
+                        // Draw wall bounce ripple ring right when ray hits wall
+                        if (bounce < 2 && sHead >= d1 && sHead <= d1 + tailLen * 0.45f)
+                        {
+                            const float k = (sHead - d1) / (tailLen * 0.45f);
+                            const float rad = 3.0f + k * 9.0f;
+                            g.setColour(refCol.withAlpha((1.0f - k) * 0.65f));
+                            g.drawEllipse(wx(nx) - rad, wz(nz) - rad, rad * 2.0f, rad * 2.0f, 1.4f);
+                        }
+
+                        // Draw tail overlap on this segment
+                        const float ov0 = juce::jmax(d0, sTail);
+                        const float ov1 = juce::jmin(d1, sHead);
+                        if (ov1 > ov0 && bestT > 1e-4f)
+                        {
+                            const juce::Colour baseCol = (bounce == 0) ? dirCol : refCol;
+                            const int steps = 6;
+                            for (int st = 0; st < steps; ++st)
+                            {
+                                const float sa = ov0 + (ov1 - ov0) * (static_cast<float>(st) / steps);
+                                const float sb = ov0 + (ov1 - ov0) * (static_cast<float>(st + 1) / steps);
+                                const float fa = (sa - d0) / bestT;
+                                const float fb = (sb - d0) / bestT;
+                                const float life = juce::jlimit(0.0f, 1.0f, (sb - sTail) / tailLen);
+                                const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.78f : 0.52f);
+                                const float alpha = life * life * bounceAtt * 0.85f;
+                                g.setColour(baseCol.withAlpha(alpha));
+                                g.drawLine(wx(ox + (nx - ox) * fa), wz(oz + (nz - oz) * fa),
+                                           wx(ox + (nx - ox) * fb), wz(oz + (nz - oz) * fb),
+                                           1.0f + life * 1.8f);
+                            }
+                        }
+
+                        // Glowing dot head
+                        if (sHead >= d0 && sHead <= d1 && bestT > 1e-4f)
+                        {
+                            const float fh = (sHead - d0) / bestT;
+                            const float hx = wx(ox + (nx - ox) * fh);
+                            const float hz = wz(oz + (nz - oz) * fh);
+                            const juce::Colour headCol = (bounce == 0) ? dirCol : refCol;
+                            const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.82f : 0.58f);
+                            g.setColour(headCol.withAlpha(0.32f * bounceAtt));
+                            g.fillEllipse(hx - 6.0f, hz - 6.0f, 12.0f, 12.0f);
+                            g.setColour(juce::Colours::white.withAlpha(0.92f * bounceAtt));
+                            g.fillEllipse(hx - 2.2f, hz - 2.2f, 4.4f, 4.4f);
+                        }
+
+                        // Specular reflect
+                        const float dot = dx * hitNx + dz * hitNz;
+                        if (dot > 0.0f) { hitNx = -hitNx; hitNz = -hitNz; }
+                        const float ndot = dx * hitNx + dz * hitNz;
+                        dx = dx - 2.0f * ndot * hitNx;
+                        dz = dz - 2.0f * ndot * hitNz;
+                        ox = nx + hitNx * 1e-3f;
+                        oz = nz + hitNz * 1e-3f;
+                        distSoFar = d1;
+                    }
+                }
+            }
+        }
+
         void computeTransform(float w, float h)
         {
             const auto& p = owner_.params_;
@@ -593,9 +941,12 @@ private:
         juce::Rectangle<float> roomRect_;
         float scale_ = 1.0f;
         int dragMode_ = 0;
+        float rayPhase_ = 0.0f;
+        int dragVertex_ = -1;
     };
 
     SandboxUiParams params_{};
+    std::vector<juce::Point<float>> polyPts_{ {0.f, 0.f}, {1.f, 0.f}, {1.f, 1.f}, {0.f, 1.f} };
     int activePreset_ = 2;
 
     std::unique_ptr<BlueprintCanvas> canvas_;

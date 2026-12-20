@@ -26,6 +26,7 @@ class SandboxReverbView(
     context: Context,
     private val onParamsChanged: (FloatArray) -> Unit,
     private val onMaterialsChanged: (Int, Int, Int, Int) -> Unit,
+    private val onPolygonChanged: (FloatArray, FloatArray) -> Unit,
     private val onTriggerTest: (Int) -> Unit,
     private val onRequestMetrics: () -> FloatArray?
 ) : LinearLayout(context) {
@@ -63,6 +64,7 @@ class SandboxReverbView(
     private var micZ = 5.0f
     private var micY = 1.5f
     private var micYaw = 0.0f
+    private var srcYaw = 0.0f
     private var clutter = 0.20f
     private var wet = 0.55f
     private var dry = 0.85f
@@ -73,6 +75,10 @@ class SandboxReverbView(
     private var ceilMat = 2
     private var ceilShape = 0
     private var activePresetIdx = 2
+    // Free-form polygon vertices normalized (0..1) inside W x D
+    private val polyPts = mutableListOf(
+        Pair(0f, 0f), Pair(1f, 0f), Pair(1f, 1f), Pair(0f, 1f)
+    )
 
     private var metrics = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f)
 
@@ -303,6 +309,14 @@ class SandboxReverbView(
         pushAll()
     }
 
+    private fun pushPolygon() {
+        val xs = FloatArray(polyPts.size) { polyPts[it].first }
+        val zs = FloatArray(polyPts.size) { polyPts[it].second }
+        onPolygonChanged(xs, zs)
+        refreshMetrics()
+        blueprintCanvas.invalidate()
+    }
+
     fun applyRemoteParams(arr: FloatArray) {
         if (arr.size < 21) return
         roomW = arr[1].coerceIn(2.0f, 30.0f)
@@ -325,6 +339,18 @@ class SandboxReverbView(
         floorMat = arr[18].toInt().coerceIn(0, MAT_NAMES.size - 1)
         ceilMat = arr[19].toInt().coerceIn(0, MAT_NAMES.size - 1)
         ceilShape = arr[20].toInt().coerceIn(0, CEIL_NAMES.size - 1)
+        if (arr.size >= 54) {
+            val pc = arr[21].toInt()
+            if (pc in 3..16) {
+                polyPts.clear()
+                for (i in 0 until pc) {
+                    polyPts.add(Pair(arr[22 + i].coerceIn(0f, 1f), arr[38 + i].coerceIn(0f, 1f)))
+                }
+            }
+        }
+        if (arr.size >= 55) {
+            srcYaw = arr[54]
+        }
         wallBtn.text = "墙: ${MAT_NAMES[wallMat]}"
         floorBtn.text = "地: ${MAT_NAMES[floorMat]}"
         ceilBtn.text = "顶: ${MAT_NAMES[ceilMat]}"
@@ -405,7 +431,7 @@ class SandboxReverbView(
             srcX, srcZ, srcY, srcWidth,
             micX, micZ, micY, micYaw,
             clutter, wet, dry,
-            sourceMode.toFloat(), micMode.toFloat()
+            sourceMode.toFloat(), micMode.toFloat(), srcYaw
         )
         onParamsChanged(arr)
         refreshMetrics()
@@ -519,7 +545,49 @@ class SandboxReverbView(
 
         private val roomRect = RectF()
         private var scale = 1f
-        private var dragMode = 0 // 0=none, 1=src, 2=mic, 3=resizeCorner
+        private var dragMode = 0 // 0=none, 1=src, 2=mic, 3=resizeCorner, 4=vertex
+        private var dragVertexIdx = -1
+        private var lastTapMs = 0L
+        private var rayPhase = 0f
+        private val rayTailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val rayDotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val rayRipplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.4f
+        }
+        private val animTick = object : Runnable {
+            override fun run() {
+                if (isAttachedToWindow && visibility == View.VISIBLE) {
+                    rayPhase = (rayPhase + 0.015f) % 1.0f
+                    invalidate()
+                    postDelayed(this, 33L)
+                }
+            }
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            removeCallbacks(animTick)
+            post(animTick)
+        }
+
+        override fun onDetachedFromWindow() {
+            removeCallbacks(animTick)
+            super.onDetachedFromWindow()
+        }
+
+        override fun onVisibilityChanged(changedView: View, visibility: Int) {
+            super.onVisibilityChanged(changedView, visibility)
+            removeCallbacks(animTick)
+            if (visibility == View.VISIBLE && isAttachedToWindow) post(animTick)
+        }
+        private var lastTapX = 0f
+        private var lastTapY = 0f
+        private val roomPolyPath = Path()
+        private val vertexPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8") }
 
         private fun computeTransform(w: Float, h: Float) {
             val padL = w * 0.08f
@@ -564,7 +632,18 @@ class SandboxReverbView(
                 else -> "#211926" // carpet
             }
             roomFill.color = Color.parseColor(tint)
-            canvas.drawRect(roomRect, roomFill)
+            roomPolyPath.reset()
+            if (polyPts.size >= 3) {
+                polyPts.forEachIndexed { i, pt ->
+                    val px = roomRect.left + pt.first * roomRect.width()
+                    val pz = roomRect.top + pt.second * roomRect.height()
+                    if (i == 0) roomPolyPath.moveTo(px, pz) else roomPolyPath.lineTo(px, pz)
+                }
+                roomPolyPath.close()
+                canvas.drawPath(roomPolyPath, roomFill)
+            } else {
+                canvas.drawRect(roomRect, roomFill)
+            }
 
             // Subtle clutter dots inside room
             if (clutter > 0.05f) {
@@ -577,7 +656,16 @@ class SandboxReverbView(
                 }
             }
 
-            canvas.drawRect(roomRect, roomStroke)
+            if (polyPts.size >= 3) {
+                canvas.drawPath(roomPolyPath, roomStroke)
+                polyPts.forEach { pt ->
+                    val px = roomRect.left + pt.first * roomRect.width()
+                    val pz = roomRect.top + pt.second * roomRect.height()
+                    canvas.drawCircle(px, pz, 9f, vertexPaint)
+                }
+            } else {
+                canvas.drawRect(roomRect, roomStroke)
+            }
 
             // 1st-order reflection rays from emitter(s) to mic
             val mx = wx(micX)
@@ -613,6 +701,18 @@ class SandboxReverbView(
                         canvas.drawLine(hx, hz, mx, mz, rayPaint)
                     }
                 }
+                // Source directional emission fan + rotation handle
+                val sBaseAng = kotlin.math.atan2(kotlin.math.cos(srcYaw), kotlin.math.sin(srcYaw))
+                val sColRgb = if (tag == "R") 0xFB7185 else 0xF59E0B
+                drawSector(canvas, sx, sz, sBaseAng, Math.toRadians(52.0).toFloat(), 84f, sColRgb, 0.24f)
+                if (tag != "R") {
+                    val shx = sx + kotlin.math.cos(sBaseAng) * 84f
+                    val shz = sz + kotlin.math.sin(sBaseAng) * 84f
+                    rayDotPaint.color = Color.parseColor("#F59E0B")
+                    canvas.drawCircle(shx, shz, 11f, rayDotPaint)
+                    rayDotPaint.color = Color.parseColor("#0B0F14")
+                    canvas.drawCircle(shx, shz, 4.5f, rayDotPaint)
+                }
                 // Source pin
                 val p = if (tag == "R") srcRPaint else srcPaint
                 canvas.drawCircle(sx, sz, 18f, p)
@@ -621,6 +721,12 @@ class SandboxReverbView(
                 labelPaint.color = Color.parseColor("#0B0F14")
                 canvas.drawText(tag, sx, sz + 8f, labelPaint)
             }
+
+            // Real-time animated ray dots with fading tails bouncing off polygon walls
+            drawAnimatedRays(canvas, emitters)
+
+            // Mic pickup pattern sectors (accurate per micMode) + rotation handle
+            drawMicPattern(canvas, mx, mz, micYaw, micMode)
 
             // Mic pin
             canvas.drawCircle(mx, mz, 20f, micPaint)
@@ -636,7 +742,7 @@ class SandboxReverbView(
             tinyPaint.textAlign = Paint.Align.LEFT
             tinyPaint.color = Color.parseColor("#7DD3FC")
             canvas.drawText(
-                String.format(Locale.US, "2D 俯视蓝图  %.1fm × %.1fm  (拖动 S / M / 右下角缩放)", roomW, roomD),
+                String.format(Locale.US, "2D 蓝图 %.1f×%.1fm (双击墙加点 / 双击点删点 / 拖 S·M·角)", roomW, roomD),
                 18f, 32f, tinyPaint
             )
             tinyPaint.color = Color.parseColor("#94A3B8")
@@ -648,6 +754,208 @@ class SandboxReverbView(
 
             // Bottom-left mini Z cross-section profile
             drawCrossSection(canvas, 18f, h - 118f, min(220f, w * 0.36f), 98f)
+        }
+
+        private fun drawSector(
+            canvas: Canvas, cx: Float, cy: Float, centerAng: Float,
+            halfSpread: Float, radius: Float, rgb: Int, fillAlpha: Float
+        ) {
+            val path = Path()
+            path.moveTo(cx, cy)
+            val segs = 16
+            for (i in 0..segs) {
+                val a = centerAng - halfSpread + 2f * halfSpread * (i.toFloat() / segs)
+                path.lineTo(cx + kotlin.math.cos(a) * radius, cy + kotlin.math.sin(a) * radius)
+            }
+            path.close()
+            val fa = (fillAlpha * 255f).toInt().coerceIn(0, 255)
+            val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = (fa shl 24) or rgb
+                style = Paint.Style.FILL
+            }
+            val sa = (min(1f, fillAlpha * 2.8f) * 255f).toInt().coerceIn(0, 255)
+            val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = (sa shl 24) or rgb
+                style = Paint.Style.STROKE
+                strokeWidth = 2.4f
+            }
+            canvas.drawPath(path, fill)
+            canvas.drawPath(path, stroke)
+        }
+
+        private fun drawMicPattern(canvas: Canvas, mx: Float, mz: Float, yaw: Float, mode: Int) {
+            val fwd = kotlin.math.atan2(-kotlin.math.cos(yaw), -kotlin.math.sin(yaw))
+            val right = fwd + (Math.PI / 2.0).toFloat()
+            val colL = 0x22D3EE
+            val colR = 0x10B981
+            val colMid = 0x34D399
+            val R = 88f
+
+            when (mode) {
+                0 -> { // Binaural: dual side ear lobes (±90°)
+                    drawSector(canvas, mx, mz, fwd - (Math.PI / 2.0).toFloat(), Math.toRadians(52.0).toFloat(), R * 0.85f, colL, 0.22f)
+                    drawSector(canvas, mx, mz, fwd + (Math.PI / 2.0).toFloat(), Math.toRadians(52.0).toFloat(), R * 0.85f, colR, 0.22f)
+                }
+                1 -> { // ORTF: spaced cardioids angled ±55°
+                    val off = 14f
+                    drawSector(canvas, mx - kotlin.math.cos(right) * off, mz - kotlin.math.sin(right) * off, fwd - Math.toRadians(55.0).toFloat(), Math.toRadians(48.0).toFloat(), R * 0.92f, colL, 0.22f)
+                    drawSector(canvas, mx + kotlin.math.cos(right) * off, mz + kotlin.math.sin(right) * off, fwd + Math.toRadians(55.0).toFloat(), Math.toRadians(48.0).toFloat(), R * 0.92f, colR, 0.22f)
+                }
+                2 -> { // AB: spaced omni circles
+                    val off = 24f; val orad = 46f
+                    val fl = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = (0x2E shl 24) or colL; style = Paint.Style.FILL }
+                    val sl = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = (0xA8 shl 24) or colL; style = Paint.Style.STROKE; strokeWidth = 2.4f }
+                    val fr = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = (0x2E shl 24) or colR; style = Paint.Style.FILL }
+                    val sr = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = (0xA8 shl 24) or colR; style = Paint.Style.STROKE; strokeWidth = 2.4f }
+                    val lx = mx - kotlin.math.cos(right) * off; val lz = mz - kotlin.math.sin(right) * off
+                    val rx = mx + kotlin.math.cos(right) * off; val rz = mz + kotlin.math.sin(right) * off
+                    canvas.drawCircle(lx, lz, orad, fl); canvas.drawCircle(lx, lz, orad, sl)
+                    canvas.drawCircle(rx, rz, orad, fr); canvas.drawCircle(rx, rz, orad, sr)
+                }
+                3 -> { // XY: crossed coincident cardioids (±45°)
+                    drawSector(canvas, mx, mz, fwd - Math.toRadians(45.0).toFloat(), Math.toRadians(46.0).toFloat(), R, colL, 0.24f)
+                    drawSector(canvas, mx, mz, fwd + Math.toRadians(45.0).toFloat(), Math.toRadians(46.0).toFloat(), R, colR, 0.24f)
+                }
+                4 -> { // MS: forward cardioid Mid + side figure-8 lobes
+                    drawSector(canvas, mx, mz, fwd, Math.toRadians(52.0).toFloat(), R, colMid, 0.24f)
+                    drawSector(canvas, mx, mz, fwd - (Math.PI / 2.0).toFloat(), Math.toRadians(34.0).toFloat(), R * 0.78f, colL, 0.19f)
+                    drawSector(canvas, mx, mz, fwd + (Math.PI / 2.0).toFloat(), Math.toRadians(34.0).toFloat(), R * 0.78f, colR, 0.19f)
+                }
+                else -> { // Mono: single forward cardioid
+                    drawSector(canvas, mx, mz, fwd, Math.toRadians(58.0).toFloat(), R, colMid, 0.26f)
+                }
+            }
+
+            // Forward rotation handle dot
+            val hx = mx + kotlin.math.cos(fwd) * R
+            val hz = mz + kotlin.math.sin(fwd) * R
+            rayDotPaint.color = Color.parseColor("#34D399")
+            canvas.drawCircle(hx, hz, 11f, rayDotPaint)
+            rayDotPaint.color = Color.parseColor("#0B0F14")
+            canvas.drawCircle(hx, hz, 4.5f, rayDotPaint)
+        }
+
+        private fun drawAnimatedRays(canvas: Canvas, emitters: List<Triple<Float, Float, String>>) {
+            val nPoly = polyPts.size
+            if (nPoly < 3 || roomRect.width() < 20f || roomRect.height() < 20f) return
+            val W = roomW
+            val D = roomD
+            val numRays = if (emitters.size > 1) 10 else 16
+            val roomSpan = max(W, D)
+            val maxDist = (roomSpan * 2.35f).coerceIn(6f, 36f)
+            val tailLen = (roomSpan * 0.52f).coerceIn(1.4f, 6.5f)
+            val sHead = rayPhase * maxDist
+            val sTail = sHead - tailLen
+
+            for ((ex0, ez0, tag) in emitters) {
+                val dirColor = if (tag == "R") 0xFB7185 else 0xF59E0B
+                val refColor = 0x38BDF8
+
+                for (r in 0 until numRays) {
+                    val baseAim = kotlin.math.atan2(kotlin.math.cos(srcYaw), kotlin.math.sin(srcYaw))
+                    val spread = Math.toRadians(52.0).toFloat()
+                    val frac = if (numRays > 1) (r.toFloat() / (numRays - 1) - 0.5f) else 0f
+                    val angle = if (r % 5 == 0) baseAim + frac * (2.0 * Math.PI).toFloat()
+                                else baseAim + frac * spread * 2f
+                    var ox = ex0
+                    var oz = ez0
+                    var dx = kotlin.math.cos(angle)
+                    var dz = kotlin.math.sin(angle)
+                    var distSoFar = 0f
+
+                    var bounce = 0
+                    while (bounce < 3 && distSoFar < maxDist) {
+                        var bestT = 1e9f
+                        var hitNx = 0f
+                        var hitNz = 0f
+                        for (i in 0 until nPoly) {
+                            val j = (i + 1) % nPoly
+                            val ax = polyPts[i].first * W
+                            val az = polyPts[i].second * D
+                            val bx = polyPts[j].first * W
+                            val bz = polyPts[j].second * D
+                            val ex = bx - ax
+                            val ez = bz - az
+                            val denom = dx * ez - dz * ex
+                            if (kotlin.math.abs(denom) < 1e-5f) continue
+                            val qx = ax - ox
+                            val qz = az - oz
+                            val t = (qx * ez - qz * ex) / denom
+                            val u = (qx * dz - qz * dx) / denom
+                            if (t > 1e-3f && t < bestT && u >= 0f && u <= 1f) {
+                                bestT = t
+                                val elen = hypot(ex, ez)
+                                if (elen > 1e-5f) {
+                                    hitNx = -ez / elen
+                                    hitNz = ex / elen
+                                }
+                            }
+                        }
+                        if (bestT > 1e8f) break
+
+                        val nx = ox + dx * bestT
+                        val nz = oz + dz * bestT
+                        val d0 = distSoFar
+                        val d1 = distSoFar + bestT
+                        val baseRgb = if (bounce == 0) dirColor else refColor
+                        val bounceAtt = when (bounce) { 0 -> 1.0f; 1 -> 0.78f; else -> 0.52f }
+
+                        // Expanding ripple ring when ray hits a wall
+                        if (bounce < 2 && sHead >= d1 && sHead <= d1 + tailLen * 0.45f) {
+                            val k = (sHead - d1) / (tailLen * 0.45f)
+                            val rad = 5f + k * 16f
+                            val a = ((1f - k) * 0.65f * 255f).toInt().coerceIn(0, 255)
+                            rayRipplePaint.color = (a shl 24) or refColor
+                            canvas.drawCircle(wx(nx), wz(nz), rad, rayRipplePaint)
+                        }
+
+                        // Fading tail segments along this wall-to-wall path
+                        val ov0 = max(d0, sTail)
+                        val ov1 = min(d1, sHead)
+                        if (ov1 > ov0 && bestT > 1e-4f) {
+                            val steps = 6
+                            for (st in 0 until steps) {
+                                val sa = ov0 + (ov1 - ov0) * (st.toFloat() / steps)
+                                val sb = ov0 + (ov1 - ov0) * ((st + 1).toFloat() / steps)
+                                val fa = (sa - d0) / bestT
+                                val fb = (sb - d0) / bestT
+                                val life = ((sb - sTail) / tailLen).coerceIn(0f, 1f)
+                                val a = (life * life * bounceAtt * 0.88f * 255f).toInt().coerceIn(0, 255)
+                                rayTailPaint.color = (a shl 24) or baseRgb
+                                rayTailPaint.strokeWidth = 2.0f + life * 3.4f
+                                canvas.drawLine(
+                                    wx(ox + (nx - ox) * fa), wz(oz + (nz - oz) * fa),
+                                    wx(ox + (nx - ox) * fb), wz(oz + (nz - oz) * fb),
+                                    rayTailPaint
+                                )
+                            }
+                        }
+
+                        // Glowing dot head
+                        if (sHead >= d0 && sHead <= d1 && bestT > 1e-4f) {
+                            val fh = (sHead - d0) / bestT
+                            val hx = wx(ox + (nx - ox) * fh)
+                            val hz = wz(oz + (nz - oz) * fh)
+                            val ha = (0.34f * bounceAtt * 255f).toInt().coerceIn(0, 255)
+                            rayDotPaint.color = (ha shl 24) or baseRgb
+                            canvas.drawCircle(hx, hz, 11f, rayDotPaint)
+                            val wa = (0.94f * bounceAtt * 255f).toInt().coerceIn(0, 255)
+                            rayDotPaint.color = (wa shl 24) or 0xFFFFFF
+                            canvas.drawCircle(hx, hz, 4.5f, rayDotPaint)
+                        }
+
+                        // Specular reflection
+                        if (dx * hitNx + dz * hitNz > 0f) { hitNx = -hitNx; hitNz = -hitNz }
+                        val ndot = dx * hitNx + dz * hitNz
+                        dx -= 2f * ndot * hitNx
+                        dz -= 2f * ndot * hitNz
+                        ox = nx + hitNx * 1e-3f
+                        oz = nz + hitNz * 1e-3f
+                        distSoFar = d1
+                        bounce++
+                    }
+                }
+            }
         }
 
         private fun drawCrossSection(canvas: Canvas, x: Float, y: Float, pw: Float, ph: Float) {
@@ -724,13 +1032,73 @@ class SandboxReverbView(
             val ty = event.y
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    val now = System.currentTimeMillis()
+                    val isDoubleTap = (now - lastTapMs < 320L) && (hypot(tx - lastTapX, ty - lastTapY) < 60f)
+                    lastTapMs = now
+                    lastTapX = tx
+                    lastTapY = ty
+
+                    // Double-tap on a vertex deletes it (keep minimum triangle)
+                    if (isDoubleTap && polyPts.size > 3) {
+                        for (i in polyPts.indices) {
+                            val px = roomRect.left + polyPts[i].first * roomRect.width()
+                            val pz = roomRect.top + polyPts[i].second * roomRect.height()
+                            if (hypot(tx - px, ty - pz) < 38f) {
+                                polyPts.removeAt(i)
+                                pushPolygon()
+                                return true
+                            }
+                        }
+                    }
+
+                    // Double-tap near any wall inserts a new vertex
+                    if (isDoubleTap && polyPts.size < 16 && roomRect.width() > 20f && roomRect.height() > 20f) {
+                        val nx = ((tx - roomRect.left) / roomRect.width()).coerceIn(0f, 1f)
+                        val nz = ((ty - roomRect.top) / roomRect.height()).coerceIn(0f, 1f)
+                        var bestEdge = -1
+                        var bestDist = 0.14f
+                        for (i in polyPts.indices) {
+                            val a = polyPts[i]
+                            val b = polyPts[(i + 1) % polyPts.size]
+                            val abx = b.first - a.first; val abz = b.second - a.second
+                            val len2 = abx * abx + abz * abz
+                            val t = if (len2 > 1e-5f) (((nx - a.first) * abx + (nz - a.second) * abz) / len2).coerceIn(0f, 1f) else 0f
+                            val d = hypot(nx - (a.first + abx * t), nz - (a.second + abz * t))
+                            if (d < bestDist) { bestDist = d; bestEdge = i }
+                        }
+                        if (bestEdge >= 0) {
+                            polyPts.add(bestEdge + 1, Pair(nx, nz))
+                            pushPolygon()
+                            return true
+                        }
+                    }
+
+                    val sBaseX = if (sourceMode == 1) (srcX - srcWidth * 0.5f).coerceIn(0.2f, roomW - 0.2f) else srcX
+                    val srcAng = kotlin.math.atan2(kotlin.math.cos(srcYaw), kotlin.math.sin(srcYaw))
+                    val sHx = wx(sBaseX) + kotlin.math.cos(srcAng) * 84f
+                    val sHz = wz(srcZ) + kotlin.math.sin(srcAng) * 84f
+                    val micAng = kotlin.math.atan2(-kotlin.math.cos(micYaw), -kotlin.math.sin(micYaw))
+                    val mHx = wx(micX) + kotlin.math.cos(micAng) * 88f
+                    val mHz = wz(micZ) + kotlin.math.sin(micAng) * 88f
+
+                    val dSrcHandle = hypot(tx - sHx, ty - sHz)
+                    val dMicHandle = hypot(tx - mHx, ty - mHz)
                     val dCorner = hypot(tx - roomRect.right, ty - roomRect.bottom)
                     val dSrc = hypot(tx - wx(srcX), ty - wz(srcZ))
                     val dMic = hypot(tx - wx(micX), ty - wz(micZ))
+                    var hitVert = -1
+                    for (i in polyPts.indices) {
+                        val px = roomRect.left + polyPts[i].first * roomRect.width()
+                        val pz = roomRect.top + polyPts[i].second * roomRect.height()
+                        if (hypot(tx - px, ty - pz) < 34f) { hitVert = i; break }
+                    }
                     dragMode = when {
+                        dSrcHandle < 38f -> 5
+                        dMicHandle < 38f -> 6
                         dCorner < 44f -> 3
                         dSrc < 48f -> 1
                         dMic < 48f -> 2
+                        hitVert >= 0 -> { dragVertexIdx = hitVert; 4 }
                         else -> 0
                     }
                     if (dragMode != 0) parent?.requestDisallowInterceptTouchEvent(true)
@@ -746,15 +1114,32 @@ class SandboxReverbView(
                         micZ = ((ty - roomRect.top) / scale).coerceIn(0.3f, roomD - 0.3f)
                         pushAll()
                     } else if (dragMode == 3) {
+                        // Proportional scaling keeps S & M visually anchored in the room!
+                        val oldW = roomW.coerceAtLeast(0.5f)
+                        val oldD = roomD.coerceAtLeast(0.5f)
                         val nw = ((tx - roomRect.left) / scale).coerceIn(2.0f, 30.0f)
                         val nd = ((ty - roomRect.top) / scale).coerceIn(2.0f, 30.0f)
+                        val sxRatio = nw / oldW
+                        val szRatio = nd / oldD
                         roomW = nw
                         roomD = nd
-                        srcX = srcX.coerceIn(0.3f, roomW - 0.3f)
-                        srcZ = srcZ.coerceIn(0.3f, roomD - 0.3f)
-                        micX = micX.coerceIn(0.3f, roomW - 0.3f)
-                        micZ = micZ.coerceIn(0.3f, roomD - 0.3f)
+                        srcX = (srcX * sxRatio).coerceIn(0.3f, roomW - 0.3f)
+                        srcZ = (srcZ * szRatio).coerceIn(0.3f, roomD - 0.3f)
+                        micX = (micX * sxRatio).coerceIn(0.3f, roomW - 0.3f)
+                        micZ = (micZ * szRatio).coerceIn(0.3f, roomD - 0.3f)
                         pushAll()
+                    } else if (dragMode == 5) {
+                        val sBaseX = if (sourceMode == 1) (srcX - srcWidth * 0.5f).coerceIn(0.2f, roomW - 0.2f) else srcX
+                        srcYaw = kotlin.math.atan2(tx - wx(sBaseX), ty - wz(srcZ))
+                        pushAll()
+                    } else if (dragMode == 6) {
+                        micYaw = kotlin.math.atan2(-(tx - wx(micX)), -(ty - wz(micZ)))
+                        pushAll()
+                    } else if (dragMode == 4 && dragVertexIdx in polyPts.indices) {
+                        val nx = ((tx - roomRect.left) / roomRect.width()).coerceIn(0f, 1f)
+                        val nz = ((ty - roomRect.top) / roomRect.height()).coerceIn(0f, 1f)
+                        polyPts[dragVertexIdx] = Pair(nx, nz)
+                        pushPolygon()
                     }
                     return dragMode != 0
                 }

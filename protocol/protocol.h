@@ -145,6 +145,10 @@ struct SandboxParamsPayload {
     uint8_t  ceil_shape;  // 0=Flat, 1=Gable, 2=Slope, 3=Vault
     uint8_t  enabled;     // 1=active on phone, 0=unload/bypass
     uint8_t  reserved;
+    uint8_t  poly_count;  // 3..16 (0 = default 4-corner rect)
+    float    poly_x[16];  // normalized 0..1 inside width
+    float    poly_z[16];  // normalized 0..1 inside depth
+    float    src_yaw;     // radians, 0 = pointing toward +Z (downward toward mic)
 };
 #pragma pack(pop)
 

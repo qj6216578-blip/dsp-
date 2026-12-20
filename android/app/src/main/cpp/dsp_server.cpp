@@ -668,10 +668,17 @@ void handleMuxConnection(int fd) {
             remotejsfx::SandboxReverbEngine::Params rp;
             rp.width = sp.width; rp.depth = sp.depth; rp.height = sp.height;
             rp.srcX = sp.src_x; rp.srcZ = sp.src_z; rp.srcY = sp.src_y; rp.srcWidth = sp.src_width;
-            rp.micX = sp.mic_x; rp.micZ = sp.mic_z; rp.micY = sp.mic_y; rp.micYaw = sp.mic_yaw;
+            rp.micX = sp.mic_x; rp.micZ = sp.mic_z; rp.micY = sp.mic_y; rp.micYaw = sp.mic_yaw; rp.srcYaw = sp.src_yaw;
             rp.clutter = sp.clutter; rp.wet = sp.wet; rp.dry = sp.dry;
             rp.sourceMode = sp.source_mode; rp.micMode = sp.mic_mode;
             rp.wallMat = sp.wall_mat; rp.floorMat = sp.floor_mat; rp.ceilMat = sp.ceil_mat; rp.ceilShape = sp.ceil_shape;
+            if (sp.poly_count >= 3 && sp.poly_count <= remotejsfx::SandboxReverbEngine::kMaxPolyVerts) {
+                rp.polyCount = static_cast<int>(sp.poly_count);
+                for (int i = 0; i < rp.polyCount; ++i) {
+                    rp.polyX[i] = std::clamp(sp.poly_x[i], 0.0f, 1.0f);
+                    rp.polyZ[i] = std::clamp(sp.poly_z[i], 0.0f, 1.0f);
+                }
+            }
             {
                 std::lock_guard<std::mutex> lk(gSandboxMapMutex);
                 auto& eng = getOrCreateSandboxLocked(hdr.instance_id);
@@ -988,10 +995,11 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxSetParams(JNIEnv* env, jobject, jflo
     if (!params) return;
     const jsize n = env->GetArrayLength(params);
     if (n < 16) return;
-    float tmp[16];
-    env->GetFloatArrayRegion(params, 0, 16, tmp);
+    const int count = std::min(static_cast<int>(n), 17);
+    float tmp[17]{};
+    env->GetFloatArrayRegion(params, 0, count, tmp);
     std::lock_guard<std::mutex> lk(gSandboxMapMutex);
-    getOrCreateSandboxLocked(0).setGeometryAndMix(tmp, 16);
+    getOrCreateSandboxLocked(0).setGeometryAndMix(tmp, count);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -999,6 +1007,22 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxSetMaterials(
     JNIEnv*, jobject, jint wallMat, jint floorMat, jint ceilMat, jint ceilShape) {
     std::lock_guard<std::mutex> lk(gSandboxMapMutex);
     getOrCreateSandboxLocked(0).setMaterials(wallMat, floorMat, ceilMat, ceilShape);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetPolygon(
+    JNIEnv* env, jobject, jfloatArray xs, jfloatArray zs) {
+    if (!xs || !zs) return;
+    const jsize nx = env->GetArrayLength(xs);
+    const jsize nz = env->GetArrayLength(zs);
+    const int n = std::min({ static_cast<int>(nx), static_cast<int>(nz), remotejsfx::SandboxReverbEngine::kMaxPolyVerts });
+    if (n < 3) return;
+    float tmpX[remotejsfx::SandboxReverbEngine::kMaxPolyVerts]{};
+    float tmpZ[remotejsfx::SandboxReverbEngine::kMaxPolyVerts]{};
+    env->GetFloatArrayRegion(xs, 0, n, tmpX);
+    env->GetFloatArrayRegion(zs, 0, n, tmpZ);
+    std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+    getOrCreateSandboxLocked(0).setPolygon(tmpX, tmpZ, n);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1066,17 +1090,25 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxPollRemoteParams(JNIEnv* env, jobjec
         std::lock_guard<std::mutex> rl(gRemoteSandboxMutex);
         sp = gRemoteSandboxParams;
     }
-    float out[21] = {
-        static_cast<float>(curSeq),
-        sp.width, sp.depth, sp.height,
-        sp.src_x, sp.src_z, sp.src_y, sp.src_width,
-        sp.mic_x, sp.mic_z, sp.mic_y, sp.mic_yaw,
-        sp.clutter, sp.wet, sp.dry,
-        static_cast<float>(sp.source_mode), static_cast<float>(sp.mic_mode),
-        static_cast<float>(sp.wall_mat), static_cast<float>(sp.floor_mat),
-        static_cast<float>(sp.ceil_mat), static_cast<float>(sp.ceil_shape)
-    };
-    jfloatArray arr = env->NewFloatArray(21);
-    env->SetFloatArrayRegion(arr, 0, 21, out);
+    float out[55]{};
+    out[0]  = static_cast<float>(curSeq);
+    out[1]  = sp.width;  out[2]  = sp.depth;  out[3]  = sp.height;
+    out[4]  = sp.src_x;  out[5]  = sp.src_z;  out[6]  = sp.src_y;  out[7]  = sp.src_width;
+    out[8]  = sp.mic_x;  out[9]  = sp.mic_z;  out[10] = sp.mic_y;  out[11] = sp.mic_yaw;
+    out[12] = sp.clutter; out[13] = sp.wet;   out[14] = sp.dry;
+    out[15] = static_cast<float>(sp.source_mode);
+    out[16] = static_cast<float>(sp.mic_mode);
+    out[17] = static_cast<float>(sp.wall_mat);
+    out[18] = static_cast<float>(sp.floor_mat);
+    out[19] = static_cast<float>(sp.ceil_mat);
+    out[20] = static_cast<float>(sp.ceil_shape);
+    out[21] = static_cast<float>(sp.poly_count);
+    for (int i = 0; i < 16; ++i) {
+        out[22 + i] = sp.poly_x[i];
+        out[38 + i] = sp.poly_z[i];
+    }
+    out[54] = sp.src_yaw;
+    jfloatArray arr = env->NewFloatArray(55);
+    env->SetFloatArrayRegion(arr, 0, 55, out);
     return arr;
 }

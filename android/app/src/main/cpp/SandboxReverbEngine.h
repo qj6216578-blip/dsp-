@@ -9,17 +9,20 @@
 
 namespace remotejsfx {
 
-// Standalone 2.5D Indoor Acoustic Sandbox Reverb Engine (Phase 1)
+// Standalone 2.5D Indoor Acoustic Sandbox Reverb Engine (Phase 3 — Polygon Physics + Warm Silky Tank)
 // - Pure C++17, zero external dependencies, 0% CPU when disabled.
-// - Hybrid physics: Image Source Method (order 0-2) + 8-ch Householder FDN.
-// - Supports Mono & Stereo L/R dual emitter sources, 6 mic formats (incl. Binaural HRTF),
-//   6 wall/floor/ceiling materials, 4 ceiling shapes, and built-in test exciters.
+// - True polygon wall-edge mirror Image Source Method (up to 16 vertices) + floor/ceiling ER.
+// - Exact shoelace area & perimeter Eyring RT60 + mean free path (4V/S).
+// - 6-stage cascaded stereo Allpass Diffusers + LFO-modulated 8-ch Householder FDN
+//   + linear interpolation + warm wet air roll-off filter for silky, non-metallic tails.
 class SandboxReverbEngine {
 public:
     static constexpr double kPi = 3.14159265358979323846;
     static constexpr float  kSpeedOfSound = 343.0f;
     static constexpr int    kMaxMaterials = 6;
     static constexpr int    kFdnChannels = 8;
+    static constexpr int    kDiffStages = 6;
+    static constexpr int    kMaxPolyVerts = 16;
     static constexpr int    kMaxDelaySamples = 65536; // ~1.36s @ 48kHz
 
     struct MaterialSpec {
@@ -44,26 +47,31 @@ public:
     }
 
     struct Params {
-        float width = 5.5f;      // X (meters)
-        float depth = 7.0f;      // Z (meters)
-        float height = 3.0f;     // Y (meters)
+        float width = 5.5f;
+        float depth = 7.0f;
+        float height = 3.0f;
         float srcX = 2.75f;
         float srcZ = 2.0f;
         float srcY = 1.4f;
-        float srcWidth = 1.2f;   // Stereo L/R emitter spacing (m)
+        float srcWidth = 1.2f;
         float micX = 2.75f;
         float micZ = 5.0f;
         float micY = 1.5f;
-        float micYaw = 0.0f;     // radians (0 = facing -Z toward front wall)
-        float clutter = 0.20f;   // 0..1 furniture/diffusion
-        float wet = 0.55f;       // 0..1
-        float dry = 0.85f;       // 0..1
+        float micYaw = 0.0f;
+        float srcYaw = 0.0f; // 0 = facing +Z (toward mic)
+        float clutter = 0.20f;
+        float wet = 0.55f;
+        float dry = 0.85f;
         int   sourceMode = 0;    // 0=Mono, 1=Stereo L/R
         int   micMode = 0;       // 0=Binaural, 1=ORTF, 2=AB, 3=XY, 4=MS, 5=Mono
         int   wallMat = 2;
         int   floorMat = 3;
         int   ceilMat = 2;
         int   ceilShape = 0;     // 0=Flat, 1=Gable, 2=Slope, 3=Vault
+        // Normalized polygon vertices (0..1 inside width x depth)
+        int   polyCount = 4;
+        float polyX[kMaxPolyVerts] = { 0.f, 1.f, 1.f, 0.f };
+        float polyZ[kMaxPolyVerts] = { 0.f, 0.f, 1.f, 1.f };
     };
 
     struct Metrics {
@@ -82,7 +90,9 @@ public:
     {
         for (int c = 0; c < kFdnChannels; ++c) {
             fdnBuf_[c].assign(kFdnMaxLine, 0.0f);
+            lfoPhase_[c] = static_cast<double>(c) * (2.0 * kPi / kFdnChannels);
         }
+        initDiffusersLocked();
         rebuildAcousticsLocked();
     }
 
@@ -90,6 +100,7 @@ public:
         if (sr < 8000.0f || sr > 192000.0f) return;
         std::lock_guard<std::mutex> lk(mutex_);
         sampleRate_ = sr;
+        initDiffusersLocked();
         rebuildAcousticsLocked();
     }
 
@@ -112,6 +123,18 @@ public:
         rebuildAcousticsLocked();
     }
 
+    void setPolygon(const float* xs, const float* zs, int count) {
+        if (!xs || !zs || count < 3) return;
+        std::lock_guard<std::mutex> lk(mutex_);
+        const int n = std::clamp(count, 3, kMaxPolyVerts);
+        params_.polyCount = n;
+        for (int i = 0; i < n; ++i) {
+            params_.polyX[i] = std::clamp(xs[i], 0.0f, 1.0f);
+            params_.polyZ[i] = std::clamp(zs[i], 0.0f, 1.0f);
+        }
+        rebuildAcousticsLocked();
+    }
+
     void setGeometryAndMix(const float* arr, int len) {
         if (!arr || len < 16) return;
         std::lock_guard<std::mutex> lk(mutex_);
@@ -131,6 +154,7 @@ public:
         params_.dry        = arr[13];
         params_.sourceMode = static_cast<int>(arr[14] + 0.5f);
         params_.micMode    = static_cast<int>(arr[15] + 0.5f);
+        if (len >= 17) params_.srcYaw = arr[16];
         clampParamsLocked();
         rebuildAcousticsLocked();
     }
@@ -162,8 +186,6 @@ public:
         return metrics_;
     }
 
-    // Renders interleaved stereo float32 frames using the internal test exciter
-    // (for standalone phone auditioning without PC connection).
     int renderAuditionInterleaved(float* outStereo, int numFrames) {
         if (!outStereo || numFrames <= 0) return 0;
         if (!enabled_.load(std::memory_order_acquire)) {
@@ -176,7 +198,6 @@ public:
             if (exciterActive_) {
                 float e = nextExciterSampleLocked();
                 if (params_.sourceMode == 1) {
-                    // Slight L/R transient offset for stereo source audition
                     dryL = e;
                     dryR = e * 0.92f;
                 } else {
@@ -192,7 +213,6 @@ public:
         return numFrames * 2;
     }
 
-    // Processes external stereo input (for future PC VST3 Send/Return mode).
     void processStereo(const float* inL, const float* inR, float* outL, float* outR, int numFrames) {
         if (!outL || !outR || numFrames <= 0) return;
         if (!enabled_.load(std::memory_order_acquire)) {
@@ -212,22 +232,59 @@ public:
     }
 
 private:
-    static constexpr int kFdnMaxLine = 8192;
+    static constexpr int kFdnMaxLine = 16384;
+
+    struct Allpass {
+        std::vector<float> buf;
+        int idx = 0;
+        float g = 0.60f;
+        void init(int len, float gain) {
+            len = std::max(8, len);
+            buf.assign(len, 0.0f);
+            idx = 0;
+            g = gain;
+        }
+        void clear() {
+            std::fill(buf.begin(), buf.end(), 0.0f);
+            idx = 0;
+        }
+        inline float process(float x) {
+            const float d = buf[idx];
+            const float y = -g * x + d;
+            buf[idx] = x + g * y;
+            if (++idx >= static_cast<int>(buf.size())) idx = 0;
+            return y;
+        }
+    };
 
     struct ErTap {
         int   delayL = 0;
         int   delayR = 0;
         float gainL = 0.0f;
         float gainR = 0.0f;
-        float dampCoeff = 0.0f;   // 1-pole LPF coeff (0=bright, 0.9=dark)
-        float shadowL = 0.0f;     // Binaural contralateral head-shadow L
-        float shadowR = 0.0f;     // Binaural contralateral head-shadow R
+        float dampCoeff = 0.0f;
+        float shadowL = 0.0f;
+        float shadowR = 0.0f;
         float lpfStateL = 0.0f;
         float lpfStateR = 0.0f;
         float shStateL = 0.0f;
         float shStateR = 0.0f;
         bool  fromRightSrc = false;
     };
+
+    void initDiffusersLocked() {
+        // 6-stage mutually prime lengths (velvet bloom even for sharp hand-claps!)
+        static constexpr int kDiffLensL[kDiffStages] = { 113, 179, 263, 389, 541, 727 };
+        static constexpr int kDiffLensR[kDiffStages] = { 127, 193, 277, 409, 563, 751 };
+        for (int s = 0; s < kDiffStages; ++s) {
+            diffL_[s].init(scaleLen(kDiffLensL[s]), 0.64f - s * 0.025f);
+            diffR_[s].init(scaleLen(kDiffLensR[s]), 0.64f - s * 0.025f);
+        }
+    }
+
+    int scaleLen(int base48k) const {
+        return std::max(8, static_cast<int>(std::round(base48k * (sampleRate_ / 48000.0f))));
+    }
 
     static inline float softClip(float x) {
         if (!std::isfinite(x)) return 0.0f;
@@ -248,23 +305,19 @@ private:
         float out = 0.0f;
 
         if (exciterType_ == 0) {
-            // Clap: crisp multi-tap burst
             float env = std::exp(-t * 6.5f);
             float micro = (t < 0.16f || (t > 0.20f && t < 0.34f)) ? 1.0f : 0.72f;
             float bp = w - 0.65f * exciterPrev_;
             exciterPrev_ = w;
             out = bp * env * micro * 0.85f;
         } else if (exciterType_ == 1) {
-            // Impulse
             float env = std::sin(t * static_cast<float>(kPi));
             out = (exciterPos_ < 3 ? 0.95f : 0.0f) + env * 0.2f * w;
         } else if (exciterType_ == 2) {
-            // Noise burst (pink-ish)
             float env = (t < 0.08f) ? (t / 0.08f) : std::exp(-(t - 0.08f) * 5.0f);
             exciterLp_ = exciterLp_ * 0.72f + w * 0.28f;
             out = exciterLp_ * env * 1.15f;
         } else {
-            // Drum hit (pitched body + snap)
             float sec = static_cast<float>(exciterPos_) / sampleRate_;
             float freq = 140.0f * std::exp(-sec * 18.0f) + 52.0f;
             exciterPhase_ += 2.0f * static_cast<float>(kPi) * freq / sampleRate_;
@@ -299,23 +352,34 @@ private:
         params_.dry     = std::clamp(params_.dry, 0.0f, 1.0f);
         params_.sourceMode = std::clamp(params_.sourceMode, 0, 1);
         params_.micMode    = std::clamp(params_.micMode, 0, 5);
+        params_.polyCount  = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
+        for (int i = 0; i < params_.polyCount; ++i) {
+            params_.polyX[i] = std::clamp(params_.polyX[i], 0.0f, 1.0f);
+            params_.polyZ[i] = std::clamp(params_.polyZ[i], 0.0f, 1.0f);
+        }
     }
 
     void clearBuffersLocked() {
         std::fill(erBufL_.begin(), erBufL_.end(), 0.0f);
         std::fill(erBufR_.begin(), erBufR_.end(), 0.0f);
         erWriteIdx_ = 0;
+        for (int s = 0; s < kDiffStages; ++s) {
+            diffL_[s].clear();
+            diffR_[s].clear();
+        }
         for (int c = 0; c < kFdnChannels; ++c) {
             std::fill(fdnBuf_[c].begin(), fdnBuf_[c].end(), 0.0f);
             fdnWriteIdx_[c] = 0;
             fdnLpState_[c] = 0.0;
+            fdnHpState_[c] = 0.0;
         }
+        wetToneL_ = 0.0f;
+        wetToneR_ = 0.0f;
         exciterActive_ = false;
     }
 
     void computeEarResponseLocked(float dx, float dz, float dist, float& delayL, float& delayR,
                                   float& gainL, float& gainR, float& shadowL, float& shadowR) const {
-        // Transform direction into mic-local frame (micYaw=0 faces -Z)
         const float fx = -std::sin(params_.micYaw);
         const float fz = -std::cos(params_.micYaw);
         const float rx = std::cos(params_.micYaw);
@@ -325,22 +389,18 @@ private:
         const float ux = dx * invD;
         const float uz = dz * invD;
 
-        const float localFwd   = ux * fx + uz * fz; // +1 ahead
-        const float localRight = ux * rx + uz * rz; // +1 right ear
+        const float localFwd   = ux * fx + uz * fz;
+        const float localRight = ux * rx + uz * rz;
 
-        // Base distance attenuation (clamped so pin-on-pin doesn't blow up)
         const float baseAtt = 1.0f / std::max(0.8f, dist);
         const float baseDelay = dist / kSpeedOfSound * sampleRate_;
 
-        delayL = baseDelay;
-        delayR = baseDelay;
-        gainL = baseAtt;
-        gainR = baseAtt;
-        shadowL = 0.0f;
-        shadowR = 0.0f;
+        delayL = baseDelay; delayR = baseDelay;
+        gainL = baseAtt;    gainR = baseAtt;
+        shadowL = 0.0f;     shadowR = 0.0f;
 
         switch (params_.micMode) {
-            case 0: { // Binaural (HRTF approximation: 18cm ITD + contralateral HF head-shadow)
+            case 0: {
                 const float itdSamples = (0.09f / kSpeedOfSound) * sampleRate_ * (localRight + std::sin(localRight * 1.15f) * 0.55f);
                 delayL = std::max(1.0f, baseDelay + itdSamples);
                 delayR = std::max(1.0f, baseDelay - itdSamples);
@@ -351,98 +411,130 @@ private:
                 shadowR = std::clamp(-localRight * 0.62f, 0.0f, 0.72f);
                 break;
             }
-            case 1: { // ORTF (17cm, ±55° cardioids)
+            case 1: {
                 const float itd = (0.085f / kSpeedOfSound) * sampleRate_ * localRight;
                 delayL = std::max(1.0f, baseDelay + itd);
                 delayR = std::max(1.0f, baseDelay - itd);
                 const float cL = std::cos(55.0f * static_cast<float>(kPi) / 180.0f);
                 const float sL = std::sin(55.0f * static_cast<float>(kPi) / 180.0f);
-                const float dotL = localFwd * cL - localRight * sL;
-                const float dotR = localFwd * cL + localRight * sL;
-                gainL = baseAtt * (0.5f + 0.5f * dotL);
-                gainR = baseAtt * (0.5f + 0.5f * dotR);
+                gainL = baseAtt * (0.5f + 0.5f * (localFwd * cL - localRight * sL));
+                gainR = baseAtt * (0.5f + 0.5f * (localFwd * cL + localRight * sL));
                 break;
             }
-            case 2: { // AB (40cm spaced omnis)
+            case 2: {
                 const float itd = (0.20f / kSpeedOfSound) * sampleRate_ * localRight;
                 delayL = std::max(1.0f, baseDelay + itd);
                 delayR = std::max(1.0f, baseDelay - itd);
                 break;
             }
-            case 3: { // XY (coincident ±45° cardioids)
+            case 3: {
                 const float invS = 0.70710678f;
-                const float dotL = (localFwd - localRight) * invS;
-                const float dotR = (localFwd + localRight) * invS;
-                gainL = baseAtt * (0.5f + 0.5f * dotL);
-                gainR = baseAtt * (0.5f + 0.5f * dotR);
+                gainL = baseAtt * (0.5f + 0.5f * ((localFwd - localRight) * invS));
+                gainR = baseAtt * (0.5f + 0.5f * ((localFwd + localRight) * invS));
                 break;
             }
-            case 4: { // MS (Mid cardioid + Side fig-8 decoded to L/R)
+            case 4: {
                 const float mid = 0.5f + 0.5f * localFwd;
                 const float side = localRight * 0.75f;
                 gainL = baseAtt * std::clamp(mid - side, 0.0f, 1.5f);
                 gainR = baseAtt * std::clamp(mid + side, 0.0f, 1.5f);
                 break;
             }
-            default: { // Mono omni
-                gainL = baseAtt;
-                gainR = baseAtt;
+            default:
                 break;
-            }
         }
     }
 
-    void addImageReflectionsLocked(float sx, float sy, float sz, bool fromRight,
-                                   float wallReflLow, float wallReflHigh,
-                                   float floorReflLow, float floorReflHigh,
-                                   float ceilReflLow, float ceilReflHigh) {
+    float sourceDirGainLocked(float toX, float toZ) const {
+        const float dx = toX - params_.srcX;
+        const float dz = toZ - params_.srcZ;
+        const float d = std::hypot(dx, dz);
+        if (d < 1e-4f) return 1.0f;
+        const float fx = std::sin(params_.srcYaw);
+        const float fz = std::cos(params_.srcYaw);
+        const float dot = std::clamp((dx * fx + dz * fz) / d, -1.0f, 1.0f);
+        // Gentle directional pattern (bright on-axis, warmer/softer behind)
+        return 0.55f + 0.45f * dot;
+    }
+
+    void pushErTapLocked(float imgX, float imgY, float imgZ, float rLow, float rHigh,
+                         float scatterAtt, float gainScale, bool fromRight) {
+        const float dx = imgX - params_.micX;
+        const float dy = imgY - params_.micY;
+        const float dz = imgZ - params_.micZ;
+        const float dist = std::sqrt(dx*dx + dy*dy + dz*dz);
+        float dL, dR, gL, gR, shL, shR;
+        computeEarResponseLocked(dx, dz, dist, dL, dR, gL, gR, shL, shR);
+
+        ErTap tap;
+        tap.delayL = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
+        tap.delayR = std::clamp(static_cast<int>(dR + 0.5f), 1, kMaxDelaySamples - 2);
+        const float energy = rLow * scatterAtt;
+        tap.gainL = gL * energy * gainScale;
+        tap.gainR = gR * energy * gainScale;
+        // Warm silky HF damping on early reflections
+        const float ratio = (rLow > 0.01f) ? std::clamp(rHigh / rLow, 0.1f, 1.0f) : 0.5f;
+        tap.dampCoeff = std::clamp((1.0f - ratio) * 0.72f + 0.30f + params_.clutter * 0.15f, 0.28f, 0.92f);
+        tap.shadowL = shL;
+        tap.shadowR = shR;
+        tap.fromRightSrc = fromRight;
+        erTaps_.push_back(tap);
+    }
+
+    void addPolygonReflectionsLocked(float sx, float sy, float sz, bool fromRight,
+                                     float wallReflLow, float wallReflHigh,
+                                     float floorReflLow, float floorReflHigh,
+                                     float ceilReflLow, float ceilReflHigh) {
+        const int n = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
         const float W = params_.width;
         const float D = params_.depth;
         const float H = params_.height;
-        const float mx = params_.micX;
-        const float my = params_.micY;
-        const float mz = params_.micZ;
-
-        // 1st-order image sources (6 walls) + select 2nd-order horizontal images (4 corners)
-        struct Img { float x, y, z; float rLow; float rHigh; };
-        const float ceilShapeFactor = (params_.ceilShape == 0) ? 1.0f : (params_.ceilShape == 3 ? 1.06f : 0.92f);
-        const Img imgs[] = {
-            { -sx,          sy,     sz,         wallReflLow,  wallReflHigh },
-            { 2.0f*W - sx,  sy,     sz,         wallReflLow,  wallReflHigh },
-            { sx,           sy,    -sz,         wallReflLow,  wallReflHigh },
-            { sx,           sy,     2.0f*D - sz,wallReflLow,  wallReflHigh },
-            { sx,          -sy,     sz,         floorReflLow, floorReflHigh },
-            { sx,           2.0f*H - sy, sz,    ceilReflLow * ceilShapeFactor, ceilReflHigh * ceilShapeFactor },
-            // 2nd order horizontal corners
-            { -sx,          sy,    -sz,         wallReflLow * wallReflLow, wallReflHigh * wallReflHigh },
-            { 2.0f*W - sx,  sy,    -sz,         wallReflLow * wallReflLow, wallReflHigh * wallReflHigh },
-            { -sx,          sy,     2.0f*D - sz,wallReflLow * wallReflLow, wallReflHigh * wallReflHigh },
-            { 2.0f*W - sx,  sy,     2.0f*D - sz,wallReflLow * wallReflLow, wallReflHigh * wallReflHigh },
-        };
-
         const float scatterAtt = 1.0f - params_.clutter * 0.28f;
-        for (const auto& im : imgs) {
-            const float dx = im.x - mx;
-            const float dy = im.y - my;
-            const float dz = im.z - mz;
-            const float dist = std::sqrt(dx*dx + dy*dy + dz*dz);
-            float dL, dR, gL, gR, shL, shR;
-            computeEarResponseLocked(dx, dz, dist, dL, dR, gL, gR, shL, shR);
+        // Normalize wall energy gain when user adds many vertices so room doesn't get artificially louder
+        const float wallNorm = std::sqrt(4.0f / static_cast<float>(n));
 
-            ErTap tap;
-            tap.delayL = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
-            tap.delayR = std::clamp(static_cast<int>(dR + 0.5f), 1, kMaxDelaySamples - 2);
-            const float energy = im.rLow * scatterAtt;
-            tap.gainL = gL * energy * 1.15f;
-            tap.gainR = gR * energy * 1.15f;
-            // HF damping proportional to (1 - rHigh/rLow) + clutter
-            const float ratio = (im.rLow > 0.01f) ? std::clamp(im.rHigh / im.rLow, 0.1f, 1.0f) : 0.5f;
-            tap.dampCoeff = std::clamp((1.0f - ratio) * 0.85f + params_.clutter * 0.18f, 0.02f, 0.88f);
-            tap.shadowL = shL;
-            tap.shadowR = shR;
-            tap.fromRightSrc = fromRight;
-            erTaps_.push_back(tap);
+        for (int i = 0; i < n; ++i) {
+            const int j = (i + 1) % n;
+            const float ax = params_.polyX[i] * W;
+            const float az = params_.polyZ[i] * D;
+            const float bx = params_.polyX[j] * W;
+            const float bz = params_.polyZ[j] * D;
+            const float ex = bx - ax;
+            const float ez = bz - az;
+            const float len = std::sqrt(ex*ex + ez*ez);
+            if (len < 0.05f) continue;
+
+            // Mirror source (sx, sz) across real polygon edge line A -> B
+            const float nx = -ez / len;
+            const float nz =  ex / len;
+            const float sSide = (sx - ax) * nx + (sz - az) * nz;
+            const float mSide = (params_.micX - ax) * nx + (params_.micZ - az) * nz;
+            // For concave polygons (e.g. L-shape), skip walls where source & mic are on opposite sides
+            // (prevents unphysical reflections shorter than the direct path).
+            if (sSide * mSide <= 0.001f) continue;
+
+            const float imgX = sx - 2.0f * sSide * nx;
+            const float imgZ = sz - 2.0f * sSide * nz;
+
+            // Check specular hit point falls on (or very near) the finite wall segment AB
+            const float iSide = (imgX - ax) * nx + (imgZ - az) * nz;
+            const float denom = mSide - iSide;
+            if (std::fabs(denom) < 1e-4f) continue;
+            const float tHit = -iSide / denom;
+            if (tHit <= 0.0f || tHit >= 1.0f) continue;
+            const float hx = imgX + tHit * (params_.micX - imgX);
+            const float hz = imgZ + tHit * (params_.micZ - imgZ);
+            const float u = ((hx - ax) * ex + (hz - az) * ez) / (len * len);
+            if (u < -0.10f || u > 1.10f) continue;
+
+            const float erDirG = sourceDirGainLocked(imgX, imgZ);
+            pushErTapLocked(imgX, sy, imgZ, wallReflLow, wallReflHigh, scatterAtt, 0.85f * wallNorm * erDirG, fromRight);
         }
+
+        // Floor & Ceiling 1st-order reflections
+        const float ceilShapeFactor = (params_.ceilShape == 0) ? 1.0f : (params_.ceilShape == 3 ? 1.06f : 0.92f);
+        pushErTapLocked(sx, -sy, sz, floorReflLow, floorReflHigh, scatterAtt, 0.82f, fromRight);
+        pushErTapLocked(sx, 2.0f * H - sy, sz, ceilReflLow * ceilShapeFactor, ceilReflHigh * ceilShapeFactor, scatterAtt, 0.82f, fromRight);
     }
 
     void rebuildAcousticsLocked() {
@@ -454,14 +546,28 @@ private:
         const float D = params_.depth;
         const float H = params_.height;
 
+        // Exact polygon floor area (Shoelace) and perimeter
+        const int n = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
+        float area2 = 0.0f;
+        float perim = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            const int j = (i + 1) % n;
+            const float ax = params_.polyX[i] * W;
+            const float az = params_.polyZ[i] * D;
+            const float bx = params_.polyX[j] * W;
+            const float bz = params_.polyZ[j] * D;
+            area2 += (ax * bz - bx * az);
+            perim += std::hypot(bx - ax, bz - az);
+        }
+        const float areaFloor = std::max(1.0f, std::fabs(area2) * 0.5f);
+        const float perimeter = std::max(4.0f, perim);
+
         const float ceilVolMult = (params_.ceilShape == 0) ? 1.0f : (params_.ceilShape == 1 ? 1.25f : (params_.ceilShape == 2 ? 1.15f : 1.32f));
-        const float V = W * D * H * ceilVolMult;
-        const float areaWalls = 2.0f * (W + D) * H;
-        const float areaFloor = W * D;
-        const float areaCeil  = W * D * ((params_.ceilShape == 0) ? 1.0f : 1.18f);
+        const float V = areaFloor * H * ceilVolMult;
+        const float areaWalls = perimeter * H;
+        const float areaCeil  = areaFloor * ((params_.ceilShape == 0) ? 1.0f : 1.18f);
         const float S = areaWalls + areaFloor + areaCeil;
 
-        // Effective absorption incl. clutter contribution
         const float clutterLow  = params_.clutter * 0.16f;
         const float clutterHigh = params_.clutter * 0.34f;
 
@@ -472,13 +578,10 @@ private:
             (areaWalls * wMat.alphaHigh + areaFloor * fMat.alphaHigh + areaCeil * cMat.alphaHigh) / S + clutterHigh,
             0.020f, 0.96f);
 
-        // Eyring RT60 formula
         const float rt60Low  = std::clamp(0.161f * V / (-S * std::log(1.0f - avgAlphaLow)), 0.08f, 12.0f);
         const float rt60High = std::clamp(0.161f * V / (-S * std::log(1.0f - avgAlphaHigh)), 0.06f, 10.0f);
-
         const float mfp = 4.0f * V / std::max(1.0f, S);
 
-        // Direct path metrics
         const float dx = params_.srcX - params_.micX;
         const float dy = params_.srcY - params_.micY;
         const float dz = params_.srcZ - params_.micZ;
@@ -487,12 +590,12 @@ private:
         computeEarResponseLocked(dx, dz, directDist, dL, dR, gL, gR, shL, shR);
         directDelayL_ = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
         directDelayR_ = std::clamp(static_cast<int>(dR + 0.5f), 1, kMaxDelaySamples - 2);
-        directGainL_  = std::min(1.0f, gL * 1.1f);
-        directGainR_  = std::min(1.0f, gR * 1.1f);
+        const float srcDirG = sourceDirGainLocked(params_.micX, params_.micZ);
+        directGainL_  = std::min(1.0f, gL * 1.1f * srcDirG);
+        directGainR_  = std::min(1.0f, gR * 1.1f * srcDirG);
         directShadowL_ = shL;
         directShadowR_ = shR;
 
-        // Build ER taps
         erTaps_.clear();
         const float wReflL = std::sqrt(std::max(0.01f, 1.0f - wMat.alphaLow));
         const float wReflH = std::sqrt(std::max(0.01f, 1.0f - wMat.alphaHigh));
@@ -503,40 +606,57 @@ private:
 
         if (params_.sourceMode == 1) {
             const float halfW = params_.srcWidth * 0.5f;
-            addImageReflectionsLocked(std::clamp(params_.srcX - halfW, 0.2f, W - 0.2f), params_.srcY, params_.srcZ,
-                                      false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
-            addImageReflectionsLocked(std::clamp(params_.srcX + halfW, 0.2f, W - 0.2f), params_.srcY, params_.srcZ,
-                                      true, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            addPolygonReflectionsLocked(std::clamp(params_.srcX - halfW, 0.2f, W - 0.2f), params_.srcY, params_.srcZ,
+                                        false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            addPolygonReflectionsLocked(std::clamp(params_.srcX + halfW, 0.2f, W - 0.2f), params_.srcY, params_.srcZ,
+                                        true, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
         } else {
-            addImageReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ,
-                                      false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            addPolygonReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ,
+                                        false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
         }
 
-        // First ER delay metric
         float minErMs = 999.0f;
         for (const auto& t : erTaps_) {
             const float ms = (std::min(t.delayL, t.delayR) / sampleRate_) * 1000.0f;
             if (ms < minErMs) minErMs = ms;
         }
 
-        // Configure 8-ch Householder FDN delays scaled by mean free path
-        static constexpr float kBasePrimes[kFdnChannels] = {
-            0.73f, 0.89f, 1.03f, 1.19f, 1.37f, 1.57f, 1.79f, 2.03f
+        // Silky, warm, anti-metallic FDN tuning
+        static constexpr float kBaseRatios[kFdnChannels] = {
+            1.000f, 1.153f, 1.321f, 1.511f, 1.723f, 1.973f, 2.237f, 2.521f
         };
-        const float mfpMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f, 8.0f, 55.0f);
+        static constexpr float kLfoHz[kFdnChannels] = {
+            0.31f, 0.47f, 0.61f, 0.79f, 0.91f, 1.03f, 0.39f, 0.69f
+        };
+        const float baseTankMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 2.35f, 33.0f, 82.0f);
+        const float modDepthMs = std::clamp(0.55f + baseTankMs * 0.013f, 0.65f, 1.45f);
+        modDepthSamples_ = modDepthMs * 0.001f * sampleRate_;
+
         for (int c = 0; c < kFdnChannels; ++c) {
-            const float lineMs = std::clamp(mfpMs * kBasePrimes[c], 7.0f, 145.0f);
-            const int len = std::clamp(static_cast<int>(lineMs * 0.001f * sampleRate_), 64, kFdnMaxLine - 4);
-            fdnLen_[c] = len;
+            const float lineMs = std::clamp(baseTankMs * kBaseRatios[c], 33.0f, 240.0f);
+            const int len = std::clamp(static_cast<int>(lineMs * 0.001f * sampleRate_), 600, kFdnMaxLine - 96);
+            fdnLen_[c] = static_cast<float>(len);
+            lfoInc_[c] = 2.0 * kPi * static_cast<double>(kLfoHz[c]) / static_cast<double>(sampleRate_);
 
             const float lineSec = static_cast<float>(len) / sampleRate_;
+            const float effRtHigh = std::min(rt60High, rt60Low * 0.62f);
             const float gLow  = std::pow(10.0f, -3.0f * lineSec / rt60Low);
-            const float gHigh = std::pow(10.0f, -3.0f * lineSec / rt60High);
-            fdnGain_[c] = std::clamp(gLow, 0.1f, 0.992f);
-            // Map gHigh/gLow into 1-pole damping coeff
-            const float ratio = (gLow > 0.01f) ? std::clamp(gHigh / gLow, 0.05f, 1.0f) : 0.5f;
-            fdnDamp_[c] = std::clamp(1.0f - ratio, 0.02f, 0.88f);
+            const float gHigh = std::pow(10.0f, -3.0f * lineSec / std::max(0.06f, effRtHigh));
+            fdnGain_[c] = std::clamp(gLow, 0.08f, 0.985f);
+            const float ratio = (gLow > 0.01f) ? std::clamp(gHigh / gLow, 0.08f, 0.88f) : 0.40f;
+            fdnDamp_[c] = std::clamp(1.0f - ratio + 0.18f, 0.24f, 0.90f);
         }
+
+        // Gentle velvet diffuser gain
+        const float diffG = std::clamp(0.62f + params_.clutter * 0.10f, 0.56f, 0.72f);
+        for (int s = 0; s < kDiffStages; ++s) {
+            diffL_[s].g = diffG - s * 0.022f;
+            diffR_[s].g = diffG - s * 0.022f;
+        }
+
+        // Warm silky wet-bus air roll-off coeff (~5.2 - 7.8 kHz depending on size & clutter)
+        const float warmFc = std::clamp(7800.0f - params_.clutter * 1800.0f - std::min(V, 1200.0f) * 1.4f, 4200.0f, 8200.0f);
+        wetToneCoeff_ = std::exp(-2.0f * static_cast<float>(kPi) * warmFc / sampleRate_);
 
         metrics_.volumeM3 = V;
         metrics_.rt60LowS = rt60Low;
@@ -544,6 +664,17 @@ private:
         metrics_.directDelayMs = (directDist / kSpeedOfSound) * 1000.0f;
         metrics_.firstErDelayMs = (minErMs < 900.0f) ? minErMs : metrics_.directDelayMs;
         metrics_.meanFreePathM = mfp;
+    }
+
+    inline float readFdnLinearLocked(int ch, float delaySamples) const {
+        float rPos = static_cast<float>(fdnWriteIdx_[ch]) - delaySamples;
+        while (rPos < 0.0f) rPos += static_cast<float>(kFdnMaxLine);
+        while (rPos >= static_cast<float>(kFdnMaxLine)) rPos -= static_cast<float>(kFdnMaxLine);
+        const int i0 = static_cast<int>(rPos);
+        const int i1 = (i0 + 1 >= kFdnMaxLine) ? 0 : (i0 + 1);
+        const float frac = rPos - static_cast<float>(i0);
+        const auto& b = fdnBuf_[ch];
+        return b[i0] + frac * (b[i1] - b[i0]);
     }
 
     void processFrameLocked(float inL, float inR, float& outL, float& outR) {
@@ -556,7 +687,6 @@ private:
             return buf[idx];
         };
 
-        // Direct path
         float dSigL = readTap(erBufL_, directDelayL_) * directGainL_;
         float dSigR = readTap(erBufR_, directDelayR_) * directGainR_;
         if (directShadowL_ > 0.001f) {
@@ -568,7 +698,6 @@ private:
             dSigR = directShStateR_;
         }
 
-        // Early Reflections (ISM)
         float erSumL = 0.0f, erSumR = 0.0f;
         for (auto& t : erTaps_) {
             const auto& srcBuf = t.fromRightSrc ? erBufR_ : erBufL_;
@@ -589,38 +718,52 @@ private:
             erSumL += sL;
             erSumR += sR;
         }
-
-        // Advance ER ring
         if (++erWriteIdx_ >= kMaxDelaySamples) erWriteIdx_ = 0;
 
-        // 8-channel Householder FDN late tail (double precision filter states for rock-solid decay)
+        // 6-stage cascaded stereo Allpass Diffusers -> velvet attack with zero metallic ringing
+        float diffInL = (inL * 0.22f) + erSumL * 0.78f;
+        float diffInR = ((params_.sourceMode == 1 ? inR : inL) * 0.22f) + erSumR * 0.78f;
+        for (int s = 0; s < kDiffStages; ++s) {
+            diffInL = diffL_[s].process(diffInL);
+            diffInR = diffR_[s].process(diffInR);
+        }
+
         double y[kFdnChannels];
         double sum = 0.0;
         for (int c = 0; c < kFdnChannels; ++c) {
-            int rIdx = fdnWriteIdx_[c] - fdnLen_[c];
-            if (rIdx < 0) rIdx += kFdnMaxLine;
-            const double raw = static_cast<double>(fdnBuf_[c][rIdx]);
+            const float mod = static_cast<float>(std::sin(lfoPhase_[c])) * modDepthSamples_;
+            lfoPhase_[c] += lfoInc_[c];
+            if (lfoPhase_[c] >= 2.0 * kPi) lfoPhase_[c] -= 2.0 * kPi;
+
+            const double raw = static_cast<double>(readFdnLinearLocked(c, fdnLen_[c] + mod));
             fdnLpState_[c] = fdnLpState_[c] * fdnDamp_[c] + raw * (1.0 - fdnDamp_[c]);
-            y[c] = fdnLpState_[c] * fdnGain_[c];
+            fdnHpState_[c] = fdnHpState_[c] * 0.994 + fdnLpState_[c] * 0.006;
+            const double damped = fdnLpState_[c] - fdnHpState_[c] * 0.35;
+            y[c] = damped * fdnGain_[c];
             sum += y[c];
         }
         const double householder = sum * (2.0 / kFdnChannels);
-        const double injectL = static_cast<double>((inL * 0.35f) + erSumL * 0.55f);
-        const double injectR = static_cast<double>(((params_.sourceMode == 1 ? inR : inL) * 0.35f) + erSumR * 0.55f);
 
         float lateL = 0.0f, lateR = 0.0f;
         for (int c = 0; c < kFdnChannels; ++c) {
-            const double inj = (c & 1) ? injectR : injectL;
-            fdnBuf_[c][fdnWriteIdx_[c]] = static_cast<float>(y[c] - householder + inj * 0.25);
+            const double inj = (c & 1) ? static_cast<double>(diffInR) : static_cast<double>(diffInL);
+            const double sign = (c & 2) ? -1.0 : 1.0;
+            fdnBuf_[c][fdnWriteIdx_[c]] = static_cast<float>(y[c] - householder + inj * 0.23 * sign);
             if (++fdnWriteIdx_[c] >= kFdnMaxLine) fdnWriteIdx_[c] = 0;
             if (c & 1) lateR += static_cast<float>(y[c]);
             else       lateL += static_cast<float>(y[c]);
         }
-        lateL *= 0.32f;
-        lateR *= 0.32f;
+        lateL *= 0.35f;
+        lateR *= 0.35f;
 
-        outL = dSigL * params_.dry + (erSumL + lateL) * params_.wet;
-        outR = dSigR * params_.dry + (erSumR + lateR) * params_.wet;
+        // Warm silky air roll-off on combined wet signal
+        float rawWetL = erSumL * 0.52f + lateL;
+        float rawWetR = erSumR * 0.52f + lateR;
+        wetToneL_ = wetToneL_ * wetToneCoeff_ + rawWetL * (1.0f - wetToneCoeff_);
+        wetToneR_ = wetToneR_ * wetToneCoeff_ + rawWetR * (1.0f - wetToneCoeff_);
+
+        outL = dSigL * params_.dry + wetToneL_ * params_.wet;
+        outR = dSigR * params_.dry + wetToneR_ * params_.wet;
     }
 
     mutable std::mutex mutex_;
@@ -634,6 +777,9 @@ private:
     int erWriteIdx_ = 0;
     std::vector<ErTap> erTaps_;
 
+    Allpass diffL_[kDiffStages];
+    Allpass diffR_[kDiffStages];
+
     int directDelayL_ = 1, directDelayR_ = 1;
     float directGainL_ = 0.8f, directGainR_ = 0.8f;
     float directShadowL_ = 0.0f, directShadowR_ = 0.0f;
@@ -641,12 +787,18 @@ private:
 
     std::vector<float> fdnBuf_[kFdnChannels];
     int    fdnWriteIdx_[kFdnChannels]{};
-    int    fdnLen_[kFdnChannels]{};
+    float  fdnLen_[kFdnChannels]{};
     double fdnGain_[kFdnChannels]{};
     double fdnDamp_[kFdnChannels]{};
     double fdnLpState_[kFdnChannels]{};
+    double fdnHpState_[kFdnChannels]{};
+    double lfoPhase_[kFdnChannels]{};
+    double lfoInc_[kFdnChannels]{};
+    float  modDepthSamples_ = 36.0f;
+    float  wetToneCoeff_ = 0.40f;
+    float  wetToneL_ = 0.0f;
+    float  wetToneR_ = 0.0f;
 
-    // Built-in test exciter
     bool     exciterActive_ = false;
     int      exciterType_ = 0;
     int      exciterPos_ = 0;

@@ -47,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     external fun sandboxSetEnabled(enabled: Boolean)
     external fun sandboxSetParams(params: FloatArray)
     external fun sandboxSetMaterials(wallMat: Int, floorMat: Int, ceilMat: Int, ceilShape: Int)
+    external fun sandboxSetPolygon(xs: FloatArray, zs: FloatArray)
     external fun sandboxTriggerTest(exciterType: Int)
     external fun sandboxPullAudio(dst: FloatArray): Int
     external fun sandboxGetMetrics(): FloatArray?
@@ -92,6 +93,7 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var monitorVolume = 0.8f
     private var monitorThread: Thread? = null
     @Volatile private var sandboxAudioPlaying = false
+    @Volatile private var sandboxAuditionUntilMs = 0L
     private var sandboxAudioThread: Thread? = null
 
     private val meterPollRunnable = object : Runnable {
@@ -313,7 +315,7 @@ class MainActivity : AppCompatActivity() {
             try {
                 track.play()
                 val buf = FloatArray(1024)
-                while (sandboxAudioPlaying) {
+                while (sandboxAudioPlaying && System.currentTimeMillis() < sandboxAuditionUntilMs) {
                     val got = sandboxPullAudio(buf)
                     if (got > 0) {
                         val vol = monitorVolume
@@ -327,6 +329,8 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (_: Throwable) {
             } finally {
+                sandboxAudioPlaying = false
+                sandboxSetEnabled(false) // idle instance 0 back to 0% CPU
                 try { track.stop() } catch (_: Throwable) {}
                 try { track.release() } catch (_: Throwable) {}
             }
@@ -514,7 +518,9 @@ class MainActivity : AppCompatActivity() {
             this,
             onParamsChanged = { arr -> sandboxSetParams(arr) },
             onMaterialsChanged = { w, f, c, s -> sandboxSetMaterials(w, f, c, s) },
+            onPolygonChanged = { xs, zs -> sandboxSetPolygon(xs, zs) },
             onTriggerTest = { exc ->
+                sandboxAuditionUntilMs = System.currentTimeMillis() + 3500L
                 if (!sandboxAudioPlaying) startSandboxAudio()
                 sandboxTriggerTest(exc)
             },
@@ -591,10 +597,10 @@ class MainActivity : AppCompatActivity() {
         tabPaz.setBackgroundColor(Color.parseColor(if (idx == 1) "#1F6FEB" else "#21262D"))
         tabSandbox.setBackgroundColor(Color.parseColor(if (idx == 2) "#0284C7" else "#21262D"))
         if (idx == 2) {
+            // Opening the tab alone uses 0% DSP! Only runs when PC streams audio or a test button is tapped.
             sandboxView.pushStateToNative()
-            startSandboxAudio()
         } else {
-            // Keep background reverb DSP running while viewing Radar / PAZ!
+            // Keep background PC reverb instances running while viewing Radar / PAZ!
             stopSandboxAuditionOnly()
         }
         when (idx) {
