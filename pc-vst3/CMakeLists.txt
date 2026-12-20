@@ -100,7 +100,6 @@ target_sources(RemoteJSFX PRIVATE
 
 target_include_directories(RemoteJSFX PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../protocol
-    ${CMAKE_CURRENT_SOURCE_DIR}/../android/app/src/main/cpp
     ${wavpack_SOURCE_DIR}/include
     ${opus_SOURCE_DIR}/include
 )

@@ -1,6 +1,16 @@
 #pragma once
 #include <JuceHeader.h>
-#include "SandboxReverbEngine.h"
+// Pure UI-only parameter state (ZERO DSP engine code in PC VST3!).
+// All acoustic audio processing runs exclusively on the connected Android phone.
+struct SandboxUiParams {
+    float width = 5.5f, depth = 7.0f, height = 3.0f;
+    float srcX = 2.75f, srcZ = 2.0f, srcY = 1.4f, srcWidth = 1.2f;
+    float micX = 2.75f, micZ = 5.0f, micY = 1.5f, micYaw = 0.0f;
+    float clutter = 0.20f, wet = 0.55f, dry = 0.85f;
+    int sourceMode = 0; // 0=Mono, 1=Stereo L/R
+    int micMode = 0;    // 0=Binaural, 1=ORTF, 2=AB, 3=XY, 4=MS, 5=Mono
+    int wallMat = 2, floorMat = 3, ceilMat = 2, ceilShape = 0;
+};
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -136,7 +146,7 @@ public:
 
         // Footer hint
         hintLabel_.setText(juce::String::fromUTF8(
-            u8"\u63D0\u793A: \u63A5\u5165\u624B\u673A\u540E\u53EF\u76F4\u63A5\u5728\u624B\u673A\u300C\u7A7A\u95F4\u6C99\u76D2\u300D\u9875\u8BD5\u542C\uFF1B\u70B9\u51FB Load .jsfx \u53EF\u5207\u56DE\u811A\u672C\u6A21\u5F0F\u3002"),
+            u8"\u672C\u754C\u9762\u4EC5\u4E3A\u63A7\u5236\u5668 UI\uFF0C\u6DF7\u54CD DSP \u4EC5\u5728\u63A5\u5165\u624B\u673A\u540E\u4E8E\u624B\u673A\u7AEF\u539F\u751F\u8FD0\u884C\u3002"),
             juce::dontSendNotification);
         hintLabel_.setColour(juce::Label::textColourId, juce::Colour(0xff64748b));
         hintLabel_.setFont(juce::Font(juce::FontOptions(10.5f)));
@@ -307,14 +317,27 @@ private:
 
     void syncState()
     {
-        engine_.setParams(params_);
-        const auto m = engine_.getMetrics();
+        // Lightweight UI-only Eyring estimate (no DSP audio engine on PC)
+        static constexpr float kAlphaL[6] = { 0.015f, 0.020f, 0.100f, 0.150f, 0.320f, 0.180f };
+        static constexpr float kAlphaH[6] = { 0.025f, 0.045f, 0.080f, 0.120f, 0.860f, 0.580f };
+        const float W = params_.width, D = params_.depth, H = params_.height;
+        const float cVol = (params_.ceilShape == 0) ? 1.0f : (params_.ceilShape == 1 ? 1.25f : (params_.ceilShape == 2 ? 1.15f : 1.32f));
+        const float V = W * D * H * cVol;
+        const float aw = 2.0f * (W + D) * H, af = W * D, ac = W * D * ((params_.ceilShape == 0) ? 1.0f : 1.18f);
+        const float S = aw + af + ac;
+        const int wm = juce::jlimit(0, 5, params_.wallMat), fm = juce::jlimit(0, 5, params_.floorMat), cm = juce::jlimit(0, 5, params_.ceilMat);
+        const float aL = juce::jlimit(0.015f, 0.92f, (aw * kAlphaL[wm] + af * kAlphaL[fm] + ac * kAlphaL[cm]) / S + params_.clutter * 0.16f);
+        const float aH = juce::jlimit(0.020f, 0.96f, (aw * kAlphaH[wm] + af * kAlphaH[fm] + ac * kAlphaH[cm]) / S + params_.clutter * 0.34f);
+        const float rtL = juce::jlimit(0.08f, 12.0f, 0.161f * V / (-S * std::log(1.0f - aL)));
+        const float rtH = juce::jlimit(0.06f, 10.0f, 0.161f * V / (-S * std::log(1.0f - aH)));
+        const float dMin = juce::jmin(params_.srcX, W - params_.srcX, params_.srcZ, D - params_.srcZ);
+        const float erMs = (std::hypot(params_.srcX - params_.micX, params_.srcZ - params_.micZ) + dMin * 0.5f) / 343.0f * 1000.0f;
 
         metricsLabel_.setText(
-            juce::String(params_.width, 1) + "x" + juce::String(params_.depth, 1) + "x" + juce::String(params_.height, 1) + "m"
-            + " | " + juce::String(m.volumeM3, 0) + "m3"
-            + " | RT60 " + juce::String(m.rt60LowS, 2) + "/" + juce::String(m.rt60HighS, 2) + "s"
-            + " | ER " + juce::String(m.firstErDelayMs, 1) + "ms",
+            juce::String(W, 1) + "x" + juce::String(D, 1) + "x" + juce::String(H, 1) + "m"
+            + " | " + juce::String(V, 0) + "m3"
+            + " | RT60 " + juce::String(rtL, 2) + "/" + juce::String(rtH, 2) + "s"
+            + " | ER ~" + juce::String(erMs, 1) + "ms",
             juce::dontSendNotification);
 
         wallBtn_.setButtonText(juce::String::fromUTF8(u8"\u5899: ") + matName(params_.wallMat));
@@ -569,8 +592,7 @@ private:
         int dragMode_ = 0;
     };
 
-    remotejsfx::SandboxReverbEngine engine_{ 48000.0f };
-    remotejsfx::SandboxReverbEngine::Params params_{};
+    SandboxUiParams params_{};
     int activePreset_ = 2;
 
     std::unique_ptr<BlueprintCanvas> canvas_;
