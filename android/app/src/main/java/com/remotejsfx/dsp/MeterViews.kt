@@ -18,6 +18,7 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
@@ -205,38 +206,34 @@ class LoudnessRadarView(context: Context) : View(context) {
         val windowSec = windowPresetsSec[windowIdx]
         val windowMs = windowSec * 1000L
 
-        // Top clean Momentary readout strip (NEVER overlaps inside the radar circle!)
-        val topBarH = if (isLandscape) h * 0.13f else min(86f, h * 0.105f)
-        val topCard = RectF(
-            if (isLandscape) w * 0.04f else w * 0.06f,
-            14f,
-            if (isLandscape) w * 0.56f else w * 0.94f,
-            topBarH + 6f
-        )
-        canvas.drawRoundRect(topCard, 14f, 14f, cardPaint)
-
         val curColor = colorForLufs(snap.momentaryLufs)
         val momStr = if (snap.momentaryLufs <= -69f) "--.-" else String.format(Locale.US, "%.1f", snap.momentaryLufs)
-        subPaint.textAlign = Paint.Align.LEFT
-        subPaint.textSize = min(28f, topCard.height() * 0.34f)
-        canvas.drawText("MOMENTARY", topCard.left + 20f, topCard.centerY() + subPaint.textSize * 0.34f, subPaint)
+        var topCardBottom = 10f
+        if (!isLandscape) {
+            // Portrait: clean Momentary readout strip above radar
+            val topBarH = min(86f, h * 0.105f)
+            val topCard = RectF(w * 0.06f, 14f, w * 0.94f, topBarH + 6f)
+            canvas.drawRoundRect(topCard, 14f, 14f, cardPaint)
+            subPaint.textAlign = Paint.Align.LEFT
+            subPaint.textSize = min(28f, topCard.height() * 0.34f)
+            canvas.drawText("MOMENTARY", topCard.left + 20f, topCard.centerY() + subPaint.textSize * 0.34f, subPaint)
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.color = curColor
+            textPaint.textSize = min(46f, topCard.height() * 0.58f)
+            canvas.drawText("$momStr LUFS", topCard.right - 20f, topCard.centerY() + textPaint.textSize * 0.34f, textPaint)
+            topCardBottom = topCard.bottom + 14f
+        }
 
-        textPaint.textAlign = Paint.Align.RIGHT
-        textPaint.color = curColor
-        textPaint.textSize = min(46f, topCard.height() * 0.58f)
-        canvas.drawText("$momStr LUFS", topCard.right - 20f, topCard.centerY() + textPaint.textSize * 0.34f, textPaint)
-
-        // Radar geometry
-        val radarTop = topCard.bottom + 14f
-        val winBarH = if (isLandscape) 46f else 54f
+        // Radar geometry: in landscape, use FULL left-column height so the circle is large and labels never crowd
+        val winBarH = if (isLandscape) 66f else 70f
         val radarR = if (isLandscape) {
-            min((h - radarTop - winBarH - 22f) * 0.46f, w * 0.23f)
+            min((h - topCardBottom - winBarH - 12f) * 0.485f, w * 0.245f)
         } else {
             min(w * 0.41f, h * 0.275f)
         }
         val innerR = radarR * 0.18f
-        val cx = if (isLandscape) w * 0.30f else w * 0.50f
-        val cy = radarTop + radarR + (if (isLandscape) (h - radarTop - winBarH - 22f - radarR * 2f) * 0.5f else 12f)
+        val cx = if (isLandscape) w * 0.27f else w * 0.50f
+        val cy = topCardBottom + radarR + (if (isLandscape) (h - topCardBottom - winBarH - 12f - radarR * 2f) * 0.5f else 10f)
 
         // Subtle radar disc backdrop
         val discBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -319,32 +316,35 @@ class LoudnessRadarView(context: Context) : View(context) {
         // Transparent scale labels aligned straight along 12-o'clock axis (NO black pill boxes, NO white needle)
         // Use a dedicated paint with shadow for clean contrast and identical right-aligned numeric column so 0 aligns with -6/-14/-18/-23/-36.
         val scaleLblPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = max(16f, radarR * 0.080f)
+            textSize = (radarR * 0.072f).coerceIn(13f, 22f)
             typeface = Typeface.MONOSPACE
             textAlign = Paint.Align.CENTER
             setShadowLayer(4f, 0f, 1f, Color.BLACK)
         }
         val fm = scaleLblPaint.fontMetrics
+        var lastLblY = Float.MAX_VALUE
+        val minGap = scaleLblPaint.textSize * 1.05f
         for (db in refs) {
             val r = lufsToRadius(db, innerR, radarR)
-            val label = "${db.toInt()}"
             val ly = cy - r
+            if (db != 0f && db != targetLufs && (lastLblY - ly) < minGap) continue
+            lastLblY = ly
             scaleLblPaint.color = when (db) {
                 targetLufs -> Color.parseColor("#00E676")
                 -6f -> Color.parseColor("#FFB300")
                 0f -> Color.parseColor("#FF5252")
                 else -> Color.parseColor("#E6EDF3")
             }
-            canvas.drawText(label, cx, ly - (fm.ascent + fm.descent) * 0.5f, scaleLblPaint)
+            canvas.drawText("${db.toInt()}", cx, ly - (fm.ascent + fm.descent) * 0.5f, scaleLblPaint)
         }
 
         // Sweep window selector bar (30s / 1m / 3m / 4m / 6m / 10m) to fit full songs
         val winTop = cy + radarR + 14f
-        val barLeft = if (isLandscape) w * 0.04f else w * 0.06f
-        val barRight = if (isLandscape) w * 0.56f else w * 0.94f
-        val gap = 8f
+        val barLeft = if (isLandscape) w * 0.03f else w * 0.06f
+        val barRight = if (isLandscape) w * 0.51f else w * 0.94f
+        val gap = 6f
         val btnW = ((barRight - barLeft) - gap * (windowLabels.size - 1)) / windowLabels.size
-        val btnH = 42f
+        val btnH = if (isLandscape) 38f else 42f
         val btnPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         val btnTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER
@@ -375,20 +375,33 @@ class LoudnessRadarView(context: Context) : View(context) {
             subPaint
         )
 
-        // Numeric readout cards (right side in landscape, bottom in portrait)
-        val panelLeft = if (isLandscape) w * 0.60f else w * 0.06f
-        val panelTop = if (isLandscape) topCard.top else winTop + btnH + 38f
-        val panelW = if (isLandscape) w * 0.36f else w * 0.88f
-        val panelAvailH = (h - panelTop - 16f).coerceAtLeast(160f)
-        val rowH = panelAvailH / 4f
-
-        drawMetricRow(canvas, panelLeft, panelTop, panelW, rowH, "SHORT-TERM", fmtLufs(snap.shortTermLufs), "LUFS", Color.parseColor("#4FC3F7"))
-        drawMetricRow(canvas, panelLeft, panelTop + rowH, panelW, rowH, "INTEGRATED", fmtLufs(snap.integratedLufs), "LUFS", Color.parseColor("#00E676"))
-        drawMetricRow(canvas, panelLeft, panelTop + rowH * 2f, panelW, rowH, "RANGE (LRA)", String.format(Locale.US, "%.1f", snap.lraLu), "LU", Color.parseColor("#FFB300"))
+        // Numeric readout cards: 5 full-height cards in landscape (incl. MOMENTARY), 4 in portrait
         val tpMax = max(tpDisplayL, tpDisplayR)
         val tpColor = if (tpMax > -0.3f) Color.parseColor("#FF5252") else Color.parseColor("#E6EDF3")
-        drawMetricRow(canvas, panelLeft, panelTop + rowH * 3f, panelW, rowH, "TRUE PEAK L/R",
-            "${fmtDb(tpDisplayL)} / ${fmtDb(tpDisplayR)}", "dBTP", tpColor)
+        if (isLandscape) {
+            val panelLeft = w * 0.54f
+            val panelTop = 10f
+            val panelW = w * 0.43f
+            val panelAvailH = (h - panelTop - 10f).coerceAtLeast(180f)
+            val rowH = panelAvailH / 5f
+            drawMetricRow(canvas, panelLeft, panelTop, panelW, rowH, "MOMENTARY", momStr, "LUFS", curColor)
+            drawMetricRow(canvas, panelLeft, panelTop + rowH, panelW, rowH, "SHORT-TERM", fmtLufs(snap.shortTermLufs), "LUFS", Color.parseColor("#4FC3F7"))
+            drawMetricRow(canvas, panelLeft, panelTop + rowH * 2f, panelW, rowH, "INTEGRATED", fmtLufs(snap.integratedLufs), "LUFS", Color.parseColor("#00E676"))
+            drawMetricRow(canvas, panelLeft, panelTop + rowH * 3f, panelW, rowH, "RANGE (LRA)", String.format(Locale.US, "%.1f", snap.lraLu), "LU", Color.parseColor("#FFB300"))
+            drawMetricRow(canvas, panelLeft, panelTop + rowH * 4f, panelW, rowH, "TRUE PEAK L/R",
+                "${fmtDb(tpDisplayL)} / ${fmtDb(tpDisplayR)}", "dBTP", tpColor)
+        } else {
+            val panelLeft = w * 0.06f
+            val panelTop = winTop + btnH + 38f
+            val panelW = w * 0.88f
+            val panelAvailH = (h - panelTop - 16f).coerceAtLeast(160f)
+            val rowH = panelAvailH / 4f
+            drawMetricRow(canvas, panelLeft, panelTop, panelW, rowH, "SHORT-TERM", fmtLufs(snap.shortTermLufs), "LUFS", Color.parseColor("#4FC3F7"))
+            drawMetricRow(canvas, panelLeft, panelTop + rowH, panelW, rowH, "INTEGRATED", fmtLufs(snap.integratedLufs), "LUFS", Color.parseColor("#00E676"))
+            drawMetricRow(canvas, panelLeft, panelTop + rowH * 2f, panelW, rowH, "RANGE (LRA)", String.format(Locale.US, "%.1f", snap.lraLu), "LU", Color.parseColor("#FFB300"))
+            drawMetricRow(canvas, panelLeft, panelTop + rowH * 3f, panelW, rowH, "TRUE PEAK L/R",
+                "${fmtDb(tpDisplayL)} / ${fmtDb(tpDisplayR)}", "dBTP", tpColor)
+        }
     }
 
     private fun drawMetricRow(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, label: String, value: String, unit: String, valColor: Int) {
@@ -632,46 +645,85 @@ class PazAnalyzerView(context: Context) : View(context) {
         val h = height.toFloat()
         canvas.drawRect(0f, 0f, w, h, bgPaint)
 
-        val pad = 12f
-        val ctrlH = min(116f, h * 0.145f)
-        val bodyH = h - ctrlH - pad * 3
-
-        // 1) Full-width Waves PAZ Frequency Spectrum (top 60% of body -> wider 2:1 Position semicircle below)
-        val specH = bodyH * 0.60f
-        val specRect = RectF(pad, pad, w - pad, pad + specH)
-        drawPazBackdrop(canvas, specRect)
-        drawSpectrum(canvas, specRect)
-
-        // 2) Bottom row: PAZ Position semicircle (left 71%) + 3 vertical meters (right 29%, same height)
-        val bottomTop = specRect.bottom + pad
-        val bottomBottom = pad + bodyH
-        val fanW = (w - pad * 3) * 0.71f
-        val fanRect = RectF(pad, bottomTop, pad + fanW, bottomBottom)
-        drawPazBackdrop(canvas, fanRect)
-        drawPhaseFan(canvas, fanRect)
-
-        val meterRect = RectF(fanRect.right + pad, bottomTop, w - pad, bottomBottom)
-        meterAreaRect.set(meterRect)
+        val isLandscape = w > h * 1.15f
+        val pad = if (isLandscape) 8f else 12f
         val mBg = Paint().apply { color = Color.parseColor("#181C22") }
-        canvas.drawRect(meterRect, mBg)
-        canvas.drawRect(meterRect, framePaint)
-        drawThreeMeters(canvas, meterRect)
 
-        // 3) 2x4 Control grid at bottom
-        val gridTop = pad * 2 + bodyH
-        val bw = (w - pad * 5) / 4f
-        val bh = (ctrlH - pad * 0.6f) / 2f
+        val gridCols: Int
+        val gridRows: Int
+        val gridRect: RectF
+
+        if (isLandscape) {
+            // Classic Waves PAZ pro landscape layout:
+            // - Right full-height column: tall slim 3 vertical meters
+            // - Left top: rainbow frequency spectrum
+            // - Left bottom: large SPD semicircle + roomy 2x4 (4 rows x 2 cols) control buttons
+            val meterW = (w * 0.165f).coerceIn(180f, 300f)
+            val leftW = w - meterW - pad * 3
+
+            val meterRect = RectF(w - pad - meterW, pad, w - pad, h - pad)
+            meterAreaRect.set(meterRect)
+            canvas.drawRect(meterRect, mBg)
+            canvas.drawRect(meterRect, framePaint)
+            drawThreeMeters(canvas, meterRect)
+
+            val specH = (h - pad * 3) * 0.54f
+            val specRect = RectF(pad, pad, pad + leftW, pad + specH)
+            drawPazBackdrop(canvas, specRect)
+            drawSpectrum(canvas, specRect)
+
+            val bottomTop = specRect.bottom + pad
+            val bottomBottom = h - pad
+            val fanW = (leftW - pad) * 0.62f
+            val fanRect = RectF(pad, bottomTop, pad + fanW, bottomBottom)
+            drawPazBackdrop(canvas, fanRect)
+            drawPhaseFan(canvas, fanRect)
+
+            gridRect = RectF(fanRect.right + pad, bottomTop, pad + leftW, bottomBottom)
+            gridCols = 2
+            gridRows = 4
+        } else {
+            val ctrlH = min(116f, h * 0.145f)
+            val bodyH = h - ctrlH - pad * 3
+
+            val specH = bodyH * 0.60f
+            val specRect = RectF(pad, pad, w - pad, pad + specH)
+            drawPazBackdrop(canvas, specRect)
+            drawSpectrum(canvas, specRect)
+
+            val bottomTop = specRect.bottom + pad
+            val bottomBottom = pad + bodyH
+            val fanW = (w - pad * 3) * 0.71f
+            val fanRect = RectF(pad, bottomTop, pad + fanW, bottomBottom)
+            drawPazBackdrop(canvas, fanRect)
+            drawPhaseFan(canvas, fanRect)
+
+            val meterRect = RectF(fanRect.right + pad, bottomTop, w - pad, bottomBottom)
+            meterAreaRect.set(meterRect)
+            canvas.drawRect(meterRect, mBg)
+            canvas.drawRect(meterRect, framePaint)
+            drawThreeMeters(canvas, meterRect)
+
+            gridRect = RectF(pad, pad * 2 + bodyH, w - pad, h - pad)
+            gridCols = 4
+            gridRows = 2
+        }
+
+        // Control button grid (4x2 portrait, 2x4 landscape)
+        val btnGap = 6f
+        val bw = (gridRect.width() - btnGap * (gridCols - 1)) / gridCols
+        val bh = (gridRect.height() - btnGap * (gridRows - 1)) / gridRows
         val btnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             textAlign = Paint.Align.CENTER
-            textSize = min(24f, bh * 0.40f)
+            textSize = (bh * 0.42f).coerceIn(14f, 26f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
         }
         val bfm = btnTextPaint.fontMetrics
         for (i in 0 until 8) {
-            val row = i / 4
-            val col = i % 4
-            val l = pad + col * (bw + pad)
-            val t = gridTop + row * (bh + pad * 0.6f)
+            val row = i / gridCols
+            val col = i % gridCols
+            val l = gridRect.left + col * (bw + btnGap)
+            val t = gridRect.top + row * (bh + btnGap)
             val r = RectF(l, t, l + bw, t + bh)
             btnRects[i].set(r)
             val active = isButtonActive(i)
@@ -703,14 +755,32 @@ class PazAnalyzerView(context: Context) : View(context) {
             canvas.drawText("${db.toInt()}", inner.left - 6f, y - (fm.ascent + fm.descent) * 0.5f, textPaint)
         }
 
-        // Standard Waves PAZ log frequency axis
-        val freqs = arrayOf("8", "16", "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k")
+        // True log frequency axis aligned with MasterMeter.h (16 Hz .. 20 kHz)
+        // Leaves real 16k-20k headroom to the right of the 16k grid line and keeps labels aligned with FFT bands.
+        val minF = 16f
+        val maxF = 20000f
+        val logSpan = ln(maxF / minF)
+        val freqTicks = arrayOf(
+            16f to "16", 31.25f to "31", 62.5f to "62", 125f to "125",
+            250f to "250", 500f to "500", 1000f to "1k", 2000f to "2k",
+            4000f to "4k", 8000f to "8k", 16000f to "16k", 20000f to "20k"
+        )
         textPaint.textAlign = Paint.Align.CENTER
         textPaint.textSize = 16f
-        for (i in freqs.indices) {
-            val x = inner.left + (i.toFloat() / (freqs.size - 1)) * inner.width()
+        for ((f, label) in freqTicks) {
+            val frac = (ln(f / minF) / logSpan).coerceIn(0f, 1f)
+            val x = inner.left + frac * inner.width()
             canvas.drawLine(x, inner.top, x, inner.bottom, gridBluePaint)
-            canvas.drawText(freqs[i], x, inner.bottom + 20f, textPaint)
+            // Shift 20k slightly right/smaller or skip label overlap if 16k and 20k are close
+            if (f == 20000f) {
+                textPaint.textAlign = Paint.Align.RIGHT
+                textPaint.textSize = 13f
+                canvas.drawText(label, inner.right + 10f, inner.bottom + 20f, textPaint)
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.textSize = 16f
+            } else {
+                canvas.drawText(label, x, inner.bottom + 20f, textPaint)
+            }
         }
 
         // Legend (upper-left, matching PAZ)
@@ -720,10 +790,10 @@ class PazAnalyzerView(context: Context) : View(context) {
             typeface = Typeface.MONOSPACE
         }
         legPaint.color = Color.parseColor("#FFEE33")
-        canvas.drawText("• L+R", inner.left + 12f, inner.top + 22f, legPaint)
+        canvas.drawText("• L+R", inner.left + 12f, inner.top + 18f, legPaint)
         if (showMax) {
             legPaint.color = Color.parseColor("#FF8811")
-            canvas.drawText("• Max L+R", inner.left + 12f, inner.top + 46f, legPaint)
+            canvas.drawText("• Max L+R", inner.left + 88f, inner.top + 18f, legPaint)
         }
 
         canvas.save()

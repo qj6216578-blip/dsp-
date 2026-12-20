@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.ComponentCallbacks2
 import android.content.Context
+import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
@@ -57,8 +58,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statsDrawer: TextView
     private lateinit var radarView: LoudnessRadarView
     private lateinit var pazView: PazAnalyzerView
+    private lateinit var topBarView: LinearLayout
+    private lateinit var tabBarView: LinearLayout
+    private lateinit var bottomBarView: LinearLayout
     private lateinit var tabRadar: Button
     private lateinit var tabPaz: Button
+    private lateinit var startBtnView: Button
+    private lateinit var stopBtnView: Button
     private lateinit var spkToggleBtn: Button
 
     private var memPressureLevel = 0
@@ -360,6 +366,9 @@ class MainActivity : AppCompatActivity() {
         topBar.addView(compactBarText)
         topBar.addView(startBtn)
         topBar.addView(stopBtn)
+        topBarView = topBar
+        startBtnView = startBtn
+        stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
             text = "RemoteJSFX v6.4 详情"
@@ -395,6 +404,7 @@ class MainActivity : AppCompatActivity() {
         }
         tabBar.addView(tabRadar)
         tabBar.addView(tabPaz)
+        tabBarView = tabBar
 
         // 3. Main GPU Meter Canvas container (~80%+ of screen!)
         val meterHost = FrameLayout(this).apply {
@@ -450,6 +460,7 @@ class MainActivity : AppCompatActivity() {
         bottomBar.addView(volLabel)
         bottomBar.addView(volSeek)
         bottomBar.addView(resetBtn)
+        bottomBarView = bottomBar
 
         root.addView(topBar)
         root.addView(statsDrawer)
@@ -457,6 +468,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(meterHost)
         root.addView(bottomBar)
         setContentView(root)
+        applyChromeLayout(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
 
         handleAccessoryIntent(intent)
     }
@@ -468,6 +480,58 @@ class MainActivity : AppCompatActivity() {
         tabRadar.setBackgroundColor(Color.parseColor(if (idx == 0) "#1F6FEB" else "#21262D"))
         tabPaz.setBackgroundColor(Color.parseColor(if (idx == 1) "#1F6FEB" else "#21262D"))
         if (idx == 0) radarView.invalidate() else pazView.invalidate()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyChromeLayout(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+    private fun applyChromeLayout(isLandscape: Boolean) {
+        (tabRadar.parent as? android.view.ViewGroup)?.removeView(tabRadar)
+        (tabPaz.parent as? android.view.ViewGroup)?.removeView(tabPaz)
+
+        if (isLandscape) {
+            // Merge tabs directly into slim top bar so the meters get ~40% more vertical room
+            tabBarView.visibility = View.GONE
+            topBarView.setPadding(dp(8), dp(2), dp(8), dp(2))
+            bottomBarView.setPadding(dp(8), dp(2), dp(12), dp(2))
+            val btnLp = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+                marginEnd = dp(6)
+            }
+            tabRadar.layoutParams = btnLp
+            tabPaz.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+                marginEnd = dp(8)
+            }
+            val startIdx = topBarView.indexOfChild(startBtnView).coerceAtLeast(0)
+            topBarView.addView(tabRadar, startIdx)
+            topBarView.addView(tabPaz, startIdx + 1)
+            startBtnView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(4) }
+            stopBtnView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34))
+            spkToggleBtn.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34))
+            tabRadar.setPadding(dp(12), 0, dp(12), 0)
+            tabPaz.setPadding(dp(12), 0, dp(12), 0)
+            startBtnView.setPadding(dp(10), 0, dp(10), 0)
+            stopBtnView.setPadding(dp(10), 0, dp(10), 0)
+            spkToggleBtn.setPadding(dp(10), 0, dp(10), 0)
+            compactBarText.textSize = 11f
+        } else {
+            tabBarView.visibility = View.VISIBLE
+            topBarView.setPadding(dp(10), dp(6), dp(10), dp(6))
+            bottomBarView.setPadding(dp(8), dp(5), dp(12), dp(5))
+            tabRadar.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
+            tabPaz.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            tabBarView.addView(tabRadar)
+            tabBarView.addView(tabPaz)
+            startBtnView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            stopBtnView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            spkToggleBtn.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            compactBarText.textSize = 12f
+        }
+        radarView.invalidate()
+        pazView.invalidate()
     }
 
     override fun onNewIntent(intent: Intent) {

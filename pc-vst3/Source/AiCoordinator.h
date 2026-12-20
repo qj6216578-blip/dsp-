@@ -81,6 +81,7 @@ public:
             dev.congestionWaves = 0;
             dev.congestionDangerUntilMs = 0;
             dev.scriptLoadGraceUntilMs = 0;
+            dev.bwBackoffGraceUntilMs = 0;
             if (dev.deviceId.isNotEmpty())
                 loadProfileLocked(dev);
             RJ_LOG("AI_LINK_PROFILE", juce::String(isAoa ? "AOA" : "TCP")
@@ -106,6 +107,9 @@ public:
         const int64_t until = nowMs + 2500;
         if (until > dev.scriptLoadGraceUntilMs)
             dev.scriptLoadGraceUntilMs = until;
+        const int64_t bwGraceUntil = until + 4000; // 4s post-SCRIPT_ACK drain window
+        if (bwGraceUntil > dev.bwBackoffGraceUntilMs)
+            dev.bwBackoffGraceUntilMs = bwGraceUntil;
         dev.congestionWaves = 0;
         dev.recentResyncCount = 0;
         dev.congestionDangerUntilMs = 0;
@@ -301,7 +305,11 @@ public:
         if (sustainedWaves || severeSaturation)
         {
             dev.congestionDangerUntilMs = nowMs + 4000;
-            if (curBandwidthMBs > 8.0f && (dev.lastBwBackoffMs == 0 || (nowMs - dev.lastBwBackoffMs) >= 3500))
+            const float minBackoffBw = dev.isAoaLink ? 18.0f : 12.0f;
+            if (sustainedWaves
+                && nowMs >= dev.bwBackoffGraceUntilMs
+                && curBandwidthMBs > minBackoffBw
+                && (dev.lastBwBackoffMs == 0 || (nowMs - dev.lastBwBackoffMs) >= 3500))
             {
                 dev.lastBwBackoffMs = nowMs;
                 const float targetBw = juce::jlimit(
@@ -525,6 +533,7 @@ public:
             {
                 tr.preWarmUntilMs = 0;
                 tr.targetAndroid = false;
+                tr.pcFallbackUntilMs = std::max(tr.pcFallbackUntilMs, snap.nowMs + 1800);
             }
             d.useAndroid = tr.targetAndroid;
             d.preWarmLocal = false;
@@ -555,6 +564,7 @@ private:
         int      recentGlitches       = 0;
         int      consecutiveFallbacks = 0;
         int64_t  cooldownUntilMs      = 0;
+        int64_t  pcFallbackUntilMs    = 0;
         int64_t  preWarmUntilMs       = 0;
         int64_t  lastUpdateMs         = 0;
     };
@@ -581,6 +591,7 @@ private:
         int64_t      bwProbeStartMs          = 0;
         int64_t      lastBaseRttRefreshMs    = 0;
         int64_t      scriptLoadGraceUntilMs  = 0;
+        int64_t      bwBackoffGraceUntilMs   = 0;
         int64_t      lastCongestionMs        = 0;
         int64_t      congestionWindowStartMs = 0;
         int64_t      congestionDangerUntilMs = 0;
@@ -604,7 +615,7 @@ private:
     };
 
     static float defaultBaseBw(bool isAoa) { return isAoa ? 22.0f : 18.0f; }
-    static float softBwFloor(bool isAoa)   { return isAoa ? 16.0f : 12.0f; }
+    static float softBwFloor(bool isAoa)   { return isAoa ? 19.0f : 12.0f; }
     static float maxBwCap(bool isAoa)      { return isAoa ? 80.0f : 40.0f; }
     static float effectiveBaseRtt(const PhoneEntry& dev)
     {
@@ -644,12 +655,16 @@ private:
             auto& tr = kv.second;
             if (!tr.connected)
             {
+                if (tr.targetAndroid)
+                    tr.pcFallbackUntilMs = std::max(tr.pcFallbackUntilMs, nowMs + 1800);
                 tr.targetAndroid = false;
                 tr.preWarmUntilMs = 0;
                 continue;
             }
             if (tr.isSilent && !tr.isOfflineRender)
             {
+                if (tr.targetAndroid)
+                    tr.pcFallbackUntilMs = std::max(tr.pcFallbackUntilMs, nowMs + 1800);
                 tr.targetAndroid = false;
                 tr.preWarmUntilMs = 0;
             }
@@ -785,7 +800,7 @@ private:
                     {
                         auto& tr = kv.second;
                         if (tr.port != port || !tr.connected || tr.targetAndroid || tr.isSilent || tr.isOfflineRender) continue;
-                        if (tr.preWarmUntilMs > 0 || nowMs < tr.cooldownUntilMs) continue;
+                        if (tr.preWarmUntilMs > 0 || nowMs < tr.cooldownUntilMs || nowMs < tr.pcFallbackUntilMs) continue;
                         if (tr.estLoadPct <= cpuHeadroom && tr.estBwMBs <= bwHeadroom)
                         {
                             if (!best || tr.roiScore > best->roiScore)
