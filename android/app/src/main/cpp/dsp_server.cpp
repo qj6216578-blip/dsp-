@@ -675,8 +675,8 @@ void handleMuxConnection(int fd) {
             if (sp.poly_count >= 3 && sp.poly_count <= remotejsfx::SandboxReverbEngine::kMaxPolyVerts) {
                 rp.polyCount = static_cast<int>(sp.poly_count);
                 for (int i = 0; i < rp.polyCount; ++i) {
-                    rp.polyX[i] = std::clamp(sp.poly_x[i], 0.0f, 1.0f);
-                    rp.polyZ[i] = std::clamp(sp.poly_z[i], 0.0f, 1.0f);
+                    rp.polyX[i] = std::clamp(sp.poly_x[i], -0.45f, 1.45f);
+                    rp.polyZ[i] = std::clamp(sp.poly_z[i], -0.45f, 1.45f);
                 }
             }
             {
@@ -1110,5 +1110,24 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxPollRemoteParams(JNIEnv* env, jobjec
     out[54] = sp.src_yaw;
     jfloatArray arr = env->NewFloatArray(55);
     env->SetFloatArrayRegion(arr, 0, 55, out);
+    return arr;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxTakeAudioLevels(JNIEnv* env, jobject) {
+    float maxL = 0.0f, maxR = 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        for (auto& kv : gSandboxInstances) {
+            if (!kv.second) continue;
+            float l = 0.0f, r = 0.0f;
+            kv.second->takeAudioEnvelopes(l, r);
+            if (l > maxL) maxL = l;
+            if (r > maxR) maxR = r;
+        }
+    }
+    float out[2] = { maxL, maxR };
+    jfloatArray arr = env->NewFloatArray(2);
+    env->SetFloatArrayRegion(arr, 0, 2, out);
     return arr;
 }

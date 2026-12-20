@@ -129,8 +129,8 @@ public:
         const int n = std::clamp(count, 3, kMaxPolyVerts);
         params_.polyCount = n;
         for (int i = 0; i < n; ++i) {
-            params_.polyX[i] = std::clamp(xs[i], 0.0f, 1.0f);
-            params_.polyZ[i] = std::clamp(zs[i], 0.0f, 1.0f);
+            params_.polyX[i] = std::clamp(xs[i], -0.45f, 1.45f);
+            params_.polyZ[i] = std::clamp(zs[i], -0.45f, 1.45f);
         }
         rebuildAcousticsLocked();
     }
@@ -186,6 +186,11 @@ public:
         return metrics_;
     }
 
+    void takeAudioEnvelopes(float& outL, float& outR) {
+        outL = envPeakL_.exchange(0.0f, std::memory_order_acq_rel);
+        outR = envPeakR_.exchange(0.0f, std::memory_order_acq_rel);
+    }
+
     int renderAuditionInterleaved(float* outStereo, int numFrames) {
         if (!outStereo || numFrames <= 0) return 0;
         if (!enabled_.load(std::memory_order_acquire)) {
@@ -193,6 +198,7 @@ public:
             return 0;
         }
         std::lock_guard<std::mutex> lk(mutex_);
+        float blkMaxL = 0.0f, blkMaxR = 0.0f;
         for (int i = 0; i < numFrames; ++i) {
             float dryL = 0.0f, dryR = 0.0f;
             if (exciterActive_) {
@@ -205,11 +211,18 @@ public:
                     dryR = e;
                 }
             }
+            const float al = std::fabs(dryL), ar = std::fabs(dryR);
+            if (al > blkMaxL) blkMaxL = al;
+            if (ar > blkMaxR) blkMaxR = ar;
             float outL = 0.0f, outR = 0.0f;
             processFrameLocked(dryL, dryR, outL, outR);
             outStereo[i * 2]     = softClip(outL);
             outStereo[i * 2 + 1] = softClip(outR);
         }
+        float curL = envPeakL_.load(std::memory_order_relaxed);
+        while (blkMaxL > curL && !envPeakL_.compare_exchange_weak(curL, blkMaxL, std::memory_order_relaxed)) {}
+        float curR = envPeakR_.load(std::memory_order_relaxed);
+        while (blkMaxR > curR && !envPeakR_.compare_exchange_weak(curR, blkMaxR, std::memory_order_relaxed)) {}
         return numFrames * 2;
     }
 
@@ -223,12 +236,22 @@ public:
             return;
         }
         std::lock_guard<std::mutex> lk(mutex_);
+        float blkMaxL = 0.0f, blkMaxR = 0.0f;
         for (int i = 0; i < numFrames; ++i) {
+            const float xL = inL ? inL[i] : 0.0f;
+            const float xR = inR ? inR[i] : 0.0f;
+            const float al = std::fabs(xL), ar = std::fabs(xR);
+            if (al > blkMaxL) blkMaxL = al;
+            if (ar > blkMaxR) blkMaxR = ar;
             float l = 0.0f, r = 0.0f;
-            processFrameLocked(inL ? inL[i] : 0.0f, inR ? inR[i] : 0.0f, l, r);
+            processFrameLocked(xL, xR, l, r);
             outL[i] = softClip(l);
             outR[i] = softClip(r);
         }
+        float curL = envPeakL_.load(std::memory_order_relaxed);
+        while (blkMaxL > curL && !envPeakL_.compare_exchange_weak(curL, blkMaxL, std::memory_order_relaxed)) {}
+        float curR = envPeakR_.load(std::memory_order_relaxed);
+        while (blkMaxR > curR && !envPeakR_.compare_exchange_weak(curR, blkMaxR, std::memory_order_relaxed)) {}
     }
 
 private:
@@ -445,6 +468,175 @@ private:
         }
     }
 
+    struct ClutterObj { float x, z, rM; };
+
+    bool isPointInsidePolyLocked(float px, float pz) const {
+        const int n = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
+        bool inside = false;
+        for (int i = 0, j = n - 1; i < n; j = i++) {
+            const float xi = params_.polyX[i], zi = params_.polyZ[i];
+            const float xj = params_.polyX[j], zj = params_.polyZ[j];
+            const bool inter = ((zi > pz) != (zj > pz))
+                && (px < (xj - xi) * (pz - zi) / ((zj - zi) + 1e-6f) + xi);
+            if (inter) inside = !inside;
+        }
+        return inside;
+    }
+
+    float distToPolyEdgeMetersLocked(float nx, float nz) const {
+        const int n = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
+        const float W = params_.width, D = params_.depth;
+        const float px = nx * W, pz = nz * D;
+        float best = 1e9f;
+        for (int i = 0; i < n; ++i) {
+            const int j = (i + 1) % n;
+            const float ax = params_.polyX[i] * W, az = params_.polyZ[i] * D;
+            const float bx = params_.polyX[j] * W, bz = params_.polyZ[j] * D;
+            const float ex = bx - ax, ez = bz - az;
+            const float len2 = ex * ex + ez * ez;
+            const float t = (len2 > 1e-5f) ? std::clamp(((px - ax) * ex + (pz - az) * ez) / len2, 0.0f, 1.0f) : 0.0f;
+            const float d = std::hypot(px - (ax + ex * t), pz - (az + ez * t));
+            if (d < best) best = d;
+        }
+        return best;
+    }
+
+    void rebuildClutterLocked() {
+        clutterObjs_.clear();
+        const int targetCount = (params_.clutter > 0.04f) ? std::clamp(static_cast<int>(params_.clutter * 24.0f + 0.5f), 1, 24) : 0;
+        if (targetCount == 0) return;
+        const int n = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
+        float minX = params_.polyX[0], maxX = minX, minZ = params_.polyZ[0], maxZ = minZ;
+        for (int i = 1; i < n; ++i) {
+            minX = std::min(minX, params_.polyX[i]); maxX = std::max(maxX, params_.polyX[i]);
+            minZ = std::min(minZ, params_.polyZ[i]); maxZ = std::max(maxZ, params_.polyZ[i]);
+        }
+        // EXACT SAME deterministic seed & PRNG as PC and Android UI so sound == visual!
+        uint32_t rng = 0xA341316Cu ^ static_cast<uint32_t>(targetCount * 2654435761u);
+        auto nextF = [&rng]() -> float {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            return static_cast<float>(rng & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+        };
+        const float minClearM = 0.55f;
+        for (int i = 0; i < targetCount * 16 && static_cast<int>(clutterObjs_.size()) < targetCount; ++i) {
+            const float nx = minX + nextF() * (maxX - minX);
+            const float nz = minZ + nextF() * (maxZ - minZ);
+            const float rM = 0.16f + nextF() * 0.34f;
+            if (!isPointInsidePolyLocked(nx, nz)) continue;
+            if (distToPolyEdgeMetersLocked(nx, nz) < rM + 0.12f) continue;
+            const float xm = nx * params_.width, zm = nz * params_.depth;
+            if (std::hypot(xm - params_.srcX, zm - params_.srcZ) < minClearM + rM) continue;
+            if (std::hypot(xm - params_.micX, zm - params_.micZ) < minClearM + rM) continue;
+            clutterObjs_.push_back({ nx, nz, rM });
+        }
+    }
+
+    // Unified 2D ray-traced ER bounces matching the EXACT UI rays (walls + clutter obstacles + srcYaw)
+    void addUnifiedRayReflectionsLocked(float sx, float sy, float sz, bool fromRight,
+                                        float wallReflLow, float wallReflHigh) {
+        const int nPoly = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
+        const float W = params_.width, D = params_.depth;
+        const float roomSpan = std::max(W, D);
+        const float maxDist = std::clamp(roomSpan * 2.35f, 6.0f, 36.0f);
+        const int numRays = 12;
+        const float baseAim = std::atan2(std::cos(params_.srcYaw), std::sin(params_.srcYaw));
+        const float spread = static_cast<float>(52.0 * kPi / 180.0);
+        const float dy = sy - params_.micY;
+
+        for (int r = 0; r < numRays; ++r) {
+            const float frac = (static_cast<float>(r) / static_cast<float>(numRays - 1)) - 0.5f;
+            const float angle = (r % 4 == 0)
+                ? baseAim + frac * static_cast<float>(2.0 * kPi)
+                : baseAim + frac * spread * 2.0f;
+            float ox = sx, oz = sz;
+            float dx = std::cos(angle), dz = std::sin(angle);
+            float distSoFar = 0.0f;
+            float att = 1.0f;
+
+            for (int bounce = 0; bounce < 3 && distSoFar < maxDist; ++bounce) {
+                float bestT = 1e9f;
+                float hitNx = 0.0f, hitNz = 0.0f;
+                bool hitClutter = false;
+
+                for (int i = 0; i < nPoly; ++i) {
+                    const int j = (i + 1) % nPoly;
+                    const float ax = params_.polyX[i] * W, az = params_.polyZ[i] * D;
+                    const float bx = params_.polyX[j] * W, bz = params_.polyZ[j] * D;
+                    const float ex = bx - ax, ez = bz - az;
+                    const float denom = dx * ez - dz * ex;
+                    if (std::fabs(denom) < 1e-5f) continue;
+                    const float qx = ax - ox, qz = az - oz;
+                    const float t = (qx * ez - qz * ex) / denom;
+                    const float u = (qx * dz - qz * dx) / denom;
+                    if (t > 1e-3f && t < bestT && u >= 0.0f && u <= 1.0f) {
+                        bestT = t;
+                        const float elen = std::hypot(ex, ez);
+                        if (elen > 1e-5f) { hitNx = -ez / elen; hitNz = ex / elen; }
+                    }
+                }
+                for (const auto& ob : clutterObjs_) {
+                    const float cx = ob.x * W, cz = ob.z * D, rad = ob.rM;
+                    const float lx = ox - cx, lz = oz - cz;
+                    const float b = lx * dx + lz * dz;
+                    const float c = lx * lx + lz * lz - rad * rad;
+                    const float disc = b * b - c;
+                    if (disc <= 0.0f) continue;
+                    const float t = -b - std::sqrt(disc);
+                    if (t > 1e-3f && t < bestT) {
+                        bestT = t;
+                        const float hx = ox + dx * t, hz = oz + dz * t;
+                        const float inv = 1.0f / std::max(1e-4f, std::hypot(hx - cx, hz - cz));
+                        hitNx = (hx - cx) * inv;
+                        hitNz = (hz - cz) * inv;
+                        hitClutter = true;
+                    }
+                }
+                if (bestT > 1e8f) break;
+
+                const float hx = ox + dx * bestT;
+                const float hz = oz + dz * bestT;
+                distSoFar += bestT;
+                att *= hitClutter ? 0.68f : wallReflLow;
+
+                // Push real ER tap arriving at mic from this exact wall/clutter bounce point
+                const float mx = params_.micX - hx, mz = params_.micZ - hz;
+                const float dMic = std::sqrt(mx * mx + mz * mz + dy * dy);
+                const float totalD = distSoFar + dMic;
+                if (totalD > 0.2f && totalD < 80.0f) {
+                    float dL, dR, gL, gR, shL, shR;
+                    computeEarResponseLocked(hx - params_.micX, hz - params_.micZ, totalD, dL, dR, gL, gR, shL, shR);
+                    ErTap tap;
+                    tap.delayL = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
+                    tap.delayR = std::clamp(static_cast<int>(dR + 0.5f), 1, kMaxDelaySamples - 2);
+                    const float gainScale = (hitClutter ? 0.34f : 0.28f) / std::sqrt(static_cast<float>(numRays));
+                    tap.gainL = gL * att * gainScale;
+                    tap.gainR = gR * att * gainScale;
+                    const float rHigh = hitClutter ? 0.42f : wallReflHigh;
+                    tap.dampCoeff = std::clamp((1.0f - rHigh) * 0.72f + 0.28f + params_.clutter * 0.14f, 0.28f, 0.92f);
+                    tap.shadowL = shL;
+                    tap.shadowR = shR;
+                    tap.fromRightSrc = fromRight;
+                    erTaps_.push_back(tap);
+                }
+
+                // Exact same specular + clutter diffusion reflection as UI
+                if (dx * hitNx + dz * hitNz > 0.0f) { hitNx = -hitNx; hitNz = -hitNz; }
+                const float ndot = dx * hitNx + dz * hitNz;
+                dx -= 2.0f * ndot * hitNx;
+                dz -= 2.0f * ndot * hitNz;
+                if (hitClutter) {
+                    const float jitter = (((r * 37 + bounce * 19) % 11) - 5) * 0.065f;
+                    const float cj = std::cos(jitter), sj = std::sin(jitter);
+                    const float tx = dx * cj - dz * sj;
+                    const float tz = dx * sj + dz * cj;
+                    dx = tx; dz = tz;
+                }
+                ox = hx + hitNx * 1e-3f;
+                oz = hz + hitNz * 1e-3f;
+            }
+        }
+    }
+
     float sourceDirGainLocked(float toX, float toZ) const {
         const float dx = toX - params_.srcX;
         const float dz = toZ - params_.srcZ;
@@ -604,15 +796,18 @@ private:
         const float cReflL = std::sqrt(std::max(0.01f, 1.0f - cMat.alphaLow));
         const float cReflH = std::sqrt(std::max(0.01f, 1.0f - cMat.alphaHigh));
 
+        rebuildClutterLocked();
         if (params_.sourceMode == 1) {
             const float halfW = params_.srcWidth * 0.5f;
-            addPolygonReflectionsLocked(std::clamp(params_.srcX - halfW, 0.2f, W - 0.2f), params_.srcY, params_.srcZ,
-                                        false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
-            addPolygonReflectionsLocked(std::clamp(params_.srcX + halfW, 0.2f, W - 0.2f), params_.srcY, params_.srcZ,
-                                        true, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            const float lx = std::clamp(params_.srcX - halfW, 0.2f, W - 0.2f);
+            const float rx = std::clamp(params_.srcX + halfW, 0.2f, W - 0.2f);
+            addPolygonReflectionsLocked(lx, params_.srcY, params_.srcZ, false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            addPolygonReflectionsLocked(rx, params_.srcY, params_.srcZ, true,  wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            addUnifiedRayReflectionsLocked(lx, params_.srcY, params_.srcZ, false, wReflL, wReflH);
+            addUnifiedRayReflectionsLocked(rx, params_.srcY, params_.srcZ, true,  wReflL, wReflH);
         } else {
-            addPolygonReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ,
-                                        false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            addPolygonReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ, false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            addUnifiedRayReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ, false, wReflL, wReflH);
         }
 
         float minErMs = 999.0f;
@@ -768,6 +963,8 @@ private:
 
     mutable std::mutex mutex_;
     std::atomic<bool> enabled_{ false };
+    std::atomic<float> envPeakL_{ 0.0f };
+    std::atomic<float> envPeakR_{ 0.0f };
     float sampleRate_ = 48000.0f;
     Params params_{};
     Metrics metrics_{};
@@ -776,6 +973,7 @@ private:
     std::vector<float> erBufR_;
     int erWriteIdx_ = 0;
     std::vector<ErTap> erTaps_;
+    std::vector<ClutterObj> clutterObjs_;
 
     Allpass diffL_[kDiffStages];
     Allpass diffR_[kDiffStages];

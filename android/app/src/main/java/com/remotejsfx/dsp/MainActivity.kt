@@ -51,6 +51,7 @@ class MainActivity : AppCompatActivity() {
     external fun sandboxTriggerTest(exciterType: Int)
     external fun sandboxPullAudio(dst: FloatArray): Int
     external fun sandboxGetMetrics(): FloatArray?
+    external fun sandboxTakeAudioLevels(): FloatArray?
     external fun sandboxPollRemoteParams(lastSeq: Long): FloatArray?
     external fun updateSystemTelemetry(
         thermalHeadroom: Float,
@@ -122,6 +123,12 @@ class MainActivity : AppCompatActivity() {
                 // Always feed BOTH views so radar history, peak-hold, clip latches, and PAZ Max keep running in background
                 radarView.update(snap, redraw = (activeTab == 0))
                 pazView.update(snap, redraw = (activeTab == 1))
+            }
+            if (activeTab == 2) {
+                val lv = sandboxTakeAudioLevels()
+                if (lv != null && lv.size >= 2) {
+                    sandboxView.pushAudioEnergy(lv[0], lv[1])
+                }
             }
             val rp = sandboxPollRemoteParams(lastRemoteSandboxSeq)
             if (rp != null && rp.size >= 21) {

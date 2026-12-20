@@ -33,6 +33,7 @@ public:
     };
 
     std::function<void(const SandboxUiParams&)> onSendParams;
+    void pushAudioEnergy(float envL, float envR) { if (canvas_) canvas_->pushAudioEnergy(envL, envR); }
 
     SandboxReverbPanel()
     {
@@ -391,14 +392,47 @@ private:
         }
         ~BlueprintCanvas() override { stopTimer(); }
 
+        void reseedClutter() { lastClutterCount_ = -1; }
+
+        void pushAudioEnergy(float envL, float envR)
+        {
+            const auto& p = owner_.params_;
+            const float roomSpan = juce::jmax(p.width, p.depth);
+            const float maxDist = juce::jlimit(6.0f, 36.0f, roomSpan * 2.35f);
+            auto toIntensity = [](float peak) -> float {
+                if (peak < 0.008f) return 0.0f; // below -42 dBFS: silent
+                const float db = 20.0f * std::log10(peak);
+                return juce::jlimit(0.08f, 1.0f, (db + 42.0f) / 42.0f);
+            };
+            const float iL = (p.sourceMode == 1) ? toIntensity(envL) : toIntensity(juce::jmax(envL, envR));
+            const float iR = (p.sourceMode == 1) ? toIntensity(envR) : 0.0f;
+
+            if (iL > 0.0f && ((iL > prevIL_ * 1.25f + 0.08f) || coolL_ <= 0))
+            {
+                if (pulses_.size() < 28) pulses_.push_back({ 0.0f, iL, false, maxDist });
+                coolL_ = (iL > 0.65f) ? 3 : 5;
+            }
+            if (iR > 0.0f && ((iR > prevIR_ * 1.25f + 0.08f) || coolR_ <= 0))
+            {
+                if (pulses_.size() < 28) pulses_.push_back({ 0.0f, iR, true, maxDist });
+                coolR_ = (iR > 0.65f) ? 3 : 5;
+            }
+            prevIL_ = iL;
+            prevIR_ = iR;
+            if (coolL_ > 0) --coolL_;
+            if (coolR_ > 0) --coolR_;
+        }
+
         void timerCallback() override
         {
-            if (isShowing())
-            {
-                rayPhase_ += 0.015f;
-                if (rayPhase_ >= 1.0f) rayPhase_ -= 1.0f;
-                repaint();
-            }
+            if (!isShowing() || pulses_.empty()) return;
+            const float step = 0.28f; // meters per 30Hz tick (~8.4 m/s visual speed)
+            for (auto& pl : pulses_) pl.dist += step;
+            pulses_.erase(
+                std::remove_if(pulses_.begin(), pulses_.end(),
+                               [](const RayPulse& pl) { return pl.dist > pl.maxDist * 1.15f; }),
+                pulses_.end());
+            repaint();
         }
 
         void paint(juce::Graphics& g) override
@@ -431,19 +465,17 @@ private:
                 g.fillPath(roomPoly);
             } else { g.fillRect(roomRect_); }
 
-            // Clutter dots
-            if (p.clutter > 0.05f)
+            // Randomized organic clutter obstacles (also act as real ray scatterers!)
+            rebuildClutterIfNeeded();
+            for (const auto& ob : clutterItems_)
             {
-                const int dots = static_cast<int>(p.clutter * 28.0f);
-                g.setColour(juce::Colour(0x4464748b));
-                for (int i = 0; i < dots; ++i)
-                {
-                    const float fx = ((i * 73 + 19) % 89) / 100.0f + 0.055f;
-                    const float fz = ((i * 41 + 37) % 83) / 100.0f + 0.085f;
-                    const float r = 3.5f + (i % 3) * 1.5f;
-                    g.fillEllipse(roomRect_.getX() + fx * roomRect_.getWidth() - r,
-                                  roomRect_.getY() + fz * roomRect_.getHeight() - r, r * 2.0f, r * 2.0f);
-                }
+                const float ox = wx(ob.x * p.width);
+                const float oz = wz(ob.z * p.depth);
+                const float rr = juce::jmax(4.0f, ob.rM * scale_);
+                g.setColour(juce::Colour(0x4d475569));
+                g.fillEllipse(ox - rr, oz - rr, rr * 2.0f, rr * 2.0f);
+                g.setColour(juce::Colour(0x6694a3b8));
+                g.drawEllipse(ox - rr, oz - rr, rr * 2.0f, rr * 2.0f, 1.0f);
             }
 
             // Room blueprint border
@@ -473,28 +505,12 @@ private:
                 ems.push_back({ p.srcX, p.srcZ, "S", false });
             }
 
-            const float dashes[2] = { 6.0f, 5.0f };
             for (const auto& em : ems)
             {
                 const float sx = wx(em.x);
                 const float sz = wz(em.z);
-                g.setColour(juce::Colour(0xaae2e8f0));
-                g.drawLine(sx, sz, mx, mz, 1.3f);
-
-                const std::pair<float, float> imgs[4] = {
-                    { -em.x, em.z }, { 2.0f * p.width - em.x, em.z },
-                    { em.x, -em.z }, { em.x, 2.0f * p.depth - em.z }
-                };
-                g.setColour(juce::Colour(0x6638bdf8));
-                for (const auto& im : imgs)
-                {
-                    float hx = 0.0f, hz = 0.0f;
-                    if (intersectWall(im.first, im.second, p.micX, p.micZ, hx, hz))
-                    {
-                        g.drawDashedLine(juce::Line<float>(sx, sz, wx(hx), wz(hz)), dashes, 2, 1.2f);
-                        g.drawDashedLine(juce::Line<float>(wx(hx), wz(hz), mx, mz), dashes, 2, 1.2f);
-                    }
-                }
+                g.setColour(juce::Colour(0x55e2e8f0));
+                g.drawLine(sx, sz, mx, mz, 1.1f);
 
                 // Source directional emission fan + rotation handle
                 {
@@ -531,9 +547,26 @@ private:
             g.setFont(juce::Font(juce::FontOptions(12.0f, juce::Font::bold)));
             g.drawText("M", static_cast<int>(mx - 12), static_cast<int>(mz - 12), 24, 24, juce::Justification::centred);
 
-            // Resize handle
-            g.setColour(juce::Colour(0xff38bdf8));
-            g.fillRect(roomRect_.getRight() - 8.0f, roomRect_.getBottom() - 8.0f, 14.0f, 14.0f);
+            // Resize handle (diagonal grip + live WxD badge while dragging)
+            {
+                const float rx = roomRect_.getRight(), ry = roomRect_.getBottom();
+                g.setColour(dragMode_ == 3 ? juce::Colour(0xff7dd3fc) : juce::Colour(0xff38bdf8));
+                g.fillRoundedRectangle(rx - 9.0f, ry - 9.0f, 18.0f, 18.0f, 4.0f);
+                g.setColour(juce::Colour(0xff0b0f14));
+                g.drawLine(rx - 3.5f, ry + 4.5f, rx + 4.5f, ry - 3.5f, 1.8f);
+                g.drawLine(rx + 0.5f, ry + 4.5f, rx + 4.5f, ry + 0.5f, 1.8f);
+                if (dragMode_ == 3)
+                {
+                    const juce::String szTxt = juce::String(p.width, 1) + " x " + juce::String(p.depth, 1) + " m";
+                    g.setColour(juce::Colour(0xe60f172a));
+                    g.fillRoundedRectangle(rx + 12.0f, ry - 12.0f, 92.0f, 24.0f, 5.0f);
+                    g.setColour(juce::Colour(0xff38bdf8));
+                    g.drawRoundedRectangle(rx + 12.0f, ry - 12.0f, 92.0f, 24.0f, 5.0f, 1.2f);
+                    g.setColour(juce::Colour(0xffe2e8f0));
+                    g.setFont(juce::Font(juce::FontOptions(11.5f, juce::Font::bold)));
+                    g.drawText(szTxt, static_cast<int>(rx + 12), static_cast<int>(ry - 12), 92, 24, juce::Justification::centred);
+                }
+            }
 
             // Top-left blueprint header
             g.setColour(juce::Colour(0xff7dd3fc));
@@ -574,6 +607,7 @@ private:
             if (e.mods.isRightButtonDown() && hitVert >= 0 && owner_.polyPts_.size() > 3)
             {
                 owner_.polyPts_.erase(owner_.polyPts_.begin() + hitVert);
+                invalidateClutter();
                 owner_.syncState();
                 return;
             }
@@ -589,11 +623,27 @@ private:
             const float dSrcHandle = std::hypot(tx - sHx, ty - sHz);
             const float dMicHandle = std::hypot(tx - mHx, ty - mHz);
             const float dCorner = std::hypot(tx - roomRect_.getRight(), ty - roomRect_.getBottom());
+            float dSrcL = 1e9f, dSrcR = 1e9f;
+            if (p.sourceMode == 1)
+            {
+                const float hw = p.srcWidth * 0.5f;
+                dSrcL = std::hypot(tx - wx(juce::jlimit(0.2f, p.width - 0.2f, p.srcX - hw)), ty - wz(p.srcZ));
+                dSrcR = std::hypot(tx - wx(juce::jlimit(0.2f, p.width - 0.2f, p.srcX + hw)), ty - wz(p.srcZ));
+            }
             const float dSrc = std::hypot(tx - wx(p.srcX), ty - wz(p.srcZ));
             const float dMic = std::hypot(tx - wx(p.micX), ty - wz(p.micZ));
             if (dSrcHandle < 18.0f) dragMode_ = 5;
             else if (dMicHandle < 18.0f) dragMode_ = 6;
-            else if (dCorner < 24.0f) dragMode_ = 3;
+            else if (dCorner < 26.0f)
+            {
+                dragMode_ = 3;
+                resizeStartX_ = e.position.x;
+                resizeStartY_ = e.position.y;
+                resizeStartW_ = p.width;
+                resizeStartD_ = p.depth;
+                resizeStartScale_ = juce::jmax(16.0f, scale_);
+            }
+            else if (p.sourceMode == 1 && (dSrcL < 24.0f || dSrcR < 24.0f)) dragMode_ = (dSrcL <= dSrcR) ? 7 : 8;
             else if (dSrc < 26.0f) dragMode_ = 1;
             else if (dMic < 26.0f) dragMode_ = 2;
             else if (hitVert >= 0) { dragVertex_ = hitVert; dragMode_ = 4; }
@@ -603,8 +653,8 @@ private:
         void mouseDoubleClick(const juce::MouseEvent& e) override
         {
             if (owner_.polyPts_.size() >= 16 || roomRect_.getWidth() < 20.0f || roomRect_.getHeight() < 20.0f) return;
-            const float nx = juce::jlimit(0.0f, 1.0f, (e.position.x - roomRect_.getX()) / roomRect_.getWidth());
-            const float nz = juce::jlimit(0.0f, 1.0f, (e.position.y - roomRect_.getY()) / roomRect_.getHeight());
+            const float nx = juce::jlimit(-0.45f, 1.45f, (e.position.x - roomRect_.getX()) / roomRect_.getWidth());
+            const float nz = juce::jlimit(-0.45f, 1.45f, (e.position.y - roomRect_.getY()) / roomRect_.getHeight());
             int bestEdge = -1;
             float bestDist = 0.14f;
             for (int i = 0; i < static_cast<int>(owner_.polyPts_.size()); ++i)
@@ -620,6 +670,7 @@ private:
             if (bestEdge >= 0)
             {
                 owner_.polyPts_.insert(owner_.polyPts_.begin() + bestEdge + 1, { nx, nz });
+                invalidateClutter();
                 owner_.syncState();
             }
         }
@@ -633,6 +684,15 @@ private:
                 p.srcZ = juce::jlimit(0.3f, p.depth - 0.3f, (e.position.y - roomRect_.getY()) / scale_);
                 owner_.syncState();
             }
+            else if (dragMode_ == 7 || dragMode_ == 8)
+            {
+                const float curX = (e.position.x - roomRect_.getX()) / scale_;
+                const float distFromMid = std::fabs(curX - p.srcX);
+                p.srcWidth = juce::jlimit(0.2f, juce::jmin(6.0f, p.width - 0.4f), distFromMid * 2.0f);
+                p.srcZ = juce::jlimit(0.3f, p.depth - 0.3f, (e.position.y - roomRect_.getY()) / scale_);
+                owner_.widthSlider_.setValue(p.srcWidth, juce::dontSendNotification);
+                owner_.syncState();
+            }
             else if (dragMode_ == 2)
             {
                 p.micX = juce::jlimit(0.3f, p.width - 0.3f, (e.position.x - roomRect_.getX()) / scale_);
@@ -644,8 +704,10 @@ private:
                 // Proportional scaling keeps S & M visually anchored in the room!
                 const float oldW = juce::jmax(0.5f, p.width);
                 const float oldD = juce::jmax(0.5f, p.depth);
-                const float nw = juce::jlimit(2.0f, 30.0f, (e.position.x - roomRect_.getX()) / scale_);
-                const float nd = juce::jlimit(2.0f, 30.0f, (e.position.y - roomRect_.getY()) / scale_);
+                const float dxM = (e.position.x - resizeStartX_) / resizeStartScale_;
+                const float dyM = (e.position.y - resizeStartY_) / resizeStartScale_;
+                const float nw = juce::jlimit(2.0f, 30.0f, resizeStartW_ + dxM);
+                const float nd = juce::jlimit(2.0f, 30.0f, resizeStartD_ + dyM);
                 const float rx = nw / oldW, rz = nd / oldD;
                 p.width = nw;
                 p.depth = nd;
@@ -668,15 +730,105 @@ private:
             }
             else if (dragMode_ == 4 && dragVertex_ >= 0 && dragVertex_ < static_cast<int>(owner_.polyPts_.size()))
             {
-                owner_.polyPts_[static_cast<size_t>(dragVertex_)].x = juce::jlimit(0.0f, 1.0f, (e.position.x - roomRect_.getX()) / roomRect_.getWidth());
-                owner_.polyPts_[static_cast<size_t>(dragVertex_)].y = juce::jlimit(0.0f, 1.0f, (e.position.y - roomRect_.getY()) / roomRect_.getHeight());
+                owner_.polyPts_[static_cast<size_t>(dragVertex_)].x = juce::jlimit(-0.45f, 1.45f, (e.position.x - roomRect_.getX()) / roomRect_.getWidth());
+                owner_.polyPts_[static_cast<size_t>(dragVertex_)].y = juce::jlimit(-0.45f, 1.45f, (e.position.y - roomRect_.getY()) / roomRect_.getHeight());
+                invalidateClutter();
                 owner_.syncState();
             }
         }
 
-        void mouseUp(const juce::MouseEvent&) override { dragMode_ = 0; dragVertex_ = -1; }
+        void mouseUp(const juce::MouseEvent&) override { dragMode_ = 0; dragVertex_ = -1; repaint(); }
 
     private:
+        struct ClutterItem { float x, z, rM; };
+
+        bool isPointInsidePolygon(float px, float pz) const
+        {
+            const int n = static_cast<int>(owner_.polyPts_.size());
+            if (n < 3) return px >= 0.0f && px <= 1.0f && pz >= 0.0f && pz <= 1.0f;
+            bool inside = false;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                const float xi = owner_.polyPts_[static_cast<size_t>(i)].x;
+                const float zi = owner_.polyPts_[static_cast<size_t>(i)].y;
+                const float xj = owner_.polyPts_[static_cast<size_t>(j)].x;
+                const float zj = owner_.polyPts_[static_cast<size_t>(j)].y;
+                const bool intersect = ((zi > pz) != (zj > pz))
+                    && (px < (xj - xi) * (pz - zi) / ((zj - zi) + 1e-6f) + xi);
+                if (intersect) inside = !inside;
+            }
+            return inside;
+        }
+
+        float distToPolygonEdgeMeters(float nx, float nz, float W, float D) const
+        {
+            const int n = static_cast<int>(owner_.polyPts_.size());
+            if (n < 3) return 10.0f;
+            const float px = nx * W, pz = nz * D;
+            float best = 1e9f;
+            for (int i = 0; i < n; ++i)
+            {
+                const int j = (i + 1) % n;
+                const float ax = owner_.polyPts_[static_cast<size_t>(i)].x * W;
+                const float az = owner_.polyPts_[static_cast<size_t>(i)].y * D;
+                const float bx = owner_.polyPts_[static_cast<size_t>(j)].x * W;
+                const float bz = owner_.polyPts_[static_cast<size_t>(j)].y * D;
+                const float ex = bx - ax, ez = bz - az;
+                const float len2 = ex * ex + ez * ez;
+                const float t = (len2 > 1e-5f) ? juce::jlimit(0.0f, 1.0f, ((px - ax) * ex + (pz - az) * ez) / len2) : 0.0f;
+                const float d = std::hypot(px - (ax + ex * t), pz - (az + ez * t));
+                if (d < best) best = d;
+            }
+            return best;
+        }
+
+        void invalidateClutter() { lastClutterCount_ = -1; }
+
+        void rebuildClutterIfNeeded()
+        {
+            const auto& p = owner_.params_;
+            const int targetCount = (p.clutter > 0.04f) ? juce::jlimit(1, 24, static_cast<int>(p.clutter * 24.0f + 0.5f)) : 0;
+            if (targetCount == lastClutterCount_ && std::fabs(p.width - lastClutterW_) < 0.05f && std::fabs(p.depth - lastClutterD_) < 0.05f)
+                return;
+            lastClutterCount_ = targetCount;
+            lastClutterW_ = p.width;
+            lastClutterD_ = p.depth;
+            clutterItems_.clear();
+            if (targetCount == 0) return;
+
+            // Compute actual polygon bounding box so outward alcoves also get clutter
+            float minX = 0.0f, maxX = 1.0f, minZ = 0.0f, maxZ = 1.0f;
+            if (owner_.polyPts_.size() >= 3)
+            {
+                minX = maxX = owner_.polyPts_[0].x;
+                minZ = maxZ = owner_.polyPts_[0].y;
+                for (const auto& pt : owner_.polyPts_)
+                {
+                    minX = juce::jmin(minX, pt.x); maxX = juce::jmax(maxX, pt.x);
+                    minZ = juce::jmin(minZ, pt.y); maxZ = juce::jmax(maxZ, pt.y);
+                }
+            }
+
+            uint32_t rng = clutterSeed_ ^ static_cast<uint32_t>(targetCount * 2654435761u);
+            auto nextF = [&rng]() -> float {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                return static_cast<float>(rng & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+            };
+            const float minClearM = 0.55f;
+            for (int i = 0; i < targetCount * 16 && static_cast<int>(clutterItems_.size()) < targetCount; ++i)
+            {
+                const float nx = minX + nextF() * (maxX - minX);
+                const float nz = minZ + nextF() * (maxZ - minZ);
+                const float rM = 0.16f + nextF() * 0.34f;
+                if (!isPointInsidePolygon(nx, nz)) continue;
+                if (distToPolygonEdgeMeters(nx, nz, p.width, p.depth) < rM + 0.12f) continue;
+                const float xm = nx * p.width, zm = nz * p.depth;
+                if (std::hypot(xm - p.srcX, zm - p.srcZ) < minClearM + rM) continue;
+                if (std::hypot(xm - p.micX, zm - p.micZ) < minClearM + rM) continue;
+                clutterItems_.push_back({ nx, nz, rM });
+            }
+        }
+
         static void drawSector(juce::Graphics& g, float cx, float cy, float centerAng, float halfSpread,
                                float radius, juce::Colour col, float fillAlpha)
         {
@@ -757,36 +909,48 @@ private:
         template <typename EmVec>
         void drawAnimatedRays(juce::Graphics& g, const EmVec& ems)
         {
+            if (pulses_.empty()) return;
             const auto& p = owner_.params_;
             const int nPoly = static_cast<int>(owner_.polyPts_.size());
             if (nPoly < 3 || roomRect_.getWidth() < 10.0f || roomRect_.getHeight() < 10.0f) return;
 
             const float W = p.width, D = p.depth;
-            const int numRays = (ems.size() > 1) ? 10 : 16;
             const float roomSpan = juce::jmax(W, D);
-            const float maxDist = juce::jlimit(6.0f, 36.0f, roomSpan * 2.35f);
-            const float tailLen = juce::jlimit(1.4f, 6.5f, roomSpan * 0.52f);
-            const float sHead = rayPhase_ * maxDist;
-            const float sTail = sHead - tailLen;
+            const float baseTail = juce::jlimit(1.2f, 5.2f, roomSpan * 0.42f);
 
-            for (const auto& em : ems)
+            for (const auto& pl : pulses_)
             {
-                const juce::Colour dirCol(em.isR ? 0xfffb7185 : 0xfff59e0b);
-                const juce::Colour refCol(0xff38bdf8);
+                const int emIdx = (pl.isR && ems.size() > 1) ? 1 : 0;
+                if (emIdx >= static_cast<int>(ems.size())) continue;
+                const auto& em = ems[static_cast<size_t>(emIdx)];
+
+                const float inten = pl.intensity; // 0.08..1.0 from real audio volume
+                const int numRays = (inten > 0.65f) ? 12 : ((inten > 0.35f) ? 8 : 5);
+                const float tailLen = baseTail * (0.55f + 0.65f * inten);
+                const float sHead = pl.dist;
+                const float sTail = sHead - tailLen;
+
+                // Loudness -> color depth: quiet=pale soft, loud=deep vivid saturated
+                const juce::Colour paleDir = em.isR ? juce::Colour(0xfffecdd3) : juce::Colour(0xfffef08a);
+                const juce::Colour deepDir = em.isR ? juce::Colour(0xffe11d48) : juce::Colour(0xffd97706);
+                const juce::Colour dirCol = paleDir.interpolatedWith(deepDir, inten);
+                const juce::Colour refCol = juce::Colour(0xffbae6fd).interpolatedWith(juce::Colour(0xff0284c7), inten);
+                const float alphaGain = 0.30f + 0.70f * inten;
 
                 for (int r = 0; r < numRays; ++r)
                 {
                     const float baseAim = std::atan2(std::cos(p.srcYaw), std::sin(p.srcYaw));
                     const float spread = juce::degreesToRadians(52.0f);
                     const float frac = (numRays > 1) ? (static_cast<float>(r) / static_cast<float>(numRays - 1) - 0.5f) : 0.0f;
-                    const float angle = (r % 5 == 0)
+                    const float angle = (r % 4 == 0)
                         ? baseAim + frac * juce::MathConstants<float>::twoPi
                         : baseAim + frac * spread * 2.0f;
                     float ox = em.x, oz = em.z;
                     float dx = std::cos(angle), dz = std::sin(angle);
                     float distSoFar = 0.0f;
+                    const int maxBounces = (inten > 0.45f) ? 3 : 2;
 
-                    for (int bounce = 0; bounce < 3 && distSoFar < maxDist; ++bounce)
+                    for (int bounce = 0; bounce < maxBounces && distSoFar < pl.maxDist; ++bounce)
                     {
                         float bestT = 1e9f;
                         float hitNx = 0.0f, hitNz = 0.0f;
@@ -810,6 +974,31 @@ private:
                                 if (elen > 1e-5f) { hitNx = -ez / elen; hitNz = ex / elen; }
                             }
                         }
+                        // Check ray-circle intersections with clutter obstacles
+                        bool hitClutter = false;
+                        for (const auto& ob : clutterItems_)
+                        {
+                            const float cx = ob.x * W;
+                            const float cz = ob.z * D;
+                            const float rad = ob.rM;
+                            const float lx = ox - cx;
+                            const float lz = oz - cz;
+                            const float b = lx * dx + lz * dz;
+                            const float c = lx * lx + lz * lz - rad * rad;
+                            const float disc = b * b - c;
+                            if (disc <= 0.0f) continue;
+                            const float t = -b - std::sqrt(disc);
+                            if (t > 1e-3f && t < bestT)
+                            {
+                                bestT = t;
+                                const float hx = ox + dx * t;
+                                const float hz = oz + dz * t;
+                                const float inv = 1.0f / juce::jmax(1e-4f, std::hypot(hx - cx, hz - cz));
+                                hitNx = (hx - cx) * inv;
+                                hitNz = (hz - cz) * inv;
+                                hitClutter = true;
+                            }
+                        }
                         if (bestT > 1e8f) break;
 
                         const float nx = ox + dx * bestT;
@@ -817,22 +1006,20 @@ private:
                         const float d0 = distSoFar;
                         const float d1 = distSoFar + bestT;
 
-                        // Draw wall bounce ripple ring right when ray hits wall
-                        if (bounce < 2 && sHead >= d1 && sHead <= d1 + tailLen * 0.45f)
+                        if (bounce < maxBounces - 1 && sHead >= d1 && sHead <= d1 + tailLen * 0.45f)
                         {
                             const float k = (sHead - d1) / (tailLen * 0.45f);
-                            const float rad = 3.0f + k * 9.0f;
-                            g.setColour(refCol.withAlpha((1.0f - k) * 0.65f));
-                            g.drawEllipse(wx(nx) - rad, wz(nz) - rad, rad * 2.0f, rad * 2.0f, 1.4f);
+                            const float rad = (2.5f + 2.0f * inten) + k * (7.0f + 7.0f * inten);
+                            g.setColour(refCol.withAlpha((1.0f - k) * 0.72f * alphaGain));
+                            g.drawEllipse(wx(nx) - rad, wz(nz) - rad, rad * 2.0f, rad * 2.0f, 1.0f + 0.9f * inten);
                         }
 
-                        // Draw tail overlap on this segment
                         const float ov0 = juce::jmax(d0, sTail);
                         const float ov1 = juce::jmin(d1, sHead);
                         if (ov1 > ov0 && bestT > 1e-4f)
                         {
                             const juce::Colour baseCol = (bounce == 0) ? dirCol : refCol;
-                            const int steps = 6;
+                            const int steps = 5;
                             for (int st = 0; st < steps; ++st)
                             {
                                 const float sa = ov0 + (ov1 - ov0) * (static_cast<float>(st) / steps);
@@ -840,35 +1027,43 @@ private:
                                 const float fa = (sa - d0) / bestT;
                                 const float fb = (sb - d0) / bestT;
                                 const float life = juce::jlimit(0.0f, 1.0f, (sb - sTail) / tailLen);
-                                const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.78f : 0.52f);
-                                const float alpha = life * life * bounceAtt * 0.85f;
-                                g.setColour(baseCol.withAlpha(alpha));
+                                const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.78f : 0.50f);
+                                g.setColour(baseCol.withAlpha(life * life * bounceAtt * 0.90f * alphaGain));
                                 g.drawLine(wx(ox + (nx - ox) * fa), wz(oz + (nz - oz) * fa),
                                            wx(ox + (nx - ox) * fb), wz(oz + (nz - oz) * fb),
-                                           1.0f + life * 1.8f);
+                                           (0.8f + 0.9f * inten) + life * (1.2f + 1.4f * inten));
                             }
                         }
 
-                        // Glowing dot head
                         if (sHead >= d0 && sHead <= d1 && bestT > 1e-4f)
                         {
                             const float fh = (sHead - d0) / bestT;
                             const float hx = wx(ox + (nx - ox) * fh);
                             const float hz = wz(oz + (nz - oz) * fh);
                             const juce::Colour headCol = (bounce == 0) ? dirCol : refCol;
-                            const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.82f : 0.58f);
-                            g.setColour(headCol.withAlpha(0.32f * bounceAtt));
-                            g.fillEllipse(hx - 6.0f, hz - 6.0f, 12.0f, 12.0f);
-                            g.setColour(juce::Colours::white.withAlpha(0.92f * bounceAtt));
-                            g.fillEllipse(hx - 2.2f, hz - 2.2f, 4.4f, 4.4f);
+                            const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.84f : 0.56f);
+                            const float haloR = 4.0f + 5.5f * inten;
+                            const float coreR = 1.6f + 2.0f * inten;
+                            g.setColour(headCol.withAlpha(0.42f * bounceAtt * alphaGain));
+                            g.fillEllipse(hx - haloR, hz - haloR, haloR * 2.0f, haloR * 2.0f);
+                            g.setColour(headCol.interpolatedWith(juce::Colours::white, 0.35f + 0.35f * (1.0f - inten)).withAlpha(0.95f * bounceAtt * alphaGain));
+                            g.fillEllipse(hx - coreR, hz - coreR, coreR * 2.0f, coreR * 2.0f);
                         }
 
-                        // Specular reflect
                         const float dot = dx * hitNx + dz * hitNz;
                         if (dot > 0.0f) { hitNx = -hitNx; hitNz = -hitNz; }
                         const float ndot = dx * hitNx + dz * hitNz;
                         dx = dx - 2.0f * ndot * hitNx;
                         dz = dz - 2.0f * ndot * hitNz;
+                        if (hitClutter)
+                        {
+                            // Subtle organic diffusion scatter on furniture/clutter hit
+                            const float jitter = (((r * 37 + bounce * 19) % 11) - 5) * 0.065f;
+                            const float cj = std::cos(jitter), sj = std::sin(jitter);
+                            const float tx = dx * cj - dz * sj;
+                            const float tz = dx * sj + dz * cj;
+                            dx = tx; dz = tz;
+                        }
                         ox = nx + hitNx * 1e-3f;
                         oz = nz + hitNz * 1e-3f;
                         distSoFar = d1;
@@ -880,7 +1075,7 @@ private:
         void computeTransform(float w, float h)
         {
             const auto& p = owner_.params_;
-            const float padL = w * 0.08f, padR = w * 0.08f, padT = 60.0f, padB = 98.0f;
+            const float padL = w * 0.14f, padR = w * 0.14f, padT = 74.0f, padB = 112.0f;
             const float availW = juce::jmax(80.0f, w - padL - padR);
             const float availH = juce::jmax(80.0f, h - padT - padB);
             scale_ = juce::jmin(availW / p.width, availH / p.depth);
@@ -941,7 +1136,17 @@ private:
         juce::Rectangle<float> roomRect_;
         float scale_ = 1.0f;
         int dragMode_ = 0;
-        float rayPhase_ = 0.0f;
+        float resizeStartX_ = 0.0f, resizeStartY_ = 0.0f;
+        float resizeStartW_ = 5.5f, resizeStartD_ = 7.0f;
+        float resizeStartScale_ = 32.0f;
+        struct RayPulse { float dist; float intensity; bool isR; float maxDist; };
+        std::vector<RayPulse> pulses_;
+        float prevIL_ = 0.0f, prevIR_ = 0.0f;
+        int coolL_ = 0, coolR_ = 0;
+        std::vector<ClutterItem> clutterItems_;
+        int lastClutterCount_ = -1;
+        float lastClutterW_ = -1.0f, lastClutterD_ = -1.0f;
+        uint32_t clutterSeed_ = 0xA341316Cu;
         int dragVertex_ = -1;
     };
 

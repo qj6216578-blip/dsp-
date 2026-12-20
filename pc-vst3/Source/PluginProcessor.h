@@ -80,6 +80,8 @@ public:
     void setMeterOnlyMode(bool enabled) { meterOnlyMode_.store(enabled, std::memory_order_relaxed); }
     bool isMeterOnlyMode() const { return meterOnlyMode_.load(std::memory_order_relaxed); }
     uint32_t getInstanceId() const { return instanceId_; }
+    float takeInputEnvL() { return inputEnvPeakL_.exchange(0.0f, std::memory_order_acq_rel); }
+    float takeInputEnvR() { return inputEnvPeakR_.exchange(0.0f, std::memory_order_acq_rel); }
     void setPhoneMonitorEnabled(bool enabled) { phoneMonitorEnabled_.store(enabled, std::memory_order_relaxed); }
     bool isPhoneMonitorEnabled() const { return phoneMonitorEnabled_.load(std::memory_order_relaxed); }
 
@@ -151,6 +153,8 @@ private:
     int silentBlockStreak_ = 0;
     float crossfadeMix_ = 0.0f;
     uint32_t instanceId_ = 1;
+    std::atomic<float> inputEnvPeakL_{0.0f};
+    std::atomic<float> inputEnvPeakR_{0.0f};
     std::atomic<uint32_t> scriptVersion_{ 0 };
 
     std::atomic<double> currentSampleRate_{ 48000.0 };

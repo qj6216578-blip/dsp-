@@ -317,6 +317,10 @@ class SandboxReverbView(
         blueprintCanvas.invalidate()
     }
 
+    fun pushAudioEnergy(envL: Float, envR: Float) {
+        blueprintCanvas.pushAudioEnergy(envL, envR)
+    }
+
     fun applyRemoteParams(arr: FloatArray) {
         if (arr.size < 21) return
         roomW = arr[1].coerceIn(2.0f, 30.0f)
@@ -342,9 +346,10 @@ class SandboxReverbView(
         if (arr.size >= 54) {
             val pc = arr[21].toInt()
             if (pc in 3..16) {
+                blueprintCanvas.invalidateClutter()
                 polyPts.clear()
                 for (i in 0 until pc) {
-                    polyPts.add(Pair(arr[22 + i].coerceIn(0f, 1f), arr[38 + i].coerceIn(0f, 1f)))
+                    polyPts.add(Pair(arr[22 + i].coerceIn(-0.45f, 1.45f), arr[38 + i].coerceIn(-0.45f, 1.45f)))
                 }
             }
         }
@@ -369,6 +374,7 @@ class SandboxReverbView(
 
     private fun applyPreset(idx: Int) {
         activePresetIdx = idx
+        blueprintCanvas.reseedClutter()
         val pr = PRESETS[idx]
         roomW = pr.w
         roomD = pr.d
@@ -547,8 +553,18 @@ class SandboxReverbView(
         private var scale = 1f
         private var dragMode = 0 // 0=none, 1=src, 2=mic, 3=resizeCorner, 4=vertex
         private var dragVertexIdx = -1
+        private var resizeStartX = 0f
+        private var resizeStartY = 0f
+        private var resizeStartW = 5.5f
+        private var resizeStartD = 7.0f
+        private var resizeStartScale = 40f
         private var lastTapMs = 0L
-        private var rayPhase = 0f
+        private data class RayPulse(var dist: Float, val intensity: Float, val isR: Boolean, val maxDist: Float)
+        private val pulses = mutableListOf<RayPulse>()
+        private var prevIL = 0f
+        private var prevIR = 0f
+        private var coolL = 0
+        private var coolR = 0
         private val rayTailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
@@ -558,12 +574,49 @@ class SandboxReverbView(
             style = Paint.Style.STROKE
             strokeWidth = 2.4f
         }
+
+        fun pushAudioEnergy(envL: Float, envR: Float) {
+            val roomSpan = max(roomW, roomD)
+            val maxDist = (roomSpan * 2.35f).coerceIn(6f, 36f)
+            fun toInten(peak: Float): Float {
+                if (peak < 0.008f) return 0f
+                val db = (20.0 * kotlin.math.log10(peak.toDouble())).toFloat()
+                return ((db + 42f) / 42f).coerceIn(0.08f, 1.0f)
+            }
+            val iL = if (sourceMode == 1) toInten(envL) else toInten(max(envL, envR))
+            val iR = if (sourceMode == 1) toInten(envR) else 0f
+            var spawned = false
+            if (iL > 0f && ((iL > prevIL * 1.25f + 0.08f) || coolL <= 0)) {
+                if (pulses.size < 28) pulses.add(RayPulse(0f, iL, false, maxDist))
+                coolL = if (iL > 0.65f) 3 else 5
+                spawned = true
+            }
+            if (iR > 0f && ((iR > prevIR * 1.25f + 0.08f) || coolR <= 0)) {
+                if (pulses.size < 28) pulses.add(RayPulse(0f, iR, true, maxDist))
+                coolR = if (iR > 0.65f) 3 else 5
+                spawned = true
+            }
+            prevIL = iL; prevIR = iR
+            if (coolL > 0) coolL--
+            if (coolR > 0) coolR--
+            if (spawned && isAttachedToWindow && visibility == View.VISIBLE) {
+                removeCallbacks(animTick)
+                post(animTick)
+            }
+        }
+
         private val animTick = object : Runnable {
             override fun run() {
-                if (isAttachedToWindow && visibility == View.VISIBLE) {
-                    rayPhase = (rayPhase + 0.015f) % 1.0f
+                if (isAttachedToWindow && visibility == View.VISIBLE && pulses.isNotEmpty()) {
+                    val step = 0.28f
+                    val it = pulses.iterator()
+                    while (it.hasNext()) {
+                        val pl = it.next()
+                        pl.dist += step
+                        if (pl.dist > pl.maxDist * 1.15f) it.remove()
+                    }
                     invalidate()
-                    postDelayed(this, 33L)
+                    if (pulses.isNotEmpty()) postDelayed(this, 33L)
                 }
             }
         }
@@ -645,15 +698,16 @@ class SandboxReverbView(
                 canvas.drawRect(roomRect, roomFill)
             }
 
-            // Subtle clutter dots inside room
-            if (clutter > 0.05f) {
-                val dotCount = (clutter * 28).toInt()
-                val dp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#3364748B") }
-                for (i in 0 until dotCount) {
-                    val fx = ((i * 73 + 19) % 89) / 100f + 0.055f
-                    val fz = ((i * 41 + 37) % 83) / 100f + 0.085f
-                    canvas.drawCircle(roomRect.left + fx * roomRect.width(), roomRect.top + fz * roomRect.height(), 5f + (i % 3) * 2.5f, dp)
-                }
+            // Randomized organic clutter obstacles (also act as real ray scatterers!)
+            rebuildClutterIfNeeded()
+            val cFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#4D475569"); style = Paint.Style.FILL }
+            val cStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#6694A3B8"); style = Paint.Style.STROKE; strokeWidth = 2f }
+            for (ob in clutterItems) {
+                val ox = wx(ob.x * roomW)
+                val oz = wz(ob.z * roomD)
+                val rr = max(7f, ob.rM * scale)
+                canvas.drawCircle(ox, oz, rr, cFill)
+                canvas.drawCircle(ox, oz, rr, cStroke)
             }
 
             if (polyPts.size >= 3) {
@@ -683,24 +737,9 @@ class SandboxReverbView(
             for ((ex, ez, tag) in emitters) {
                 val sx = wx(ex)
                 val sz = wz(ez)
-                // Direct path
+                // Direct path (subtle guide line; dashed reflection guides removed)
+                directPaint.alpha = 85
                 canvas.drawLine(sx, sz, mx, mz, directPaint)
-                // 4 wall specular reflection bounce points via image method
-                val bounces = arrayOf(
-                    Pair(-ex, ez),
-                    Pair(2f * roomW - ex, ez),
-                    Pair(ex, -ez),
-                    Pair(ex, 2f * roomD - ez)
-                )
-                for ((ix, iz) in bounces) {
-                    val hit = intersectWall(ix, iz, micX, micZ)
-                    if (hit != null) {
-                        val hx = wx(hit.first)
-                        val hz = wz(hit.second)
-                        canvas.drawLine(sx, sz, hx, hz, rayPaint)
-                        canvas.drawLine(hx, hz, mx, mz, rayPaint)
-                    }
-                }
                 // Source directional emission fan + rotation handle
                 val sBaseAng = kotlin.math.atan2(kotlin.math.cos(srcYaw), kotlin.math.sin(srcYaw))
                 val sColRgb = if (tag == "R") 0xFB7185 else 0xF59E0B
@@ -735,8 +774,39 @@ class SandboxReverbView(
             labelPaint.color = Color.parseColor("#0B0F14")
             canvas.drawText("M", mx, mz + 8f, labelPaint)
 
-            // Resize handle at bottom-right corner
-            canvas.drawRect(roomRect.right - 14f, roomRect.bottom - 14f, roomRect.right + 10f, roomRect.bottom + 10f, handlePaint)
+            // Resize handle at bottom-right corner (diagonal grip + live WxD badge while dragging)
+            val rx = roomRect.right
+            val ry = roomRect.bottom
+            val gripBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (dragMode == 3) Color.parseColor("#7DD3FC") else Color.parseColor("#38BDF8")
+                style = Paint.Style.FILL
+            }
+            val gripLine = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#0B0F14")
+                strokeWidth = 3.2f
+                strokeCap = Paint.Cap.ROUND
+            }
+            canvas.drawRoundRect(RectF(rx - 18f, ry - 18f, rx + 18f, ry + 18f), 8f, 8f, gripBg)
+            canvas.drawLine(rx - 7f, ry + 9f, rx + 9f, ry - 7f, gripLine)
+            canvas.drawLine(rx + 1f, ry + 9f, rx + 9f, ry + 1f, gripLine)
+            if (dragMode == 3) {
+                val badge = RectF(rx - 150f, ry - 68f, rx - 4f, ry - 26f)
+                val bFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E60F172A") }
+                val bStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#38BDF8")
+                    style = Paint.Style.STROKE
+                    strokeWidth = 2f
+                }
+                canvas.drawRoundRect(badge, 10f, 10f, bFill)
+                canvas.drawRoundRect(badge, 10f, 10f, bStroke)
+                val bTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = Color.parseColor("#E2E8F0")
+                    textSize = 24f
+                    textAlign = Paint.Align.CENTER
+                    typeface = Typeface.DEFAULT_BOLD
+                }
+                canvas.drawText(String.format(Locale.US, "%.1f × %.1f m", roomW, roomD), badge.centerX(), badge.centerY() + 8f, bTxt)
+            }
 
             // Top-left blueprint caption
             tinyPaint.textAlign = Paint.Align.LEFT
@@ -754,6 +824,94 @@ class SandboxReverbView(
 
             // Bottom-left mini Z cross-section profile
             drawCrossSection(canvas, 18f, h - 118f, min(220f, w * 0.36f), 98f)
+        }
+
+        private data class ClutterItem(val x: Float, val z: Float, val rM: Float)
+        private val clutterItems = mutableListOf<ClutterItem>()
+        private var lastClutterCount = -1
+        private var lastClutterW = -1f
+        private var lastClutterD = -1f
+        private var clutterSeed = 0xA341316Cu.toInt()
+
+        fun reseedClutter() { lastClutterCount = -1 }
+
+        private fun isPointInsidePolygon(px: Float, pz: Float): Boolean {
+            val n = polyPts.size
+            if (n < 3) return px in 0f..1f && pz in 0f..1f
+            var inside = false
+            var j = n - 1
+            for (i in 0 until n) {
+                val xi = polyPts[i].first; val zi = polyPts[i].second
+                val xj = polyPts[j].first; val zj = polyPts[j].second
+                val intersect = ((zi > pz) != (zj > pz)) && (px < (xj - xi) * (pz - zi) / ((zj - zi) + 1e-6f) + xi)
+                if (intersect) inside = !inside
+                j = i
+            }
+            return inside
+        }
+
+        private fun distToPolygonEdgeMeters(nx: Float, nz: Float, W: Float, D: Float): Float {
+            val n = polyPts.size
+            if (n < 3) return 10f
+            val px = nx * W; val pz = nz * D
+            var best = 1e9f
+            for (i in 0 until n) {
+                val j = (i + 1) % n
+                val ax = polyPts[i].first * W; val az = polyPts[i].second * D
+                val bx = polyPts[j].first * W; val bz = polyPts[j].second * D
+                val ex = bx - ax; val ez = bz - az
+                val len2 = ex * ex + ez * ez
+                val t = if (len2 > 1e-5f) (((px - ax) * ex + (pz - az) * ez) / len2).coerceIn(0f, 1f) else 0f
+                val d = hypot(px - (ax + ex * t), pz - (az + ez * t))
+                if (d < best) best = d
+            }
+            return best
+        }
+
+        fun invalidateClutter() { lastClutterCount = -1 }
+
+        private fun rebuildClutterIfNeeded() {
+            val targetCount = if (clutter > 0.04f) (clutter * 24f + 0.5f).toInt().coerceIn(1, 24) else 0
+            if (targetCount == lastClutterCount && kotlin.math.abs(roomW - lastClutterW) < 0.05f && kotlin.math.abs(roomD - lastClutterD) < 0.05f) return
+            lastClutterCount = targetCount
+            lastClutterW = roomW
+            lastClutterD = roomD
+            clutterItems.clear()
+            if (targetCount == 0) return
+
+            var minX = 0f; var maxX = 1f; var minZ = 0f; var maxZ = 1f
+            if (polyPts.size >= 3) {
+                minX = polyPts[0].first; maxX = minX
+                minZ = polyPts[0].second; maxZ = minZ
+                for (pt in polyPts) {
+                    if (pt.first < minX) minX = pt.first
+                    if (pt.first > maxX) maxX = pt.first
+                    if (pt.second < minZ) minZ = pt.second
+                    if (pt.second > maxZ) maxZ = pt.second
+                }
+            }
+
+            var rng = clutterSeed xor (targetCount * 2654435761u.toInt())
+            fun nextF(): Float {
+                rng = rng xor (rng shl 13)
+                rng = rng xor (rng ushr 17)
+                rng = rng xor (rng shl 5)
+                return (rng and 0xFFFFFF).toFloat() / 16777216f
+            }
+            val minClear = 0.55f
+            var tries = 0
+            while (tries < targetCount * 16 && clutterItems.size < targetCount) {
+                tries++
+                val nx = minX + nextF() * (maxX - minX)
+                val nz = minZ + nextF() * (maxZ - minZ)
+                val rM = 0.16f + nextF() * 0.34f
+                if (!isPointInsidePolygon(nx, nz)) continue
+                if (distToPolygonEdgeMeters(nx, nz, roomW, roomD) < rM + 0.12f) continue
+                val xm = nx * roomW; val zm = nz * roomD
+                if (hypot(xm - srcX, zm - srcZ) < minClear + rM) continue
+                if (hypot(xm - micX, zm - micZ) < minClear + rM) continue
+                clutterItems.add(ClutterItem(nx, nz, rM))
+            }
         }
 
         private fun drawSector(
@@ -835,27 +993,46 @@ class SandboxReverbView(
             canvas.drawCircle(hx, hz, 4.5f, rayDotPaint)
         }
 
+        private fun lerpRgb(a: Int, b: Int, t: Float): Int {
+            val k = t.coerceIn(0f, 1f)
+            val ar = (a shr 16) and 0xFF; val ag = (a shr 8) and 0xFF; val ab = a and 0xFF
+            val br = (b shr 16) and 0xFF; val bg = (b shr 8) and 0xFF; val bb = b and 0xFF
+            val r = (ar + (br - ar) * k).toInt()
+            val g = (ag + (bg - ag) * k).toInt()
+            val bl = (ab + (bb - ab) * k).toInt()
+            return (r shl 16) or (g shl 8) or bl
+        }
+
         private fun drawAnimatedRays(canvas: Canvas, emitters: List<Triple<Float, Float, String>>) {
+            if (pulses.isEmpty()) return
             val nPoly = polyPts.size
             if (nPoly < 3 || roomRect.width() < 20f || roomRect.height() < 20f) return
             val W = roomW
             val D = roomD
-            val numRays = if (emitters.size > 1) 10 else 16
             val roomSpan = max(W, D)
-            val maxDist = (roomSpan * 2.35f).coerceIn(6f, 36f)
-            val tailLen = (roomSpan * 0.52f).coerceIn(1.4f, 6.5f)
-            val sHead = rayPhase * maxDist
-            val sTail = sHead - tailLen
+            val baseTail = (roomSpan * 0.42f).coerceIn(1.2f, 5.2f)
 
-            for ((ex0, ez0, tag) in emitters) {
-                val dirColor = if (tag == "R") 0xFB7185 else 0xF59E0B
-                val refColor = 0x38BDF8
+            for (pl in pulses) {
+                val emIdx = if (pl.isR && emitters.size > 1) 1 else 0
+                if (emIdx >= emitters.size) continue
+                val (ex0, ez0, tag) = emitters[emIdx]
+                val inten = pl.intensity
+                val numRays = if (inten > 0.65f) 12 else if (inten > 0.35f) 8 else 5
+                val tailLen = baseTail * (0.55f + 0.65f * inten)
+                val sHead = pl.dist
+                val sTail = sHead - tailLen
+                val paleDir = if (tag == "R") 0xFECDD3 else 0xFEF08A
+                val deepDir = if (tag == "R") 0xE11D48 else 0xD97706
+                val dirColor = lerpRgb(paleDir, deepDir, inten)
+                val refColor = lerpRgb(0xBAE6FD, 0x0284C7, inten)
+                val alphaGain = 0.30f + 0.70f * inten
+                val maxBounces = if (inten > 0.45f) 3 else 2
 
                 for (r in 0 until numRays) {
                     val baseAim = kotlin.math.atan2(kotlin.math.cos(srcYaw), kotlin.math.sin(srcYaw))
                     val spread = Math.toRadians(52.0).toFloat()
                     val frac = if (numRays > 1) (r.toFloat() / (numRays - 1) - 0.5f) else 0f
-                    val angle = if (r % 5 == 0) baseAim + frac * (2.0 * Math.PI).toFloat()
+                    val angle = if (r % 4 == 0) baseAim + frac * (2.0 * Math.PI).toFloat()
                                 else baseAim + frac * spread * 2f
                     var ox = ex0
                     var oz = ez0
@@ -864,7 +1041,7 @@ class SandboxReverbView(
                     var distSoFar = 0f
 
                     var bounce = 0
-                    while (bounce < 3 && distSoFar < maxDist) {
+                    while (bounce < maxBounces && distSoFar < pl.maxDist) {
                         var bestT = 1e9f
                         var hitNx = 0f
                         var hitNz = 0f
@@ -891,6 +1068,29 @@ class SandboxReverbView(
                                 }
                             }
                         }
+                        // Check ray-circle intersections with clutter obstacles
+                        var hitClutter = false
+                        for (ob in clutterItems) {
+                            val cx = ob.x * W
+                            val cz = ob.z * D
+                            val rad = ob.rM
+                            val lx = ox - cx
+                            val lz = oz - cz
+                            val b = lx * dx + lz * dz
+                            val c = lx * lx + lz * lz - rad * rad
+                            val disc = b * b - c
+                            if (disc <= 0f) continue
+                            val t = -b - kotlin.math.sqrt(disc)
+                            if (t > 1e-3f && t < bestT) {
+                                bestT = t
+                                val hx = ox + dx * t
+                                val hz = oz + dz * t
+                                val inv = 1f / max(1e-4f, hypot(hx - cx, hz - cz))
+                                hitNx = (hx - cx) * inv
+                                hitNz = (hz - cz) * inv
+                                hitClutter = true
+                            }
+                        }
                         if (bestT > 1e8f) break
 
                         val nx = ox + dx * bestT
@@ -898,31 +1098,30 @@ class SandboxReverbView(
                         val d0 = distSoFar
                         val d1 = distSoFar + bestT
                         val baseRgb = if (bounce == 0) dirColor else refColor
-                        val bounceAtt = when (bounce) { 0 -> 1.0f; 1 -> 0.78f; else -> 0.52f }
+                        val bounceAtt = when (bounce) { 0 -> 1.0f; 1 -> 0.78f; else -> 0.50f }
 
-                        // Expanding ripple ring when ray hits a wall
-                        if (bounce < 2 && sHead >= d1 && sHead <= d1 + tailLen * 0.45f) {
-                            val k = (sHead - d1) / (tailLen * 0.45f)
-                            val rad = 5f + k * 16f
-                            val a = ((1f - k) * 0.65f * 255f).toInt().coerceIn(0, 255)
+                        if (bounce < maxBounces - 1 && sHead >= d1 && sHead <= d1 + tailLen * 0.45f) {
+                            val kk = (sHead - d1) / (tailLen * 0.45f)
+                            val rad = (4f + 3.5f * inten) + kk * (12f + 12f * inten)
+                            val a = ((1f - kk) * 0.72f * alphaGain * 255f).toInt().coerceIn(0, 255)
                             rayRipplePaint.color = (a shl 24) or refColor
+                            rayRipplePaint.strokeWidth = 1.6f + 1.6f * inten
                             canvas.drawCircle(wx(nx), wz(nz), rad, rayRipplePaint)
                         }
 
-                        // Fading tail segments along this wall-to-wall path
                         val ov0 = max(d0, sTail)
                         val ov1 = min(d1, sHead)
                         if (ov1 > ov0 && bestT > 1e-4f) {
-                            val steps = 6
+                            val steps = 5
                             for (st in 0 until steps) {
                                 val sa = ov0 + (ov1 - ov0) * (st.toFloat() / steps)
                                 val sb = ov0 + (ov1 - ov0) * ((st + 1).toFloat() / steps)
                                 val fa = (sa - d0) / bestT
                                 val fb = (sb - d0) / bestT
                                 val life = ((sb - sTail) / tailLen).coerceIn(0f, 1f)
-                                val a = (life * life * bounceAtt * 0.88f * 255f).toInt().coerceIn(0, 255)
+                                val a = (life * life * bounceAtt * 0.90f * alphaGain * 255f).toInt().coerceIn(0, 255)
                                 rayTailPaint.color = (a shl 24) or baseRgb
-                                rayTailPaint.strokeWidth = 2.0f + life * 3.4f
+                                rayTailPaint.strokeWidth = (1.5f + 1.6f * inten) + life * (2.2f + 2.6f * inten)
                                 canvas.drawLine(
                                     wx(ox + (nx - ox) * fa), wz(oz + (nz - oz) * fa),
                                     wx(ox + (nx - ox) * fb), wz(oz + (nz - oz) * fb),
@@ -931,24 +1130,33 @@ class SandboxReverbView(
                             }
                         }
 
-                        // Glowing dot head
                         if (sHead >= d0 && sHead <= d1 && bestT > 1e-4f) {
                             val fh = (sHead - d0) / bestT
                             val hx = wx(ox + (nx - ox) * fh)
                             val hz = wz(oz + (nz - oz) * fh)
-                            val ha = (0.34f * bounceAtt * 255f).toInt().coerceIn(0, 255)
+                            val haloR = 7f + 10f * inten
+                            val coreR = 2.8f + 3.6f * inten
+                            val ha = (0.42f * bounceAtt * alphaGain * 255f).toInt().coerceIn(0, 255)
                             rayDotPaint.color = (ha shl 24) or baseRgb
-                            canvas.drawCircle(hx, hz, 11f, rayDotPaint)
-                            val wa = (0.94f * bounceAtt * 255f).toInt().coerceIn(0, 255)
-                            rayDotPaint.color = (wa shl 24) or 0xFFFFFF
-                            canvas.drawCircle(hx, hz, 4.5f, rayDotPaint)
+                            canvas.drawCircle(hx, hz, haloR, rayDotPaint)
+                            val coreRgb = lerpRgb(baseRgb, 0xFFFFFF, 0.35f + 0.35f * (1f - inten))
+                            val ca = (0.95f * bounceAtt * alphaGain * 255f).toInt().coerceIn(0, 255)
+                            rayDotPaint.color = (ca shl 24) or coreRgb
+                            canvas.drawCircle(hx, hz, coreR, rayDotPaint)
                         }
 
-                        // Specular reflection
                         if (dx * hitNx + dz * hitNz > 0f) { hitNx = -hitNx; hitNz = -hitNz }
                         val ndot = dx * hitNx + dz * hitNz
                         dx -= 2f * ndot * hitNx
                         dz -= 2f * ndot * hitNz
+                        if (hitClutter) {
+                            val jitter = (((r * 37 + bounce * 19) % 11) - 5) * 0.065f
+                            val cj = kotlin.math.cos(jitter)
+                            val sj = kotlin.math.sin(jitter)
+                            val tx = dx * cj - dz * sj
+                            val tz = dx * sj + dz * cj
+                            dx = tx; dz = tz
+                        }
                         ox = nx + hitNx * 1e-3f
                         oz = nz + hitNz * 1e-3f
                         distSoFar = d1
@@ -1045,6 +1253,7 @@ class SandboxReverbView(
                             val pz = roomRect.top + polyPts[i].second * roomRect.height()
                             if (hypot(tx - px, ty - pz) < 38f) {
                                 polyPts.removeAt(i)
+                                invalidateClutter()
                                 pushPolygon()
                                 return true
                             }
@@ -1053,8 +1262,8 @@ class SandboxReverbView(
 
                     // Double-tap near any wall inserts a new vertex
                     if (isDoubleTap && polyPts.size < 16 && roomRect.width() > 20f && roomRect.height() > 20f) {
-                        val nx = ((tx - roomRect.left) / roomRect.width()).coerceIn(0f, 1f)
-                        val nz = ((ty - roomRect.top) / roomRect.height()).coerceIn(0f, 1f)
+                        val nx = ((tx - roomRect.left) / roomRect.width()).coerceIn(-0.45f, 1.45f)
+                        val nz = ((ty - roomRect.top) / roomRect.height()).coerceIn(-0.45f, 1.45f)
                         var bestEdge = -1
                         var bestDist = 0.14f
                         for (i in polyPts.indices) {
@@ -1068,6 +1277,7 @@ class SandboxReverbView(
                         }
                         if (bestEdge >= 0) {
                             polyPts.add(bestEdge + 1, Pair(nx, nz))
+                            invalidateClutter()
                             pushPolygon()
                             return true
                         }
@@ -1084,6 +1294,13 @@ class SandboxReverbView(
                     val dSrcHandle = hypot(tx - sHx, ty - sHz)
                     val dMicHandle = hypot(tx - mHx, ty - mHz)
                     val dCorner = hypot(tx - roomRect.right, ty - roomRect.bottom)
+                    var dSrcL = 1e9f
+                    var dSrcR = 1e9f
+                    if (sourceMode == 1) {
+                        val hw = srcWidth * 0.5f
+                        dSrcL = hypot(tx - wx((srcX - hw).coerceIn(0.2f, roomW - 0.2f)), ty - wz(srcZ))
+                        dSrcR = hypot(tx - wx((srcX + hw).coerceIn(0.2f, roomW - 0.2f)), ty - wz(srcZ))
+                    }
                     val dSrc = hypot(tx - wx(srcX), ty - wz(srcZ))
                     val dMic = hypot(tx - wx(micX), ty - wz(micZ))
                     var hitVert = -1
@@ -1095,7 +1312,15 @@ class SandboxReverbView(
                     dragMode = when {
                         dSrcHandle < 38f -> 5
                         dMicHandle < 38f -> 6
-                        dCorner < 44f -> 3
+                        dCorner < 50f -> {
+                            resizeStartX = tx
+                            resizeStartY = ty
+                            resizeStartW = roomW
+                            resizeStartD = roomD
+                            resizeStartScale = max(22f, scale)
+                            3
+                        }
+                        sourceMode == 1 && (dSrcL < 44f || dSrcR < 44f) -> if (dSrcL <= dSrcR) 7 else 8
                         dSrc < 48f -> 1
                         dMic < 48f -> 2
                         hitVert >= 0 -> { dragVertexIdx = hitVert; 4 }
@@ -1109,6 +1334,14 @@ class SandboxReverbView(
                         srcX = ((tx - roomRect.left) / scale).coerceIn(0.3f, roomW - 0.3f)
                         srcZ = ((ty - roomRect.top) / scale).coerceIn(0.3f, roomD - 0.3f)
                         pushAll()
+                    } else if (dragMode == 7 || dragMode == 8) {
+                        val curX = (tx - roomRect.left) / scale
+                        val distFromMid = kotlin.math.abs(curX - srcX)
+                        srcWidth = (distFromMid * 2f).coerceIn(0.2f, min(6.0f, roomW - 0.4f))
+                        srcZ = ((ty - roomRect.top) / scale).coerceIn(0.3f, roomD - 0.3f)
+                        widthSeek.progress = ((srcWidth - 0.2f) * 10f).toInt().coerceIn(0, 58)
+                        widthLabel.text = String.format(Locale.US, "L/R 间距: %.1f m", srcWidth)
+                        pushAll()
                     } else if (dragMode == 2) {
                         micX = ((tx - roomRect.left) / scale).coerceIn(0.3f, roomW - 0.3f)
                         micZ = ((ty - roomRect.top) / scale).coerceIn(0.3f, roomD - 0.3f)
@@ -1117,8 +1350,8 @@ class SandboxReverbView(
                         // Proportional scaling keeps S & M visually anchored in the room!
                         val oldW = roomW.coerceAtLeast(0.5f)
                         val oldD = roomD.coerceAtLeast(0.5f)
-                        val nw = ((tx - roomRect.left) / scale).coerceIn(2.0f, 30.0f)
-                        val nd = ((ty - roomRect.top) / scale).coerceIn(2.0f, 30.0f)
+                        val nw = (resizeStartW + (tx - resizeStartX) / resizeStartScale).coerceIn(2.0f, 30.0f)
+                        val nd = (resizeStartD + (ty - resizeStartY) / resizeStartScale).coerceIn(2.0f, 30.0f)
                         val sxRatio = nw / oldW
                         val szRatio = nd / oldD
                         roomW = nw
@@ -1136,9 +1369,10 @@ class SandboxReverbView(
                         micYaw = kotlin.math.atan2(-(tx - wx(micX)), -(ty - wz(micZ)))
                         pushAll()
                     } else if (dragMode == 4 && dragVertexIdx in polyPts.indices) {
-                        val nx = ((tx - roomRect.left) / roomRect.width()).coerceIn(0f, 1f)
-                        val nz = ((ty - roomRect.top) / roomRect.height()).coerceIn(0f, 1f)
+                        val nx = ((tx - roomRect.left) / roomRect.width()).coerceIn(-0.45f, 1.45f)
+                        val nz = ((ty - roomRect.top) / roomRect.height()).coerceIn(-0.45f, 1.45f)
                         polyPts[dragVertexIdx] = Pair(nx, nz)
+                        invalidateClutter()
                         pushPolygon()
                     }
                     return dragMode != 0
@@ -1146,6 +1380,7 @@ class SandboxReverbView(
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     dragMode = 0
                     parent?.requestDisallowInterceptTouchEvent(false)
+                    invalidate()
                     return true
                 }
             }

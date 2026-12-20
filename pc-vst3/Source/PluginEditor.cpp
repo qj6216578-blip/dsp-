@@ -476,6 +476,7 @@ void RemoteJSFXEditor::updateEditorLayoutSize()
 
 void RemoteJSFXEditor::timerCallback()
 {
+    sandboxPanel_.pushAudioEnergy(processor_.takeInputEnvL(), processor_.takeInputEnvR());
     if (processor_.getScriptVersion() != lastScriptVersion_)
     {
         reloadGfxEffect();

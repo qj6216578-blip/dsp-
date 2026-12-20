@@ -625,6 +625,25 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     }
 
     auto& mux = remotejsfx::MultiplexedTransport::instance();
+    // Lightweight UI-only peak meter for audio-reactive reverb rays (zero DSP processing)
+    {
+        float pL = 0.0f, pR = 0.0f;
+        const int nIn = buffer.getNumChannels();
+        if (nIn > 0) {
+            const auto* ch0 = buffer.getReadPointer(0);
+            const auto* ch1 = buffer.getReadPointer(std::min(1, nIn - 1));
+            for (int i = 0; i < numSamples; i += 4) {
+                const float al = static_cast<float>(std::fabs(ch0[i]));
+                const float ar = static_cast<float>(std::fabs(ch1[i]));
+                if (al > pL) pL = al;
+                if (ar > pR) pR = ar;
+            }
+        }
+        float curL = inputEnvPeakL_.load(std::memory_order_relaxed);
+        while (pL > curL && !inputEnvPeakL_.compare_exchange_weak(curL, pL, std::memory_order_relaxed)) {}
+        float curR = inputEnvPeakR_.load(std::memory_order_relaxed);
+        while (pR > curR && !inputEnvPeakR_.compare_exchange_weak(curR, pR, std::memory_order_relaxed)) {}
+    }
     const uint32_t curSeq = ++blockCounter_;
     const bool isOffline = isNonRealtime();
     const bool isReverbMode = (scriptVersion_.load(std::memory_order_relaxed) == 0)
