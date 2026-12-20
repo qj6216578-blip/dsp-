@@ -46,6 +46,20 @@ std::atomic<int>      gListenFd{ -1 };
 std::atomic<int>      gActiveClients{ 0 };
 std::atomic<int>      gActiveInstances{ 0 };
 std::atomic<double>   gCpuLoadPct{ 0.0 };
+std::atomic<double>   gSandboxCpuLoadPct{ 0.0 };
+std::atomic<double>   gSandboxLatencyMs{ 0.0 };
+std::atomic<int64_t>  gLastSandboxDspMs{ 0 };
+std::mutex            gRemoteSandboxMutex;
+remotejsfx::SandboxParamsPayload gRemoteSandboxParams{};
+std::atomic<int64_t>  gRemoteSandboxSeq{ 0 };
+// Multi-instance reverb registry keyed by PC track instance_id (0 = local phone audition)
+std::mutex gSandboxMapMutex;
+std::unordered_map<uint32_t, std::unique_ptr<remotejsfx::SandboxReverbEngine>> gSandboxInstances;
+remotejsfx::SandboxReverbEngine& getOrCreateSandboxLocked(uint32_t instanceId) {
+    auto& slot = gSandboxInstances[instanceId];
+    if (!slot) slot = std::make_unique<remotejsfx::SandboxReverbEngine>(48000.0f);
+    return *slot;
+}
 std::atomic<double>   gJitterMs{ 0.0 };
 std::atomic<double>   gLastLatencyMs{ 0.0 };
 std::atomic<uint64_t> gPacketsProcessed{ 0 };
@@ -640,6 +654,27 @@ void handleMuxConnection(int fd) {
                 }
                 off += sizeof(sh) + sh.payload_len;
             }
+        } else if (type == remotejsfx::MsgType::SandboxParams && payload.size() >= sizeof(remotejsfx::SandboxParamsPayload)) {
+            remotejsfx::SandboxParamsPayload sp{};
+            std::memcpy(&sp, payload.data(), sizeof(sp));
+            remotejsfx::SandboxReverbEngine::Params rp;
+            rp.width = sp.width; rp.depth = sp.depth; rp.height = sp.height;
+            rp.srcX = sp.src_x; rp.srcZ = sp.src_z; rp.srcY = sp.src_y; rp.srcWidth = sp.src_width;
+            rp.micX = sp.mic_x; rp.micZ = sp.mic_z; rp.micY = sp.mic_y; rp.micYaw = sp.mic_yaw;
+            rp.clutter = sp.clutter; rp.wet = sp.wet; rp.dry = sp.dry;
+            rp.sourceMode = sp.source_mode; rp.micMode = sp.mic_mode;
+            rp.wallMat = sp.wall_mat; rp.floorMat = sp.floor_mat; rp.ceilMat = sp.ceil_mat; rp.ceilShape = sp.ceil_shape;
+            {
+                std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+                auto& eng = getOrCreateSandboxLocked(hdr.instance_id);
+                eng.setParams(rp);
+                eng.setEnabled(sp.enabled != 0);
+            }
+            {
+                std::lock_guard<std::mutex> rl(gRemoteSandboxMutex);
+                gRemoteSandboxParams = sp;
+                gRemoteSandboxSeq.fetch_add(1, std::memory_order_release);
+            }
         } else if (type == remotejsfx::MsgType::MeterFrame && payload.size() >= sizeof(remotejsfx::MeterFramePayload)) {
             std::lock_guard<std::mutex> mlock(gMeterMutex);
             std::memcpy(&gLastMeter, payload.data(), sizeof(remotejsfx::MeterFramePayload));
@@ -852,11 +887,16 @@ Java_com_remotejsfx_dsp_MainActivity_updateSystemTelemetry(
 extern "C" JNIEXPORT jdoubleArray JNICALL
 Java_com_remotejsfx_dsp_MainActivity_getDspStats(JNIEnv* env, jobject) {
     decayIfIdle();
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const bool sbFresh = (nowMs - gLastSandboxDspMs.load() < 1200);
+    const double sbLoad = sbFresh ? gSandboxCpuLoadPct.load() : 0.0;
+    const double sbLat  = sbFresh ? gSandboxLatencyMs.load() : 0.0;
     double vals[9] = {
         gRunning.load() ? 1.0 : 0.0,
         gActiveClients.load() > 0 ? 1.0 : 0.0,
-        gCpuLoadPct.load(),
-        gLastLatencyMs.load(),
+        std::min(100.0, gCpuLoadPct.load() + sbLoad),
+        std::max(gLastLatencyMs.load(), sbLat),
         static_cast<double>(gActiveInstances.load()),
         static_cast<double>(gPacketsProcessed.load()),
         static_cast<double>(gBigCores.size()),
@@ -927,19 +967,7 @@ Java_com_remotejsfx_dsp_MainActivity_pullMonitorAudio(JNIEnv* env, jobject, jflo
 }
 
 // --- Standalone Optional Paid Module: 2.5D Indoor Acoustic Sandbox Reverb (Phase 1) ---
-namespace {
-// Multi-instance reverb registry keyed by PC track instance_id (0 = local phone audition)
-std::mutex gSandboxMapMutex;
-std::unordered_map<uint32_t, std::unique_ptr<remotejsfx::SandboxReverbEngine>> gSandboxInstances;
 
-remotejsfx::SandboxReverbEngine& getOrCreateSandboxLocked(uint32_t instanceId) {
-    auto& slot = gSandboxInstances[instanceId];
-    if (!slot) {
-        slot = std::make_unique<remotejsfx::SandboxReverbEngine>(48000.0f);
-    }
-    return *slot;
-}
-}
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_MainActivity_sandboxSetEnabled(JNIEnv*, jobject, jboolean enabled) {
@@ -985,7 +1013,18 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxPullAudio(JNIEnv* env, jobject, jflo
         std::lock_guard<std::mutex> lk(gSandboxMapMutex);
         auto it = gSandboxInstances.find(0);
         if (it != gSandboxInstances.end() && it->second) {
+            const auto t0 = std::chrono::steady_clock::now();
             produced = it->second->renderAuditionInterleaved(tmp.data(), numFrames);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (produced > 0) {
+                const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                const double budgetMs = (static_cast<double>(numFrames) / 48000.0) * 1000.0;
+                const double pct = std::min(100.0, (ms / std::max(0.5, budgetMs)) * 100.0);
+                gSandboxLatencyMs.store(gSandboxLatencyMs.load() * 0.70 + ms * 0.30);
+                gSandboxCpuLoadPct.store(gSandboxCpuLoadPct.load() * 0.70 + pct * 0.30);
+                gLastSandboxDspMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    t1.time_since_epoch()).count());
+            }
         }
     }
     if (produced > 0) {
@@ -1007,5 +1046,29 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxGetMetrics(JNIEnv* env, jobject) {
     };
     jfloatArray arr = env->NewFloatArray(6);
     env->SetFloatArrayRegion(arr, 0, 6, out);
+    return arr;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxPollRemoteParams(JNIEnv* env, jobject, jlong lastSeq) {
+    const int64_t curSeq = gRemoteSandboxSeq.load(std::memory_order_acquire);
+    if (curSeq <= lastSeq) return nullptr;
+    remotejsfx::SandboxParamsPayload sp{};
+    {
+        std::lock_guard<std::mutex> rl(gRemoteSandboxMutex);
+        sp = gRemoteSandboxParams;
+    }
+    float out[21] = {
+        static_cast<float>(curSeq),
+        sp.width, sp.depth, sp.height,
+        sp.src_x, sp.src_z, sp.src_y, sp.src_width,
+        sp.mic_x, sp.mic_z, sp.mic_y, sp.mic_yaw,
+        sp.clutter, sp.wet, sp.dry,
+        static_cast<float>(sp.source_mode), static_cast<float>(sp.mic_mode),
+        static_cast<float>(sp.wall_mat), static_cast<float>(sp.floor_mat),
+        static_cast<float>(sp.ceil_mat), static_cast<float>(sp.ceil_shape)
+    };
+    jfloatArray arr = env->NewFloatArray(21);
+    env->SetFloatArrayRegion(arr, 0, 21, out);
     return arr;
 }

@@ -29,6 +29,8 @@ public:
         float clutter, wet;
     };
 
+    std::function<void(const SandboxUiParams&)> onSendParams;
+
     SandboxReverbPanel()
     {
         static const char* kMicNames[6] = { "Binaural", "ORTF", "AB", "XY", "MS", "Mono" };
@@ -359,6 +361,7 @@ private:
         for (int i = 0; i < static_cast<int>(micBtns_.size()); ++i)
             micBtns_[static_cast<size_t>(i)]->setColour(juce::TextButton::buttonColourId, i == params_.micMode ? activeBg : idleBg);
 
+        if (onSendParams) onSendParams(params_);
         if (canvas_) canvas_->repaint();
     }
 

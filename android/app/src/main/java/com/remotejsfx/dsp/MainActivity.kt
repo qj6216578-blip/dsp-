@@ -50,6 +50,7 @@ class MainActivity : AppCompatActivity() {
     external fun sandboxTriggerTest(exciterType: Int)
     external fun sandboxPullAudio(dst: FloatArray): Int
     external fun sandboxGetMetrics(): FloatArray?
+    external fun sandboxPollRemoteParams(lastSeq: Long): FloatArray?
     external fun updateSystemTelemetry(
         thermalHeadroom: Float,
         memPressure: Int,
@@ -84,6 +85,7 @@ class MainActivity : AppCompatActivity() {
     private var lastBtnClickMs = 0L
     private var drawerExpanded = false
     private var activeTab = 0 // 0=Radar, 1=PAZ, 2=Sandbox
+    private var lastRemoteSandboxSeq = 0L
 
     // 1-click Phone Speaker Monitor (AudioTrack float32 stereo 48kHz)
     @Volatile private var monitorPlaying = false
@@ -119,6 +121,11 @@ class MainActivity : AppCompatActivity() {
                 radarView.update(snap, redraw = (activeTab == 0))
                 pazView.update(snap, redraw = (activeTab == 1))
             }
+            val rp = sandboxPollRemoteParams(lastRemoteSandboxSeq)
+            if (rp != null && rp.size >= 21) {
+                lastRemoteSandboxSeq = rp[0].toLong()
+                sandboxView.applyRemoteParams(rp)
+            }
             handler.postDelayed(this, 33) // ~30 FPS, paused automatically in onPause()
         }
     }
@@ -129,7 +136,11 @@ class MainActivity : AppCompatActivity() {
             if (stats.size >= 9) {
                 val running = stats[0] > 0.5
                 val connected = stats[1] > 0.5
-                val aoaActive = DspForegroundService.aoaConnected
+                val usbAttached = try {
+                    val um = getSystemService(Context.USB_SERVICE) as? UsbManager
+                    um?.accessoryList?.isNotEmpty() == true
+                } catch (_: Throwable) { false }
+                val aoaActive = DspForegroundService.aoaConnected || usbAttached
                 val cpuLoad = stats[2]
                 val headroom = max(0.0, 100.0 - cpuLoad)
                 val latencyMs = stats[3]
@@ -149,11 +160,18 @@ class MainActivity : AppCompatActivity() {
                 statusDot.setBackgroundColor(
                     when {
                         connected -> Color.parseColor("#00E676")
+                        aoaActive -> Color.parseColor("#38BDF8")
                         running -> Color.parseColor("#FFC107")
                         else -> Color.parseColor("#6E7681")
                     }
                 )
-                val linkTag = if (connected && aoaActive) "AOA" else if (connected) "TCP" else if (running) "WAIT" else "OFF"
+                val linkTag = when {
+                    connected && aoaActive -> "AOA"
+                    connected -> "TCP"
+                    aoaActive -> "USB"
+                    running -> "WAIT"
+                    else -> "OFF"
+                }
                 compactBarText.text = String.format(
                     Locale.US,
                     "%s  DSP %.1f%%  %.2fms  %dT",

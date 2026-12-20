@@ -303,6 +303,44 @@ class SandboxReverbView(
         pushAll()
     }
 
+    fun applyRemoteParams(arr: FloatArray) {
+        if (arr.size < 21) return
+        roomW = arr[1].coerceIn(2.0f, 30.0f)
+        roomD = arr[2].coerceIn(2.0f, 30.0f)
+        roomH = arr[3].coerceIn(2.0f, 15.0f)
+        srcX = arr[4].coerceIn(0.25f, roomW - 0.25f)
+        srcZ = arr[5].coerceIn(0.25f, roomD - 0.25f)
+        srcY = arr[6].coerceIn(0.3f, roomH - 0.25f)
+        srcWidth = arr[7].coerceIn(0.2f, 6.0f)
+        micX = arr[8].coerceIn(0.25f, roomW - 0.25f)
+        micZ = arr[9].coerceIn(0.25f, roomD - 0.25f)
+        micY = arr[10].coerceIn(0.3f, roomH - 0.25f)
+        micYaw = arr[11]
+        clutter = arr[12].coerceIn(0f, 1f)
+        wet = arr[13].coerceIn(0f, 1f)
+        dry = arr[14].coerceIn(0f, 1f)
+        sourceMode = arr[15].toInt().coerceIn(0, 1)
+        micMode = arr[16].toInt().coerceIn(0, 5)
+        wallMat = arr[17].toInt().coerceIn(0, MAT_NAMES.size - 1)
+        floorMat = arr[18].toInt().coerceIn(0, MAT_NAMES.size - 1)
+        ceilMat = arr[19].toInt().coerceIn(0, MAT_NAMES.size - 1)
+        ceilShape = arr[20].toInt().coerceIn(0, CEIL_NAMES.size - 1)
+        wallBtn.text = "墙: ${MAT_NAMES[wallMat]}"
+        floorBtn.text = "地: ${MAT_NAMES[floorMat]}"
+        ceilBtn.text = "顶: ${MAT_NAMES[ceilMat]}"
+        shapeBtn.text = "形: ${CEIL_NAMES[ceilShape]}"
+        clutterSeek.progress = (clutter * 100f).toInt()
+        wetSeek.progress = (wet * 100f).toInt()
+        widthSeek.progress = ((srcWidth - 0.2f) * 10f).toInt().coerceIn(0, 58)
+        clutterLabel.text = "物品复杂度: ${(clutter * 100f).toInt()}%"
+        wetLabel.text = "湿声比例: ${(wet * 100f).toInt()}%"
+        widthLabel.text = String.format(Locale.US, "L/R 间距: %.1f m", srcWidth)
+        syncSourceButtons()
+        syncMicButtons()
+        refreshMetrics()
+        blueprintCanvas.invalidate()
+    }
+
     private fun applyPreset(idx: Int) {
         activePresetIdx = idx
         val pr = PRESETS[idx]

@@ -97,6 +97,12 @@ public:
         sendPacket(MsgType::MeterFrame, kFlagMeterOnly, 0, &frame, static_cast<uint32_t>(sizeof(frame)));
     }
 
+    void sendSandboxParams(uint32_t instanceId, const SandboxParamsPayload& params)
+    {
+        if (!connected_.load()) return;
+        sendPacket(MsgType::SandboxParams, kFlagSandboxReverb, instanceId, &params, static_cast<uint32_t>(sizeof(params)));
+    }
+
     void sendMonitorAudio(int numSamples, int numChannels, int sampleRate, const float* interleaved)
     {
         if (!connected_.load() || !interleaved || numSamples <= 0 || numChannels <= 0) return;
