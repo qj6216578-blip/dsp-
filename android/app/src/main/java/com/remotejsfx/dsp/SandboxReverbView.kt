@@ -215,12 +215,14 @@ class SandboxReverbView(
         // Materials & ceiling shape
         panel.addView(sectionLabel("材质与顶型（点击切换）"))
         val matRow1 = LinearLayout(context).apply { orientation = HORIZONTAL }
-        wallBtn = compactButton("墙: ${MAT_NAMES[wallMat]}") {
+        wallBtn = compactButton("墙: ${MAT_NAMES[wallMat]}") {}
+        wallBtn.setOnClickListener {
             wallMat = (wallMat + 1) % MAT_NAMES.size
             wallBtn.text = "墙: ${MAT_NAMES[wallMat]}"
             pushMaterials()
         }
-        floorBtn = compactButton("地: ${MAT_NAMES[floorMat]}") {
+        floorBtn = compactButton("地: ${MAT_NAMES[floorMat]}") {}
+        floorBtn.setOnClickListener {
             floorMat = (floorMat + 1) % MAT_NAMES.size
             floorBtn.text = "地: ${MAT_NAMES[floorMat]}"
             pushMaterials()
@@ -230,12 +232,14 @@ class SandboxReverbView(
         panel.addView(matRow1)
 
         val matRow2 = LinearLayout(context).apply { orientation = HORIZONTAL }
-        ceilBtn = compactButton("顶: ${MAT_NAMES[ceilMat]}") {
+        ceilBtn = compactButton("顶: ${MAT_NAMES[ceilMat]}") {}
+        ceilBtn.setOnClickListener {
             ceilMat = (ceilMat + 1) % MAT_NAMES.size
             ceilBtn.text = "顶: ${MAT_NAMES[ceilMat]}"
             pushMaterials()
         }
-        shapeBtn = compactButton("形: ${CEIL_NAMES[ceilShape]}") {
+        shapeBtn = compactButton("形: ${CEIL_NAMES[ceilShape]}") {}
+        shapeBtn.setOnClickListener {
             ceilShape = (ceilShape + 1) % CEIL_NAMES.size
             shapeBtn.text = "形: ${CEIL_NAMES[ceilShape]}"
             pushMaterials()
