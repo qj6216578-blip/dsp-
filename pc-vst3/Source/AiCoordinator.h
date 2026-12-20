@@ -33,6 +33,7 @@ public:
         bool     connected       = false;
         bool     onAndroid       = false;
         bool     isOfflineRender = false;
+        bool     isPinnedToPhone = false; // Sandbox Reverb: always runs on phone, NEVER shed to PC
         bool     isSilent        = false;
         float    localCostMs     = 0.1f;
         float    androidCostMs   = 0.0f; // real ms reported by Android if available
@@ -423,6 +424,7 @@ public:
         tr.connected = snap.connected;
         tr.onAndroid = snap.onAndroid;
         tr.isOfflineRender = snap.isOfflineRender;
+        tr.isPinnedToPhone = snap.isPinnedToPhone;
         tr.isSilent = snap.isSilent;
         tr.localCostMs = std::max(0.01f, snap.localCostMs);
         if (snap.androidCostMs > 0.01f)
@@ -504,6 +506,20 @@ public:
             return d;
         }
 
+        // Policy: Sandbox Reverb tracks are PINNED to phone — NEVER shed back to PC.
+        if (snap.isPinnedToPhone)
+        {
+            tr.targetAndroid = true;
+            tr.preWarmUntilMs = 0;
+            d.useAndroid = true;
+            d.preWarmLocal = false;
+            d.useDoublePrecision = snap.isOfflineRender;
+            d.adpfEnabled = true;
+            d.sustainedPerf = (dev.ewmaLoad > 55.0f || dev.thermalHeadroom > 0.60f);
+            d.coreClass = 1; // big A78 core pool priority
+            return d;
+        }
+
         // Policy: Offline export ALWAYS uses uncompressed 64-bit double on Android!
         if (snap.isOfflineRender)
         {
@@ -550,6 +566,7 @@ private:
         bool     onAndroid            = false;
         bool     targetAndroid        = false;
         bool     isOfflineRender      = false;
+        bool     isPinnedToPhone      = false;
         bool     isSilent             = false;
         bool     isHeavy              = false;
         float    localCostMs          = 0.1f;
@@ -661,7 +678,7 @@ private:
                 tr.preWarmUntilMs = 0;
                 continue;
             }
-            if (tr.isSilent && !tr.isOfflineRender)
+            if (tr.isSilent && !tr.isOfflineRender && !tr.isPinnedToPhone)
             {
                 if (tr.targetAndroid)
                     tr.pcFallbackUntilMs = std::max(tr.pcFallbackUntilMs, nowMs + 1800);
@@ -752,7 +769,7 @@ private:
                 for (auto& kv : tracks_)
                 {
                     auto& tr = kv.second;
-                    if (tr.port != port || !tr.connected || !tr.targetAndroid || tr.isOfflineRender) continue;
+                    if (tr.port != port || !tr.connected || !tr.targetAndroid || tr.isOfflineRender || tr.isPinnedToPhone) continue;
                     if (tr.preWarmUntilMs > 0) continue;
                     candidates.push_back(&tr);
                 }

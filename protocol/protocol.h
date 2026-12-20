@@ -17,6 +17,7 @@ constexpr uint16_t kFlagCompressed      = 1u << 5; // legacy byte-shuffle + RLE
 constexpr uint16_t kFlagCodecWavPack    = 1u << 6; // WavPack pure lossless 32-bit float (bit-exact)
 constexpr uint16_t kFlagCodecOpus       = 1u << 7; // Opus RESTRICTED_LOWDELAY (monitoring / high track count)
 constexpr uint16_t kFlagMeterOnly       = 1u << 8; // Master Meter / Monitor mode
+constexpr uint16_t kFlagSandboxReverb   = 1u << 9; // AudioReq/AudioRes routed to SandboxReverbEngine[instance_id]
 
 constexpr int kMeterSpectrumBands = 64;
 constexpr int kMeterPhaseBins = 64;
@@ -42,7 +43,8 @@ enum class MsgType : uint16_t {
     AudioBatch    = 0x09, // Coalesced batch of multiple AudioReq sub-packets
     AudioBatchRes = 0x89,
     MeterFrame    = 0x0A, // One-way Master Loudness / Spectrum / Phase telemetry (PC -> Android)
-    MonitorAudio  = 0x0B  // One-way phone speaker monitor audio tee (PC -> Android)
+    MonitorAudio  = 0x0B, // One-way phone speaker monitor audio tee (PC -> Android)
+    SandboxParams = 0x0C  // Per-instance SandboxReverbEngine parameters (PC -> Android)
 };
 
 #pragma pack(push, 1)
@@ -118,6 +120,31 @@ struct MeterFramePayload {
     float    spectrum_avg[kMeterSpectrumBands]; // 20Hz..20kHz log-spaced dBFS (-90..+6)
     float    spectrum_max[kMeterSpectrumBands]; // Peak hold / max L+R per band
     float    phase_bins[kMeterPhaseBins];       // Real sample-level polar histogram -90..+90 deg (dBFS)
+};
+
+struct SandboxParamsPayload {
+    float    width;
+    float    depth;
+    float    height;
+    float    src_x;
+    float    src_z;
+    float    src_y;
+    float    src_width;
+    float    mic_x;
+    float    mic_z;
+    float    mic_y;
+    float    mic_yaw;
+    float    clutter;
+    float    wet;
+    float    dry;
+    uint8_t  source_mode; // 0=Mono, 1=Stereo L/R
+    uint8_t  mic_mode;    // 0=Binaural, 1=ORTF, 2=AB, 3=XY, 4=MS, 5=Mono
+    uint8_t  wall_mat;
+    uint8_t  floor_mat;
+    uint8_t  ceil_mat;
+    uint8_t  ceil_shape;  // 0=Flat, 1=Gable, 2=Slope, 3=Vault
+    uint8_t  enabled;     // 1=active on phone, 0=unload/bypass
+    uint8_t  reserved;
 };
 #pragma pack(pop)
 

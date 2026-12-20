@@ -33,6 +33,7 @@
 #include "wire_codec.h"
 #include "audio_codecs.h"
 #include "ysfx.h"
+#include "SandboxReverbEngine.h"
 
 #define LOG_TAG "RemoteJSFXv5"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -923,4 +924,88 @@ Java_com_remotejsfx_dsp_MainActivity_pullMonitorAudio(JNIEnv* env, jobject, jflo
     }
     env->SetFloatArrayRegion(dst, 0, static_cast<jsize>(tmp.size()), tmp.data());
     return static_cast<jint>(tmp.size());
+}
+
+// --- Standalone Optional Paid Module: 2.5D Indoor Acoustic Sandbox Reverb (Phase 1) ---
+namespace {
+// Multi-instance reverb registry keyed by PC track instance_id (0 = local phone audition)
+std::mutex gSandboxMapMutex;
+std::unordered_map<uint32_t, std::unique_ptr<remotejsfx::SandboxReverbEngine>> gSandboxInstances;
+
+remotejsfx::SandboxReverbEngine& getOrCreateSandboxLocked(uint32_t instanceId) {
+    auto& slot = gSandboxInstances[instanceId];
+    if (!slot) {
+        slot = std::make_unique<remotejsfx::SandboxReverbEngine>(48000.0f);
+    }
+    return *slot;
+}
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetEnabled(JNIEnv*, jobject, jboolean enabled) {
+    std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+    getOrCreateSandboxLocked(0).setEnabled(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetParams(JNIEnv* env, jobject, jfloatArray params) {
+    if (!params) return;
+    const jsize n = env->GetArrayLength(params);
+    if (n < 16) return;
+    float tmp[16];
+    env->GetFloatArrayRegion(params, 0, 16, tmp);
+    std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+    getOrCreateSandboxLocked(0).setGeometryAndMix(tmp, 16);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetMaterials(
+    JNIEnv*, jobject, jint wallMat, jint floorMat, jint ceilMat, jint ceilShape) {
+    std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+    getOrCreateSandboxLocked(0).setMaterials(wallMat, floorMat, ceilMat, ceilShape);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxTriggerTest(JNIEnv*, jobject, jint exciterType) {
+    std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+    auto& eng = getOrCreateSandboxLocked(0);
+    eng.setEnabled(true);
+    eng.triggerTest(exciterType);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxPullAudio(JNIEnv* env, jobject, jfloatArray dst) {
+    if (!dst) return 0;
+    const jsize cap = env->GetArrayLength(dst);
+    const int numFrames = cap / 2;
+    if (numFrames <= 0) return 0;
+    std::vector<float> tmp(static_cast<size_t>(numFrames) * 2, 0.0f);
+    int produced = 0;
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        auto it = gSandboxInstances.find(0);
+        if (it != gSandboxInstances.end() && it->second) {
+            produced = it->second->renderAuditionInterleaved(tmp.data(), numFrames);
+        }
+    }
+    if (produced > 0) {
+        env->SetFloatArrayRegion(dst, 0, produced, tmp.data());
+    }
+    return produced;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxGetMetrics(JNIEnv* env, jobject) {
+    remotejsfx::SandboxReverbEngine::Metrics m{};
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        m = getOrCreateSandboxLocked(0).getMetrics();
+    }
+    float out[6] = {
+        m.volumeM3, m.rt60LowS, m.rt60HighS,
+        m.directDelayMs, m.firstErDelayMs, m.meanFreePathM
+    };
+    jfloatArray arr = env->NewFloatArray(6);
+    env->SetFloatArrayRegion(arr, 0, 6, out);
+    return arr;
 }

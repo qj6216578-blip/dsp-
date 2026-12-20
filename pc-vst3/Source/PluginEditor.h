@@ -2,6 +2,7 @@
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 #include "ysfx.h"
+#include "SandboxReverbPanel.h"
 #include <memory>
 #include <vector>
 
@@ -56,6 +57,7 @@ private:
 
     RemoteJSFXProcessor& processor_;
     juce::TextButton loadButton_{ "Load .jsfx" };
+    juce::ToggleButton reverbButton_{ "Reverb" };
     juce::ComboBox modeCombo_;
     juce::ComboBox codecCombo_;
     juce::ToggleButton meterButton_{ "Meter" };
@@ -72,6 +74,8 @@ private:
     std::vector<std::unique_ptr<ParamRow>> paramRows_;
 
     GfxCanvas gfxCanvas_{ *this };
+    SandboxReverbPanel sandboxPanel_;
+    bool forceReverbView_{ false };
     juce::Image gfxImage_;
     ysfx_config_u gfxConfig_;
     ysfx_u gfxFx_;

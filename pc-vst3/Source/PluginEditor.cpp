@@ -154,6 +154,8 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
                 auto file = fc.getResult();
                 if (file.existsAsFile())
                 {
+                    safeThis->forceReverbView_ = false;
+                    safeThis->reverbButton_.setToggleState(false, juce::dontSendNotification);
                     safeThis->processor_.loadJsfxFile(file);
                     safeThis->reloadGfxEffect();
                     safeThis->rebuildParamRows();
@@ -208,6 +210,14 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     meterButton_.onClick = [this] {
         processor_.setMeterOnlyMode(meterButton_.getToggleState());
     };
+    reverbButton_.setToggleState(false, juce::dontSendNotification);
+    reverbButton_.setTooltip("Toggle 2.5D Indoor Sandbox Reverb view (shown automatically when no JSFX is loaded)");
+    reverbButton_.onClick = [this] {
+        forceReverbView_ = reverbButton_.getToggleState();
+        updateEditorLayoutSize();
+        resized();
+    };
+    addAndMakeVisible(reverbButton_);
     addAndMakeVisible(meterButton_);
 
     spkButton_.setToggleState(processor_.isPhoneMonitorEnabled(), juce::dontSendNotification);
@@ -250,6 +260,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     paramViewport_.setScrollBarsShown(true, false);
     addAndMakeVisible(paramViewport_);
     addChildComponent(gfxCanvas_);
+    addChildComponent(sandboxPanel_);
 
     setResizable(true, false);
     reloadGfxEffect();
@@ -431,6 +442,12 @@ void RemoteJSFXEditor::rebuildParamRows()
 void RemoteJSFXEditor::updateEditorLayoutSize()
 {
     int rowCount = static_cast<int>(paramRows_.size());
+    const bool showSandbox = forceReverbView_ || (rowCount == 0 && !hasGfx_);
+    if (showSandbox)
+    {
+        setSize(880, 540);
+        return;
+    }
     int paramHeight = (rowCount > 0) ? juce::jmin(450, rowCount * 30 + 16) : 0;
     int w = hasGfx_ ? juce::jmax(760, targetGfxW_ + 24) : 760;
     int h = 64 + paramHeight + (hasGfx_ ? (targetGfxH_ + 12) : 0);
@@ -617,6 +634,8 @@ void RemoteJSFXEditor::resized()
     }
     reportButton_.setBounds(top.removeFromRight(36));
     top.removeFromRight(3);
+    reverbButton_.setBounds(top.removeFromRight(62));
+    top.removeFromRight(3);
     spkButton_.setBounds(top.removeFromRight(46));
     top.removeFromRight(3);
     meterButton_.setBounds(top.removeFromRight(58));
@@ -640,6 +659,16 @@ void RemoteJSFXEditor::resized()
     area.removeFromTop(10);
 
     int rowCount = static_cast<int>(paramRows_.size());
+    const bool showSandbox = forceReverbView_ || (rowCount == 0 && !hasGfx_);
+    if (showSandbox)
+    {
+        paramViewport_.setVisible(false);
+        gfxCanvas_.setVisible(false);
+        sandboxPanel_.setVisible(true);
+        sandboxPanel_.setBounds(area);
+        return;
+    }
+    sandboxPanel_.setVisible(false);
     if (rowCount > 0)
     {
         paramViewport_.setVisible(true);

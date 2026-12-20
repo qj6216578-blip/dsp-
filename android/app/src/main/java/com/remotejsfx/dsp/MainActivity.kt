@@ -44,6 +44,12 @@ class MainActivity : AppCompatActivity() {
     external fun getDspStats(): DoubleArray
     external fun getMeterFrame(): FloatArray?
     external fun pullMonitorAudio(dst: FloatArray): Int
+    external fun sandboxSetEnabled(enabled: Boolean)
+    external fun sandboxSetParams(params: FloatArray)
+    external fun sandboxSetMaterials(wallMat: Int, floorMat: Int, ceilMat: Int, ceilShape: Int)
+    external fun sandboxTriggerTest(exciterType: Int)
+    external fun sandboxPullAudio(dst: FloatArray): Int
+    external fun sandboxGetMetrics(): FloatArray?
     external fun updateSystemTelemetry(
         thermalHeadroom: Float,
         memPressure: Int,
@@ -58,11 +64,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statsDrawer: TextView
     private lateinit var radarView: LoudnessRadarView
     private lateinit var pazView: PazAnalyzerView
+    private lateinit var sandboxView: SandboxReverbView
     private lateinit var topBarView: LinearLayout
     private lateinit var tabBarView: LinearLayout
     private lateinit var bottomBarView: LinearLayout
     private lateinit var tabRadar: Button
     private lateinit var tabPaz: Button
+    private lateinit var tabSandbox: Button
     private lateinit var startBtnView: Button
     private lateinit var stopBtnView: Button
     private lateinit var spkToggleBtn: Button
@@ -75,12 +83,14 @@ class MainActivity : AppCompatActivity() {
     private var sustainedActive = false
     private var lastBtnClickMs = 0L
     private var drawerExpanded = false
-    private var activeTab = 0 // 0=Radar, 1=PAZ
+    private var activeTab = 0 // 0=Radar, 1=PAZ, 2=Sandbox
 
     // 1-click Phone Speaker Monitor (AudioTrack float32 stereo 48kHz)
     @Volatile private var monitorPlaying = false
     @Volatile private var monitorVolume = 0.8f
     private var monitorThread: Thread? = null
+    @Volatile private var sandboxAudioPlaying = false
+    private var sandboxAudioThread: Thread? = null
 
     private val meterPollRunnable = object : Runnable {
         override fun run() {
@@ -252,6 +262,67 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun startSandboxAudio() {
+        if (sandboxAudioPlaying) return
+        sandboxSetEnabled(true)
+        sandboxView.pushStateToNative()
+        sandboxAudioPlaying = true
+        sandboxAudioThread = Thread({
+            val sr = 48000
+            val minBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
+            val track = try {
+                AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                            .setSampleRate(sr)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(max(minBuf * 2, 48000 * 2 * 4 / 10))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+            } catch (_: Throwable) { null } ?: run {
+                sandboxAudioPlaying = false
+                return@Thread
+            }
+            try {
+                track.play()
+                val buf = FloatArray(1024)
+                while (sandboxAudioPlaying) {
+                    val got = sandboxPullAudio(buf)
+                    if (got > 0) {
+                        val vol = monitorVolume
+                        if (vol != 1f) {
+                            for (i in 0 until got) buf[i] = (buf[i] * vol).coerceIn(-1f, 1f)
+                        }
+                        track.write(buf, 0, got, AudioTrack.WRITE_BLOCKING)
+                    } else {
+                        Thread.sleep(6)
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { track.stop() } catch (_: Throwable) {}
+                try { track.release() } catch (_: Throwable) {}
+            }
+        }, "RemoteJSFX-SandboxReverb").apply { start() }
+    }
+
+    private fun stopSandboxAuditionOnly() {
+        // Pause only the local phone speaker audition thread.
+        // Never disable active background PC reverb DSP when switching UI tabs!
+        sandboxAudioPlaying = false
+        try { sandboxAudioThread?.join(250) } catch (_: Throwable) {}
+        sandboxAudioThread = null
+    }
+
     @Suppress("DEPRECATION")
     private fun handleAccessoryIntent(intent: Intent?) {
         if (intent?.action != UsbManager.ACTION_USB_ACCESSORY_ATTACHED) return
@@ -399,11 +470,20 @@ class MainActivity : AppCompatActivity() {
             textSize = 12f
             setTextColor(Color.parseColor("#C9D1D9"))
             setBackgroundColor(Color.parseColor("#21262D"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = 8 }
             setOnClickListener { switchTab(1) }
+        }
+        tabSandbox = Button(this).apply {
+            text = "空间沙盒"
+            textSize = 12f
+            setTextColor(Color.parseColor("#C9D1D9"))
+            setBackgroundColor(Color.parseColor("#21262D"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { switchTab(2) }
         }
         tabBar.addView(tabRadar)
         tabBar.addView(tabPaz)
+        tabBar.addView(tabSandbox)
         tabBarView = tabBar
 
         // 3. Main GPU Meter Canvas container (~80%+ of screen!)
@@ -412,8 +492,19 @@ class MainActivity : AppCompatActivity() {
         }
         radarView = LoudnessRadarView(this)
         pazView = PazAnalyzerView(this).apply { visibility = View.GONE }
+        sandboxView = SandboxReverbView(
+            this,
+            onParamsChanged = { arr -> sandboxSetParams(arr) },
+            onMaterialsChanged = { w, f, c, s -> sandboxSetMaterials(w, f, c, s) },
+            onTriggerTest = { exc ->
+                if (!sandboxAudioPlaying) startSandboxAudio()
+                sandboxTriggerTest(exc)
+            },
+            onRequestMetrics = { sandboxGetMetrics() }
+        ).apply { visibility = View.GONE }
         meterHost.addView(radarView)
         meterHost.addView(pazView)
+        meterHost.addView(sandboxView)
 
         // 4. Bottom 1-click Phone Speaker Monitor bar + independent volume slider
         val bottomBar = LinearLayout(this).apply {
@@ -477,9 +568,22 @@ class MainActivity : AppCompatActivity() {
         activeTab = idx
         radarView.visibility = if (idx == 0) View.VISIBLE else View.GONE
         pazView.visibility = if (idx == 1) View.VISIBLE else View.GONE
+        sandboxView.visibility = if (idx == 2) View.VISIBLE else View.GONE
         tabRadar.setBackgroundColor(Color.parseColor(if (idx == 0) "#1F6FEB" else "#21262D"))
         tabPaz.setBackgroundColor(Color.parseColor(if (idx == 1) "#1F6FEB" else "#21262D"))
-        if (idx == 0) radarView.invalidate() else pazView.invalidate()
+        tabSandbox.setBackgroundColor(Color.parseColor(if (idx == 2) "#0284C7" else "#21262D"))
+        if (idx == 2) {
+            sandboxView.pushStateToNative()
+            startSandboxAudio()
+        } else {
+            // Keep background reverb DSP running while viewing Radar / PAZ!
+            stopSandboxAuditionOnly()
+        }
+        when (idx) {
+            0 -> radarView.invalidate()
+            1 -> pazView.invalidate()
+            else -> sandboxView.invalidate()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -492,6 +596,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyChromeLayout(isLandscape: Boolean) {
         (tabRadar.parent as? android.view.ViewGroup)?.removeView(tabRadar)
         (tabPaz.parent as? android.view.ViewGroup)?.removeView(tabPaz)
+        (tabSandbox.parent as? android.view.ViewGroup)?.removeView(tabSandbox)
 
         if (isLandscape) {
             // Merge tabs directly into slim top bar so the meters get ~40% more vertical room
@@ -503,16 +608,21 @@ class MainActivity : AppCompatActivity() {
             }
             tabRadar.layoutParams = btnLp
             tabPaz.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
+                marginEnd = dp(6)
+            }
+            tabSandbox.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply {
                 marginEnd = dp(8)
             }
             val startIdx = topBarView.indexOfChild(startBtnView).coerceAtLeast(0)
             topBarView.addView(tabRadar, startIdx)
             topBarView.addView(tabPaz, startIdx + 1)
+            topBarView.addView(tabSandbox, startIdx + 2)
             startBtnView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply { marginEnd = dp(4) }
             stopBtnView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34))
             spkToggleBtn.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34))
             tabRadar.setPadding(dp(12), 0, dp(12), 0)
-            tabPaz.setPadding(dp(12), 0, dp(12), 0)
+            tabPaz.setPadding(dp(10), 0, dp(10), 0)
+            tabSandbox.setPadding(dp(10), 0, dp(10), 0)
             startBtnView.setPadding(dp(10), 0, dp(10), 0)
             stopBtnView.setPadding(dp(10), 0, dp(10), 0)
             spkToggleBtn.setPadding(dp(10), 0, dp(10), 0)
@@ -522,14 +632,17 @@ class MainActivity : AppCompatActivity() {
             topBarView.setPadding(dp(10), dp(6), dp(10), dp(6))
             bottomBarView.setPadding(dp(8), dp(5), dp(12), dp(5))
             tabRadar.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
-            tabPaz.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            tabPaz.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
+            tabSandbox.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             tabBarView.addView(tabRadar)
             tabBarView.addView(tabPaz)
+            tabBarView.addView(tabSandbox)
             startBtnView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             stopBtnView.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             spkToggleBtn.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             compactBarText.textSize = 12f
         }
+        sandboxView.applyOrientationLayout(isLandscape)
         radarView.invalidate()
         pazView.invalidate()
     }
@@ -554,6 +667,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopMonitorAudio()
+        stopSandboxAuditionOnly()
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
         super.onDestroy()
     }
