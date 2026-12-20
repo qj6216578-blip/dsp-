@@ -264,11 +264,12 @@ public:
 
     void enqueueAudio(uint32_t instanceId, uint32_t seqId, int numSamples, int numChannels,
                       bool isDouble, bool isHeavy, bool allowCompress,
-                      const void* sampleData, size_t sampleBytes)
+                      const void* sampleData, size_t sampleBytes,
+                      uint16_t extraFlags = 0)
     {
         if (!connected_.load()) return;
 
-        uint16_t flags = isDouble ? kFlagDoublePrecision : 0;
+        uint16_t flags = (isDouble ? kFlagDoublePrecision : 0) | extraFlags;
         if (numChannels > 2) flags |= kFlagSidechain;
         if (isHeavy) flags |= kFlagHeavyCore;
 

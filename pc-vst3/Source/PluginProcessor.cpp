@@ -338,6 +338,7 @@ void RemoteJSFXProcessor::timerCallback()
     st.connected = mux.isConnected() && scriptConfirmedOnPhone_.load();
     st.onAndroid = activeRouteAndroid_.load();
     st.isOfflineRender = isNonRealtime();
+    st.isPinnedToPhone = (scriptVersion_.load(std::memory_order_relaxed) == 0 && !meterOnlyMode_.load(std::memory_order_relaxed));
     st.isSilent = inputSilent_.load();
     const double sr = currentSampleRate_.load();
     const int bs = currentBlockSize_.load();
@@ -626,7 +627,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     auto& mux = remotejsfx::MultiplexedTransport::instance();
     const uint32_t curSeq = ++blockCounter_;
     const bool isOffline = isNonRealtime();
-    const bool connReady = mux.isConnected() && scriptConfirmedOnPhone_.load();
+    const bool isReverbMode = (scriptVersion_.load(std::memory_order_relaxed) == 0)
+                              && !meterOnlyMode_.load(std::memory_order_relaxed);
+    const bool connReady = mux.isConnected() && (scriptConfirmedOnPhone_.load() || isReverbMode);
 
 
     // --- v6.4 Master Meter Only & 1-click Phone Speaker Monitor ---
@@ -711,7 +714,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     }
 
     // --- ONLINE REAL-TIME MIXING: 32-bit float + bit-exact lossless compression ---
-    const bool shouldSendAndroid = connReady && wantAndroid_.load();
+    const bool shouldSendAndroid = connReady && (wantAndroid_.load() || isReverbMode);
 
     if (shouldSendAndroid && !prevShouldSendAndroid_)
     {
@@ -759,8 +762,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         for (int i = 0; i < numSamples; ++i)
             for (int ch = 0; ch < useCh; ++ch)
                 txPackF_[static_cast<size_t>(i * useCh + ch)] = static_cast<float>(localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)]);
-        mux.enqueueAudio(instanceId_, curSeq, numSamples, useCh, false, isHeavyTrack_.load(),
-                         true, txPackF_.data(), cnt * sizeof(float));
+        mux.enqueueAudio(instanceId_, curSeq, numSamples, useCh, false, isHeavyTrack_.load() || isReverbMode,
+                         true, txPackF_.data(), cnt * sizeof(float),
+                         isReverbMode ? remotejsfx::kFlagSandboxReverb : 0);
     }
 
     bool remoteReady = false;

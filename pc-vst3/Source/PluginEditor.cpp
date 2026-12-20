@@ -260,7 +260,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     paramViewport_.setScrollBarsShown(true, false);
     addAndMakeVisible(paramViewport_);
     addChildComponent(gfxCanvas_);
-    sandboxPanel_.onSendParams = [](const SandboxUiParams& sp) {
+    sandboxPanel_.onSendParams = [this](const SandboxUiParams& sp) {
         remotejsfx::SandboxParamsPayload p{};
         p.width = sp.width; p.depth = sp.depth; p.height = sp.height;
         p.src_x = sp.srcX; p.src_z = sp.srcZ; p.src_y = sp.srcY; p.src_width = sp.srcWidth;
@@ -273,7 +273,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         p.ceil_mat = static_cast<uint8_t>(sp.ceilMat);
         p.ceil_shape = static_cast<uint8_t>(sp.ceilShape);
         p.enabled = 1;
-        remotejsfx::MultiplexedTransport::instance().sendSandboxParams(0, p);
+        remotejsfx::MultiplexedTransport::instance().sendSandboxParams(processor_.getInstanceId(), p);
     };
     addChildComponent(sandboxPanel_);
 

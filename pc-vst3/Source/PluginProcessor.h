@@ -79,6 +79,7 @@ public:
 
     void setMeterOnlyMode(bool enabled) { meterOnlyMode_.store(enabled, std::memory_order_relaxed); }
     bool isMeterOnlyMode() const { return meterOnlyMode_.load(std::memory_order_relaxed); }
+    uint32_t getInstanceId() const { return instanceId_; }
     void setPhoneMonitorEnabled(bool enabled) { phoneMonitorEnabled_.store(enabled, std::memory_order_relaxed); }
     bool isPhoneMonitorEnabled() const { return phoneMonitorEnabled_.load(std::memory_order_relaxed); }
 

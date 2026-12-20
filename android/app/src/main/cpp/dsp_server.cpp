@@ -322,7 +322,13 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                 for (uint16_t c = 0; c < ch; ++c) inst.inF[c][i] = inPtr[i * ch + c];
                 for (uint16_t c = ch; c < 4; ++c) inst.inF[c][i] = inst.inF[c % ch][i];
             }
-            if (inst.fx) {
+            if ((job.flags & remotejsfx::kFlagSandboxReverb) != 0) {
+                std::lock_guard<std::mutex> slk(gSandboxMapMutex);
+                auto& eng = getOrCreateSandboxLocked(job.instanceId);
+                eng.setEnabled(true);
+                eng.processStereo(inst.inF[0].data(), inst.inF[1].data(),
+                                  inst.outF[0].data(), inst.outF[1].data(), static_cast<int>(n));
+            } else if (inst.fx) {
                 const float* ins[4] = { inst.inF[0].data(), inst.inF[1].data(), inst.inF[2].data(), inst.inF[3].data() };
                 float* outs[2] = { inst.outF[0].data(), inst.outF[1].data() };
                 ysfx_process_float(inst.fx.get(), ins, outs, ch, 2, n);
@@ -589,8 +595,9 @@ void handleMuxConnection(int fd) {
             gWantAdpf.store(h->adpf_enabled ? 1 : 0);
             gWantSustainedPerf.store(h->sustained_perf ? 1 : 0);
         } else if (type == remotejsfx::MsgType::AudioReq && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
+            const bool isSandboxRev = (hdr.flags & remotejsfx::kFlagSandboxReverb) != 0;
             auto inst = getOrCreateInstance(hdr.instance_id);
-            {
+            if (!isSandboxRev) {
                 std::lock_guard<std::mutex> ilock(inst->mutex);
                 if (!inst->fx) {
                     sendPacket(fd, remotejsfx::MsgType::ScriptInfo, 0, hdr.instance_id, nullptr, 0);
@@ -624,9 +631,10 @@ void handleMuxConnection(int fd) {
                     break;
                 if (static_cast<remotejsfx::MsgType>(sh.msg_type) == remotejsfx::MsgType::AudioReq &&
                     sh.payload_len >= sizeof(remotejsfx::AudioPayloadHeader)) {
+                    const bool isSandboxRev = (sh.flags & remotejsfx::kFlagSandboxReverb) != 0;
                     auto inst = getOrCreateInstance(sh.instance_id);
-                    bool hasFx = false;
-                    {
+                    bool hasFx = isSandboxRev;
+                    if (!hasFx) {
                         std::lock_guard<std::mutex> ilock(inst->mutex);
                         hasFx = (inst->fx != nullptr);
                     }
