@@ -18,8 +18,10 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.sin
 
 data class MeterSnapshot(
@@ -96,6 +98,15 @@ class LoudnessRadarView(context: Context) : View(context) {
     private var snap = MeterSnapshot()
     private var targetLufs = -14f
 
+    // Readable True Peak ballistic display: instant attack, 2s peak hold, 6 dB/s smooth fall
+    private var tpDisplayL = -90f
+    private var tpDisplayR = -90f
+    private var tpHoldUntilMsL = 0L
+    private var tpHoldUntilMsR = 0L
+    private var tpLastUpdateMs = 0L
+    private val tpHoldMs = 2000L
+    private val tpFallDbPerSec = 6.0f
+
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
     }
@@ -112,12 +123,31 @@ class LoudnessRadarView(context: Context) : View(context) {
         histWriteIdx = 0
         lastSampleMs = 0L
         sessionStartMs = 0L
+        tpDisplayL = -90f
+        tpDisplayR = -90f
+        tpHoldUntilMsL = 0L
+        tpHoldUntilMsR = 0L
+        tpLastUpdateMs = 0L
         invalidate()
     }
 
-    fun update(m: MeterSnapshot) {
+    fun update(m: MeterSnapshot, redraw: Boolean = true) {
         snap = m
         val now = System.currentTimeMillis()
+        val dtSec = if (tpLastUpdateMs > 0L) ((now - tpLastUpdateMs).coerceIn(0L, 500L) / 1000f) else 0f
+        tpLastUpdateMs = now
+        if (m.truePeakL >= tpDisplayL) {
+            tpDisplayL = m.truePeakL
+            tpHoldUntilMsL = now + tpHoldMs
+        } else if (now >= tpHoldUntilMsL) {
+            tpDisplayL = max(m.truePeakL, tpDisplayL - tpFallDbPerSec * dtSec)
+        }
+        if (m.truePeakR >= tpDisplayR) {
+            tpDisplayR = m.truePeakR
+            tpHoldUntilMsR = now + tpHoldMs
+        } else if (now >= tpHoldUntilMsR) {
+            tpDisplayR = max(m.truePeakR, tpDisplayR - tpFallDbPerSec * dtSec)
+        }
         if (sessionStartMs == 0L && m.momentaryLufs > -69f) {
             sessionStartMs = now
         }
@@ -129,7 +159,7 @@ class LoudnessRadarView(context: Context) : View(context) {
             if (histCount < maxSamples) histCount++
             lastSampleMs = now
         }
-        invalidate()
+        if (redraw) invalidate()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -355,10 +385,10 @@ class LoudnessRadarView(context: Context) : View(context) {
         drawMetricRow(canvas, panelLeft, panelTop, panelW, rowH, "SHORT-TERM", fmtLufs(snap.shortTermLufs), "LUFS", Color.parseColor("#4FC3F7"))
         drawMetricRow(canvas, panelLeft, panelTop + rowH, panelW, rowH, "INTEGRATED", fmtLufs(snap.integratedLufs), "LUFS", Color.parseColor("#00E676"))
         drawMetricRow(canvas, panelLeft, panelTop + rowH * 2f, panelW, rowH, "RANGE (LRA)", String.format(Locale.US, "%.1f", snap.lraLu), "LU", Color.parseColor("#FFB300"))
-        val tpMax = max(snap.truePeakL, snap.truePeakR)
+        val tpMax = max(tpDisplayL, tpDisplayR)
         val tpColor = if (tpMax > -0.3f) Color.parseColor("#FF5252") else Color.parseColor("#E6EDF3")
         drawMetricRow(canvas, panelLeft, panelTop + rowH * 3f, panelW, rowH, "TRUE PEAK L/R",
-            "${fmtDb(snap.truePeakL)} / ${fmtDb(snap.truePeakR)}", "dBTP", tpColor)
+            "${fmtDb(tpDisplayL)} / ${fmtDb(tpDisplayR)}", "dBTP", tpColor)
     }
 
     private fun drawMetricRow(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, label: String, value: String, unit: String, valColor: Int) {
@@ -440,7 +470,11 @@ class PazAnalyzerView(context: Context) : View(context) {
     private val phaseBins = FloatArray(phaseBinsCount) { 0f }
     private val phaseMaxBins = FloatArray(phaseBinsCount) { 0f }
     private val clipLatched = BooleanArray(3) { false }
+    private val meterPeakHold = floatArrayOf(-90f, -90f, -90f)
+    private val meterClipRects = Array(3) { RectF() }
+    private val meterReadoutRects = Array(3) { RectF() }
     private val meterAreaRect = RectF()
+    private val rainbowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
     // 2x4 control states (Waves PAZ layout)
     var lfResOn = false
@@ -475,12 +509,18 @@ class PazAnalyzerView(context: Context) : View(context) {
         setLayerType(LAYER_TYPE_HARDWARE, null)
     }
 
-    fun update(m: MeterSnapshot) {
+    fun update(m: MeterSnapshot, redraw: Boolean = true) {
         if (frozen) return
         snap = m
+        val sumPeakMinus6 = sumDbMinus6(m.truePeakL, m.truePeakR)
         if (m.truePeakL >= -0.05f) clipLatched[0] = true
-        if (max(m.truePeakL, m.truePeakR) >= -0.05f) clipLatched[1] = true
+        if (sumPeakMinus6 >= -0.05f) clipLatched[1] = true
         if (m.truePeakR >= -0.05f) clipLatched[2] = true
+        val liveMeters = if (detectPeak) floatArrayOf(m.truePeakL, sumPeakMinus6, m.truePeakR)
+                         else floatArrayOf(m.rmsL, m.rmsM, m.rmsR)
+        for (i in 0 until 3) {
+            meterPeakHold[i] = max(meterPeakHold[i], liveMeters[i])
+        }
         val alpha = if (fastResponse) 0.65f else 0.28f
         for (i in 0 until 64) {
             val wOffset = if (weightA) aWeightOffset(i) else 0f
@@ -506,7 +546,15 @@ class PazAnalyzerView(context: Context) : View(context) {
                 phaseMaxBins[b] = max(phaseBins[b], phaseMaxBins[b] - 0.01f)
             }
         }
-        invalidate()
+        if (redraw) invalidate()
+    }
+
+    private fun sumDbMinus6(dbL: Float, dbR: Float): Float {
+        if (dbL <= -89f && dbR <= -89f) return -90f
+        val linL = if (dbL <= -89f) 0.0 else 10.0.pow(dbL / 20.0)
+        val linR = if (dbR <= -89f) 0.0 else 10.0.pow(dbR / 20.0)
+        val sum = (linL + linR) * 0.5 // (L + R) - 6 dB
+        return if (sum <= 1e-5) -90f else (20.0 * log10(sum)).toFloat()
     }
 
     private fun aWeightOffset(band: Int): Float {
@@ -530,12 +578,24 @@ class PazAnalyzerView(context: Context) : View(context) {
         if (event.action == MotionEvent.ACTION_UP) {
             val x = event.x
             val y = event.y
-            for (i in 0 until 8) {
-                if (meterAreaRect.contains(x, y)) {
-                    clipLatched.fill(false)
+            for (i in 0 until 3) {
+                if (meterClipRects[i].contains(x, y)) {
+                    clipLatched[i] = false
                     invalidate()
                     return true
                 }
+                if (meterReadoutRects[i].contains(x, y)) {
+                    meterPeakHold[i] = -90f
+                    invalidate()
+                    return true
+                }
+            }
+            if (meterAreaRect.contains(x, y)) {
+                clipLatched.fill(false)
+                invalidate()
+                return true
+            }
+            for (i in 0 until 8) {
                 if (btnRects[i].contains(x, y)) {
                     when (i) {
                         0 -> lfResOn = !lfResOn
@@ -543,7 +603,7 @@ class PazAnalyzerView(context: Context) : View(context) {
                         2 -> frozen = !frozen
                         3 -> showMax = !showMax
                         4 -> peakHold = !peakHold
-                        5 -> { localPeak.fill(-85f); phaseMaxBins.fill(0f); clipLatched.fill(false) }
+                        5 -> { localPeak.fill(-85f); phaseMaxBins.fill(0f); clipLatched.fill(false); meterPeakHold.fill(-90f) }
                         6 -> detectPeak = !detectPeak
                         7 -> fastResponse = !fastResponse
                     }
@@ -670,19 +730,45 @@ class PazAnalyzerView(context: Context) : View(context) {
         canvas.clipRect(inner)
         val visibleBands = max(16, (64f / zoomScale).toInt())
         val avgPath = Path()
+        val avgFillPath = Path()
         val maxPath = Path()
+        var lastX = inner.left
         for (i in 0 until visibleBands) {
             val x = inner.left + (i.toFloat() / (visibleBands - 1)) * inner.width()
             val yAvg = inner.top + ((0f - localAvg[i].coerceIn(-80f, 0f)) / 80f) * inner.height()
             val yMax = inner.top + ((0f - localPeak[i].coerceIn(-80f, 0f)) / 80f) * inner.height()
             if (i == 0) {
                 avgPath.moveTo(x, yAvg)
+                avgFillPath.moveTo(x, inner.bottom)
+                avgFillPath.lineTo(x, yAvg)
                 maxPath.moveTo(x, yMax)
             } else {
                 avgPath.lineTo(x, yAvg)
+                avgFillPath.lineTo(x, yAvg)
                 maxPath.lineTo(x, yMax)
             }
+            lastX = x
         }
+        avgFillPath.lineTo(lastX, inner.bottom)
+        avgFillPath.close()
+
+        // Horizontal frequency-band rainbow gradient fill (Sub/Magenta -> Red -> Orange -> Yellow -> Green -> Cyan -> Blue)
+        rainbowFillPaint.shader = LinearGradient(
+            inner.left, 0f, inner.right, 0f,
+            intArrayOf(
+                Color.parseColor("#B5A817B8"),
+                Color.parseColor("#B5C81E2E"),
+                Color.parseColor("#B5D86000"),
+                Color.parseColor("#B5B5A800"),
+                Color.parseColor("#B5009E1E"),
+                Color.parseColor("#B50098A8"),
+                Color.parseColor("#B51464D0"),
+                Color.parseColor("#B50D1C9E")
+            ),
+            floatArrayOf(0f, 0.17f, 0.30f, 0.43f, 0.56f, 0.72f, 0.87f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        canvas.drawPath(avgFillPath, rainbowFillPaint)
         if (showMax) canvas.drawPath(maxPath, peakLinePaint)
         canvas.drawPath(avgPath, avgLinePaint)
         canvas.restore()
@@ -701,17 +787,17 @@ class PazAnalyzerView(context: Context) : View(context) {
         val availW = (rect.width() * 0.46f).coerceAtLeast(40f)
         val fanR = min(availW, availH)
 
-        // Concentric semicircles: blue inside -45..+45 deg, red inside Anti-Phase sectors (-90..-45 and +45..+90)
+        // Concentric semicircles: blue inside -60..+60 deg, red only beyond ±60 deg (Waves PAZ Manual p.6)
         val ringFracs = floatArrayOf(0.25f, 0.50f, 0.75f, 1.0f)
         for (i in ringFracs.indices) {
             val r = fanR * ringFracs[i]
             val rr = RectF(cx - r, baseY - r, cx + r, baseY + r)
-            // Left Anti-Phase (180..225)
-            canvas.drawArc(rr, 180f, 45f, false, gridRedArcPaint)
-            // In-Phase Center (225..315)
-            canvas.drawArc(rr, 225f, 90f, false, gridBlueArcPaint)
-            // Right Anti-Phase (315..360)
-            canvas.drawArc(rr, 315f, 45f, false, gridRedArcPaint)
+            // Left Anti-Phase danger zone (>60°: 180..210)
+            canvas.drawArc(rr, 180f, 30f, false, gridRedArcPaint)
+            // Main zone (-60..+60: 210..330)
+            canvas.drawArc(rr, 210f, 120f, false, gridBlueArcPaint)
+            // Right Anti-Phase danger zone (>60°: 330..360)
+            canvas.drawArc(rr, 330f, 30f, false, gridRedArcPaint)
         }
         // Bottom baseline
         canvas.drawLine(cx - fanR, baseY, cx + fanR, baseY, gridBluePaint)
@@ -807,7 +893,7 @@ class PazAnalyzerView(context: Context) : View(context) {
     }
 
     private fun drawThreeMeters(canvas: Canvas, rect: RectF) {
-        val peaks = floatArrayOf(snap.truePeakL, max(snap.truePeakL, snap.truePeakR), snap.truePeakR)
+        val peaks = floatArrayOf(snap.truePeakL, sumDbMinus6(snap.truePeakL, snap.truePeakR), snap.truePeakR)
         val vals = if (detectPeak) peaks else floatArrayOf(snap.rmsL, snap.rmsM, snap.rmsR)
         val sidePad = 30f
         val innerLeft = rect.left + sidePad
@@ -859,6 +945,7 @@ class PazAnalyzerView(context: Context) : View(context) {
 
             // Clip indicator cap above meter
             val clipRect = RectF(barLeft, barTop - clipH - 3f, barRight, barTop - 3f)
+            meterClipRects[i].set(clipRect.left - 4f, clipRect.top - 4f, clipRect.right + 4f, clipRect.bottom + 4f)
             val clipP = Paint().apply {
                 color = if (clipLatched[i]) Color.parseColor("#FF1F1F") else Color.parseColor("#2A0A0A")
             }
@@ -892,12 +979,14 @@ class PazAnalyzerView(context: Context) : View(context) {
                 canvas.drawRect(RectF(barLeft + 1f, fillTop, barRight - 1f, barBottom - 1f), fg)
             }
 
-            // Readout box underneath each bar (-13.5 / -16.0 / -13.5)
+            // Peak-hold readout box underneath each bar (tap individual box to reset)
             val box = RectF(barLeft - 3f, barBottom + 6f, barRight + 3f, barBottom + 6f + readoutH)
+            meterReadoutRects[i].set(box.left - 4f, box.top - 4f, box.right + 4f, box.bottom + 4f)
             canvas.drawRect(box, numBg)
             canvas.drawRect(box, borderP)
             numTxt.color = if (i == 1) Color.parseColor("#40C4FF") else Color.parseColor("#FFAB40")
-            val valStr = if (vals[i] <= -89f) "-∞" else String.format(Locale.US, "%.1f", vals[i])
+            val holdVal = meterPeakHold[i]
+            val valStr = if (holdVal <= -89f) "-∞" else String.format(Locale.US, "%.1f", holdVal)
             canvas.drawText(valStr, box.centerX(), box.centerY() - (nfm.ascent + nfm.descent) * 0.5f, numTxt)
         }
     }

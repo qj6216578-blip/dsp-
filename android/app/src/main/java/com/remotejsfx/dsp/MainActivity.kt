@@ -99,7 +99,9 @@ class MainActivity : AppCompatActivity() {
                     spectrumMax = mx,
                     phaseBins = ph
                 )
-                if (activeTab == 0) radarView.update(snap) else pazView.update(snap)
+                // Always feed BOTH views so radar history, peak-hold, clip latches, and PAZ Max keep running in background
+                radarView.update(snap, redraw = (activeTab == 0))
+                pazView.update(snap, redraw = (activeTab == 1))
             }
             handler.postDelayed(this, 33) // ~30 FPS, paused automatically in onPause()
         }
@@ -465,6 +467,7 @@ class MainActivity : AppCompatActivity() {
         pazView.visibility = if (idx == 1) View.VISIBLE else View.GONE
         tabRadar.setBackgroundColor(Color.parseColor(if (idx == 0) "#1F6FEB" else "#21262D"))
         tabPaz.setBackgroundColor(Color.parseColor(if (idx == 1) "#1F6FEB" else "#21262D"))
+        if (idx == 0) radarView.invalidate() else pazView.invalidate()
     }
 
     override fun onNewIntent(intent: Intent) {
