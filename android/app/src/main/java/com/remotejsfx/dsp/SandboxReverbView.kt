@@ -1465,7 +1465,7 @@ class SandboxReverbView(
                 val deepDir = if (tag == "R") 0xE11D48 else 0xD97706
                 val dirColor = lerpRgb(paleDir, deepDir, inten)
                 val refColor = lerpRgb(0xBAE6FD, 0x0284C7, inten)
-                val distFade = kotlin.math.pow((1f - (sHead / pl.maxDist)).coerceIn(0f, 1f).toDouble(), 1.65).toFloat()
+                val distFade = Math.pow((1f - (sHead / pl.maxDist)).coerceIn(0f, 1f).toDouble(), 1.65).toFloat()
                 val alphaGain = (0.18f + 0.34f * inten) * distFade
                 if (alphaGain < 0.02f) continue
                 val maxBounces = if (inten > 0.45f) 3 else 2
