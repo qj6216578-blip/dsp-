@@ -27,6 +27,8 @@ public:
     static constexpr int    kMaxObstacles = 12;
     static constexpr int    kMaxRoomModes = 12;
     static constexpr int    kMaxDelaySamples = 65536; // ~1.36s @ 48kHz
+    static constexpr int    kMaxDelayMask = kMaxDelaySamples - 1;
+    static constexpr int    kSubBlock = 64;
 
     struct MaterialSpec {
         const char* name;
@@ -294,16 +296,97 @@ public:
         }
         std::lock_guard<std::mutex> lk(mutex_);
         float blkMaxL = 0.0f, blkMaxR = 0.0f;
-        for (int i = 0; i < numFrames; ++i) {
-            const float xL = inL ? inL[i] : 0.0f;
-            const float xR = inR ? inR[i] : 0.0f;
-            const float al = std::fabs(xL), ar = std::fabs(xR);
-            if (al > blkMaxL) blkMaxL = al;
-            if (ar > blkMaxR) blkMaxR = ar;
-            float l = 0.0f, r = 0.0f;
-            processFrameLocked(xL, xR, l, r);
-            outL[i] = softClip(l);
-            outR[i] = softClip(r);
+        const bool isStereoSrc = (params_.sourceMode == 1);
+        float erSumBufL[kSubBlock];
+        float erSumBufR[kSubBlock];
+        float inBufL[kSubBlock];
+        float inBufR[kSubBlock];
+
+        for (int base = 0; base < numFrames; base += kSubBlock) {
+            const int n = std::min(kSubBlock, numFrames - base);
+            const int wBase = erWriteIdx_;
+            // Stage 1: write input block into circular ER delay buffer
+            for (int i = 0; i < n; ++i) {
+                const float xL = inL ? inL[base + i] : 0.0f;
+                const float xR = inR ? inR[base + i] : 0.0f;
+                const float al = std::fabs(xL), ar = std::fabs(xR);
+                if (al > blkMaxL) blkMaxL = al;
+                if (ar > blkMaxR) blkMaxR = ar;
+                inBufL[i] = xL;
+                inBufR[i] = xR;
+                const int wi = (wBase + i) & kMaxDelayMask;
+                erBufL_[wi] = xL;
+                erBufR_[wi] = isStereoSrc ? xR : xL;
+                erSumBufL[i] = 0.0f;
+                erSumBufR[i] = 0.0f;
+            }
+            // Stage 2: outer-loop ER taps (linear sequential reads -> L1 cache friendly!)
+            const float* __restrict bufLPtr = erBufL_.data();
+            const float* __restrict bufRPtr = erBufR_.data();
+            for (auto& t : erTaps_) {
+                const float* __restrict srcBuf = t.fromRightSrc ? bufRPtr : bufLPtr;
+                const int dL = t.delayL;
+                const int dR = t.delayR;
+                const float gL = t.gainL;
+                const float gR = t.gainR;
+                const float dc = t.dampCoeff;
+                const float om = 1.0f - dc;
+                float lpL = t.lpfStateL;
+                float lpR = t.lpfStateR;
+                const float shL = t.shadowL;
+                const float shR = t.shadowR;
+                if (shL <= 0.001f && shR <= 0.001f) {
+                    for (int i = 0; i < n; ++i) {
+                        const int wi = wBase + i;
+                        const float sL = srcBuf[(wi - dL) & kMaxDelayMask] * gL;
+                        const float sR = srcBuf[(wi - dR) & kMaxDelayMask] * gR;
+                        lpL = lpL * dc + sL * om;
+                        lpR = lpR * dc + sR * om;
+                        erSumBufL[i] += lpL;
+                        erSumBufR[i] += lpR;
+                    }
+                } else {
+                    const float omsL = 1.0f - shL;
+                    const float omsR = 1.0f - shR;
+                    float ssL = t.shStateL;
+                    float ssR = t.shStateR;
+                    for (int i = 0; i < n; ++i) {
+                        const int wi = wBase + i;
+                        float sL = srcBuf[(wi - dL) & kMaxDelayMask] * gL;
+                        float sR = srcBuf[(wi - dR) & kMaxDelayMask] * gR;
+                        lpL = lpL * dc + sL * om;
+                        lpR = lpR * dc + sR * om;
+                        sL = lpL; sR = lpR;
+                        if (shL > 0.001f) { ssL = ssL * shL + sL * omsL; sL = ssL; }
+                        if (shR > 0.001f) { ssR = ssR * shR + sR * omsR; sR = ssR; }
+                        erSumBufL[i] += sL;
+                        erSumBufR[i] += sR;
+                    }
+                    t.shStateL = flushDenormal(ssL);
+                    t.shStateR = flushDenormal(ssR);
+                }
+                t.lpfStateL = flushDenormal(lpL);
+                t.lpfStateR = flushDenormal(lpR);
+            }
+            // Stage 3: direct path + diffusers + FDN + Ultra room modes
+            for (int i = 0; i < n; ++i) {
+                const int wi = wBase + i;
+                float dSigL = bufLPtr[(wi - directDelayL_) & kMaxDelayMask] * directGainL_;
+                float dSigR = bufRPtr[(wi - directDelayR_) & kMaxDelayMask] * directGainR_;
+                if (directShadowL_ > 0.001f) {
+                    directShStateL_ = flushDenormal(directShStateL_ * directShadowL_ + dSigL * (1.0f - directShadowL_));
+                    dSigL = directShStateL_;
+                }
+                if (directShadowR_ > 0.001f) {
+                    directShStateR_ = flushDenormal(directShStateR_ * directShadowR_ + dSigR * (1.0f - directShadowR_));
+                    dSigR = directShStateR_;
+                }
+                float l = 0.0f, r = 0.0f;
+                processLateFromErLocked(inBufL[i], inBufR[i], dSigL, dSigR, erSumBufL[i], erSumBufR[i], l, r);
+                outL[base + i] = softClip(l);
+                outR[base + i] = softClip(r);
+            }
+            erWriteIdx_ = (wBase + n) & kMaxDelayMask;
         }
         float curL = envPeakL_.load(std::memory_order_relaxed);
         while (blkMaxL > curL && !envPeakL_.compare_exchange_weak(curL, blkMaxL, std::memory_order_relaxed)) {}
@@ -313,6 +396,7 @@ public:
 
 private:
     static constexpr int kFdnMaxLine = 16384;
+    static constexpr int kFdnMask = kFdnMaxLine - 1;
 
     struct Allpass {
         std::vector<float> buf;
@@ -1049,7 +1133,8 @@ private:
             const float gMic = std::cos(nx * static_cast<float>(kPi) * mxN)
                              * std::cos(ny * static_cast<float>(kPi) * myN)
                              * std::cos(nz * static_cast<float>(kPi) * mzN);
-            modeGain_[m] = (f >= 28.0f && f <= 360.0f) ? (gSrc * gMic * 0.045f) : 0.0f;
+            const float mg = (f >= 28.0f && f <= 360.0f) ? (gSrc * gMic * 0.045f) : 0.0f;
+            modeGain_[m] = (std::fabs(mg) < 1e-4f) ? 0.0f : mg;
         }
 
         metrics_.volumeM3 = V;
@@ -1060,23 +1145,110 @@ private:
         metrics_.meanFreePathM = mfp;
     }
 
-    // 4-point Hermite cubic interpolation -> zero-aliasing silky modulated tails
-    inline float readFdnLinearLocked(int ch, float delaySamples) const {
-        float rPos = static_cast<float>(fdnWriteIdx_[ch]) - delaySamples;
-        while (rPos < 0.0f) rPos += static_cast<float>(kFdnMaxLine);
-        while (rPos >= static_cast<float>(kFdnMaxLine)) rPos -= static_cast<float>(kFdnMaxLine);
-        const int i1 = static_cast<int>(rPos);
-        const float t = rPos - static_cast<float>(i1);
-        const int im1 = (i1 - 1 < 0) ? (kFdnMaxLine - 1) : (i1 - 1);
-        const int i2 = (i1 + 1 >= kFdnMaxLine) ? 0 : (i1 + 1);
-        const int i3 = (i2 + 1 >= kFdnMaxLine) ? 0 : (i2 + 1);
-        const auto& b = fdnBuf_[ch];
+    // Fast branchless-friendly denormal flush
+    static inline float flushDenormal(float x) noexcept {
+        return (std::fabs(x) < 1.0e-18f) ? 0.0f : x;
+    }
+
+    // Smooth parabolic sine approximation for LFO in [-pi, pi] (max err < 0.001)
+    static inline float fastSinLfo(float x) noexcept {
+        constexpr float B = 4.0f / static_cast<float>(kPi);
+        constexpr float C = -4.0f / static_cast<float>(kPi * kPi);
+        const float y = B * x + C * x * std::fabs(x);
+        return 0.225f * (y * std::fabs(y) - y) + y;
+    }
+
+    // 4-point Hermite cubic interpolation with power-of-2 bitmask -> zero-aliasing, zero-branch wrap
+    inline float readFdnLinearLocked(int ch, float delaySamples) const noexcept {
+        const float rPos = static_cast<float>(fdnWriteIdx_[ch]) - delaySamples;
+        const int iFloor = static_cast<int>(std::floor(rPos));
+        const float t = rPos - static_cast<float>(iFloor);
+        const int i1  = iFloor & kFdnMask;
+        const int im1 = (iFloor - 1) & kFdnMask;
+        const int i2  = (iFloor + 1) & kFdnMask;
+        const int i3  = (iFloor + 2) & kFdnMask;
+        const float* __restrict b = fdnBuf_[ch].data();
         const float y0 = b[im1], y1 = b[i1], y2 = b[i2], y3 = b[i3];
         const float c0 = y1;
         const float c1 = 0.5f * (y2 - y0);
         const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
         const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
         return ((c3 * t + c2) * t + c1) * t + c0;
+    }
+
+    void processLateFromErLocked(float inL, float inR, float dSigL, float dSigR,
+                                 float erSumL, float erSumR, float& outL, float& outR) {
+        // 6-stage cascaded stereo Allpass Diffusers -> velvet attack with zero metallic ringing
+        float diffInL = (inL * 0.22f) + erSumL * 0.78f;
+        float diffInR = ((params_.sourceMode == 1 ? inR : inL) * 0.22f) + erSumR * 0.78f;
+        for (int s = 0; s < kDiffStages; ++s) {
+            diffInL = diffL_[s].process(diffInL);
+            diffInR = diffR_[s].process(diffInR);
+        }
+
+        const int activeCh = (params_.qualityMode == 1) ? kFdnChannels : 8;
+        float y[kFdnChannels];
+        float sum = 0.0f;
+        constexpr float kPiF = static_cast<float>(kPi);
+        constexpr float kTwoPiF = 2.0f * kPiF;
+        for (int c = 0; c < activeCh; ++c) {
+            const float ph = static_cast<float>(lfoPhase_[c]) - kPiF;
+            const float mod = fastSinLfo(ph) * modDepthSamples_;
+            lfoPhase_[c] += lfoInc_[c];
+            if (lfoPhase_[c] >= kTwoPiF) lfoPhase_[c] -= kTwoPiF;
+
+            const float raw = readFdnLinearLocked(c, fdnLen_[c] + mod);
+            const float damp = static_cast<float>(fdnDamp_[c]);
+            const float lp = flushDenormal(static_cast<float>(fdnLpState_[c]) * damp + raw * (1.0f - damp));
+            const float hp = flushDenormal(static_cast<float>(fdnHpState_[c]) * 0.994f + lp * 0.006f);
+            fdnLpState_[c] = lp;
+            fdnHpState_[c] = hp;
+            const float damped = lp - hp * 0.35f;
+            const float yc = damped * static_cast<float>(fdnGain_[c]);
+            y[c] = yc;
+            sum += yc;
+        }
+        const float householder = sum * ((activeCh == 16) ? 0.125f : 0.25f);
+
+        float lateL = 0.0f, lateR = 0.0f;
+        const float injScale = (activeCh == 16) ? 0.165f : 0.23f;
+        for (int c = 0; c < activeCh; ++c) {
+            const float inj = (c & 1) ? diffInR : diffInL;
+            const float sign = (c & 2) ? -1.0f : 1.0f;
+            const int wi = fdnWriteIdx_[c];
+            fdnBuf_[c][wi] = flushDenormal(y[c] - householder + inj * injScale * sign);
+            fdnWriteIdx_[c] = (wi + 1) & kFdnMask;
+            if (c & 1) lateR += y[c];
+            else       lateL += y[c];
+        }
+        const float outNorm = (activeCh == 16) ? 0.25f : 0.35f;
+        lateL *= outNorm;
+        lateR *= outNorm;
+
+        // Ultra mode: real 3D low-frequency room mode resonator bank (standing waves, active-only)
+        if (params_.qualityMode == 1) {
+            const float mIn = 0.5f * (inL + ((params_.sourceMode == 1) ? inR : inL));
+            float modeSum = 0.0f;
+            for (int m = 0; m < kMaxRoomModes; ++m) {
+                const float g = modeGain_[m];
+                if (g == 0.0f) continue;
+                const float out = flushDenormal(modeB0_[m] * (mIn - modeX2_[m]) - modeA1_[m] * modeY1_[m] - modeA2_[m] * modeY2_[m]);
+                modeX2_[m] = modeX1_[m]; modeX1_[m] = mIn;
+                modeY2_[m] = modeY1_[m]; modeY1_[m] = out;
+                modeSum += out * g;
+            }
+            lateL += modeSum;
+            lateR += modeSum;
+        }
+
+        // Warm silky air roll-off on combined wet signal
+        const float rawWetL = erSumL * 0.52f + lateL;
+        const float rawWetR = erSumR * 0.52f + lateR;
+        wetToneL_ = flushDenormal(wetToneL_ * wetToneCoeff_ + rawWetL * (1.0f - wetToneCoeff_));
+        wetToneR_ = flushDenormal(wetToneR_ * wetToneCoeff_ + rawWetR * (1.0f - wetToneCoeff_));
+
+        outL = dSigL * params_.dry + wetToneL_ * params_.wet;
+        outR = dSigR * params_.dry + wetToneR_ * params_.wet;
     }
 
     void processFrameLocked(float inL, float inR, float& outL, float& outR) {
@@ -1131,57 +1303,65 @@ private:
         }
 
         const int activeCh = (params_.qualityMode == 1) ? kFdnChannels : 8;
-        double y[kFdnChannels]{};
-        double sum = 0.0;
+        float y[kFdnChannels];
+        float sum = 0.0f;
+        constexpr float kPiF = static_cast<float>(kPi);
+        constexpr float kTwoPiF = 2.0f * kPiF;
         for (int c = 0; c < activeCh; ++c) {
-            const float mod = static_cast<float>(std::sin(lfoPhase_[c])) * modDepthSamples_;
+            const float ph = static_cast<float>(lfoPhase_[c]) - kPiF;
+            const float mod = fastSinLfo(ph) * modDepthSamples_;
             lfoPhase_[c] += lfoInc_[c];
-            if (lfoPhase_[c] >= 2.0 * kPi) lfoPhase_[c] -= 2.0 * kPi;
+            if (lfoPhase_[c] >= kTwoPiF) lfoPhase_[c] -= kTwoPiF;
 
-            const double raw = static_cast<double>(readFdnLinearLocked(c, fdnLen_[c] + mod));
-            fdnLpState_[c] = fdnLpState_[c] * fdnDamp_[c] + raw * (1.0 - fdnDamp_[c]);
-            fdnHpState_[c] = fdnHpState_[c] * 0.994 + fdnLpState_[c] * 0.006;
-            const double damped = fdnLpState_[c] - fdnHpState_[c] * 0.35;
-            y[c] = damped * fdnGain_[c];
-            sum += y[c];
+            const float raw = readFdnLinearLocked(c, fdnLen_[c] + mod);
+            const float damp = static_cast<float>(fdnDamp_[c]);
+            const float lp = flushDenormal(static_cast<float>(fdnLpState_[c]) * damp + raw * (1.0f - damp));
+            const float hp = flushDenormal(static_cast<float>(fdnHpState_[c]) * 0.994f + lp * 0.006f);
+            fdnLpState_[c] = lp;
+            fdnHpState_[c] = hp;
+            const float damped = lp - hp * 0.35f;
+            const float yc = damped * static_cast<float>(fdnGain_[c]);
+            y[c] = yc;
+            sum += yc;
         }
-        const double householder = sum * (2.0 / static_cast<double>(activeCh));
+        const float householder = sum * ((activeCh == 16) ? 0.125f : 0.25f);
 
         float lateL = 0.0f, lateR = 0.0f;
-        const double injScale = (activeCh == 16) ? 0.165 : 0.23;
+        const float injScale = (activeCh == 16) ? 0.165f : 0.23f;
         for (int c = 0; c < activeCh; ++c) {
-            const double inj = (c & 1) ? static_cast<double>(diffInR) : static_cast<double>(diffInL);
-            const double sign = (c & 2) ? -1.0 : 1.0;
-            fdnBuf_[c][fdnWriteIdx_[c]] = static_cast<float>(y[c] - householder + inj * injScale * sign);
-            if (++fdnWriteIdx_[c] >= kFdnMaxLine) fdnWriteIdx_[c] = 0;
-            if (c & 1) lateR += static_cast<float>(y[c]);
-            else       lateL += static_cast<float>(y[c]);
+            const float inj = (c & 1) ? diffInR : diffInL;
+            const float sign = (c & 2) ? -1.0f : 1.0f;
+            const int wi = fdnWriteIdx_[c];
+            fdnBuf_[c][wi] = flushDenormal(y[c] - householder + inj * injScale * sign);
+            fdnWriteIdx_[c] = (wi + 1) & kFdnMask;
+            if (c & 1) lateR += y[c];
+            else       lateL += y[c];
         }
         const float outNorm = (activeCh == 16) ? 0.25f : 0.35f;
         lateL *= outNorm;
         lateR *= outNorm;
 
-        // Ultra mode: real 3D low-frequency room mode resonator bank (standing waves)
+        // Ultra mode: real 3D low-frequency room mode resonator bank (standing waves, active-only)
         if (params_.qualityMode == 1) {
             const float mIn = 0.5f * (inL + ((params_.sourceMode == 1) ? inR : inL));
             float modeSum = 0.0f;
             for (int m = 0; m < kMaxRoomModes; ++m) {
-                if (std::fabs(modeGain_[m]) < 1e-4f) continue;
-                const float x0 = mIn;
-                const float out = modeB0_[m] * (x0 - modeX2_[m]) - modeA1_[m] * modeY1_[m] - modeA2_[m] * modeY2_[m];
-                modeX2_[m] = modeX1_[m]; modeX1_[m] = x0;
+                const float g = modeGain_[m];
+                if (g == 0.0f) continue;
+                const float out = flushDenormal(modeB0_[m] * (mIn - modeX2_[m]) - modeA1_[m] * modeY1_[m] - modeA2_[m] * modeY2_[m]);
+                modeX2_[m] = modeX1_[m]; modeX1_[m] = mIn;
                 modeY2_[m] = modeY1_[m]; modeY1_[m] = out;
-                modeSum += out * modeGain_[m];
+                modeSum += out * g;
             }
             lateL += modeSum;
             lateR += modeSum;
         }
 
         // Warm silky air roll-off on combined wet signal
-        float rawWetL = erSumL * 0.52f + lateL;
-        float rawWetR = erSumR * 0.52f + lateR;
-        wetToneL_ = wetToneL_ * wetToneCoeff_ + rawWetL * (1.0f - wetToneCoeff_);
-        wetToneR_ = wetToneR_ * wetToneCoeff_ + rawWetR * (1.0f - wetToneCoeff_);
+        const float rawWetL = erSumL * 0.52f + lateL;
+        const float rawWetR = erSumR * 0.52f + lateR;
+        wetToneL_ = flushDenormal(wetToneL_ * wetToneCoeff_ + rawWetL * (1.0f - wetToneCoeff_));
+        wetToneR_ = flushDenormal(wetToneR_ * wetToneCoeff_ + rawWetR * (1.0f - wetToneCoeff_));
 
         outL = dSigL * params_.dry + wetToneL_ * params_.wet;
         outR = dSigR * params_.dry + wetToneR_ * params_.wet;

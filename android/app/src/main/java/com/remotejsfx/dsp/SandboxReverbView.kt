@@ -1133,6 +1133,19 @@ class SandboxReverbView(
                         canvas.drawRect(cx - hw, cz - hd, cx + hw, cz + hd, obsFill)
                         canvas.drawRect(cx - hw, cz - hd, cx + hw, cz + hd, obsStr)
                     }
+                    if (isSel) {
+                        val ci = obsCat[oi]
+                        val isWm = ci in ITEM_CATALOG.indices && ITEM_CATALOG[ci].wallMount
+                        if (!isWm) {
+                            val hOff = max(hw, hd) + 34f
+                            obsStr.color = Color.parseColor("#38BDF8")
+                            obsStr.strokeWidth = 3f
+                            canvas.drawLine(cx, cz, cx + hOff, cz, obsStr)
+                            obsFill.color = Color.parseColor("#0B1220")
+                            canvas.drawCircle(cx + hOff, cz, 12f, obsFill)
+                            canvas.drawCircle(cx + hOff, cz, 12f, obsStr)
+                        }
+                    }
                     canvas.restore()
                 }
                 polyPts.forEach { pt ->
@@ -1531,6 +1544,57 @@ class SandboxReverbView(
                                 hitNx = (hx - cx) * inv
                                 hitNz = (hz - cz) * inv
                                 hitClutter = true
+                            }
+                        }
+                        // Check ray intersections with user-added custom obstacles (circle & rotated OBB)
+                        for (oi in 0 until obsCount) {
+                            if ((obsMat[oi] and 0x80) != 0) continue // skip ceiling lamps
+                            val cx = obsX[oi]; val cz = obsZ[oi]
+                            if (obsShape[oi] == 0) {
+                                val rad = max(0.08f, max(obsRx[oi], obsRz[oi]))
+                                val lx = ox - cx; val lz = oz - cz
+                                val b = lx * dx + lz * dz
+                                val c = lx * lx + lz * lz - rad * rad
+                                val disc = b * b - c
+                                if (disc <= 0f) continue
+                                val t = -b - kotlin.math.sqrt(disc)
+                                if (t > 1e-3f && t < bestT) {
+                                    bestT = t
+                                    val hx = ox + dx * t; val hz = oz + dz * t
+                                    val inv = 1f / max(1e-4f, hypot(hx - cx, hz - cz))
+                                    hitNx = (hx - cx) * inv; hitNz = (hz - cz) * inv
+                                    hitClutter = true
+                                }
+                            } else {
+                                val ca = kotlin.math.cos(obsAngle[oi]); val sa = kotlin.math.sin(obsAngle[oi])
+                                val rx = max(0.05f, obsRx[oi]); val rz = max(0.05f, obsRz[oi])
+                                val relX = ox - cx; val relZ = oz - cz
+                                val loX = relX * ca + relZ * sa
+                                val loZ = -relX * sa + relZ * ca
+                                val ldX = dx * ca + dz * sa
+                                val ldZ = -dx * sa + dz * ca
+                                var tMin = -1e9f; var tMax = 1e9f
+                                var nLocX = 0f; var nLocZ = 0f
+                                if (kotlin.math.abs(ldX) > 1e-6f) {
+                                    var tx1 = (-rx - loX) / ldX; var tx2 = (rx - loX) / ldX
+                                    var n1 = -1f
+                                    if (tx1 > tx2) { val tmp = tx1; tx1 = tx2; tx2 = tmp; n1 = 1f }
+                                    if (tx1 > tMin) { tMin = tx1; nLocX = n1; nLocZ = 0f }
+                                    tMax = kotlin.math.min(tMax, tx2)
+                                } else if (loX < -rx || loX > rx) continue
+                                if (kotlin.math.abs(ldZ) > 1e-6f) {
+                                    var tz1 = (-rz - loZ) / ldZ; var tz2 = (rz - loZ) / ldZ
+                                    var n1 = -1f
+                                    if (tz1 > tz2) { val tmp = tz1; tz1 = tz2; tz2 = tmp; n1 = 1f }
+                                    if (tz1 > tMin) { tMin = tz1; nLocX = 0f; nLocZ = n1 }
+                                    tMax = kotlin.math.min(tMax, tz2)
+                                } else if (loZ < -rz || loZ > rz) continue
+                                if (tMax >= tMin && tMin > 1e-3f && tMin < bestT) {
+                                    bestT = tMin
+                                    hitNx = nLocX * ca - nLocZ * sa
+                                    hitNz = nLocX * sa + nLocZ * ca
+                                    hitClutter = true
+                                }
                             }
                         }
                         if (bestT > 1e8f) break
@@ -2027,6 +2091,20 @@ class SandboxReverbView(
                         dMic < 48f -> 2
                         hitVert >= 0 -> { dragVertexIdx = hitVert; 4 }
                         run {
+                            if (selectedObs in 0 until obsCount) {
+                                val soi = selectedObs
+                                val sci = obsCat[soi]
+                                val isWm = sci in ITEM_CATALOG.indices && ITEM_CATALOG[sci].wallMount
+                                if (!isWm) {
+                                    val ocx = wx(obsX[soi]); val ocz = wz(obsZ[soi])
+                                    val hOff = max(obsRx[soi], obsRz[soi]) * scale + 34f
+                                    val hx = ocx + kotlin.math.cos(obsAngle[soi]) * hOff
+                                    val hz = ocz + kotlin.math.sin(obsAngle[soi]) * hOff
+                                    hypot(tx - hx, ty - hz) < 34f
+                                } else false
+                            } else false
+                        } -> 14
+                        run {
                             var foundObs = -1
                             for (oi in obsCount - 1 downTo 0) {
                                 val ocx = wx(obsX[oi]); val ocz = wz(obsZ[oi])
@@ -2145,6 +2223,11 @@ class SandboxReverbView(
                             if (def.wallMount || def.wallSnap) snapObsToWallIfNeeded(oi, def.wallMount, def.wallSnap)
                         }
                         separateSolidObstacle(oi)
+                        pushObstacles()
+                    } else if (dragMode == 14 && selectedObs in 0 until obsCount) {
+                        val oi = selectedObs
+                        val ocx = wx(obsX[oi]); val ocz = wz(obsZ[oi])
+                        obsAngle[oi] = kotlin.math.atan2(ty - ocz, tx - ocx)
                         pushObstacles()
                     } else if (dragMode == 12) {
                         roomH = (zRoofStartH + (zRoofStartY - ty) / zRoofStartScaleY).coerceIn(2.0f, 18.0f)

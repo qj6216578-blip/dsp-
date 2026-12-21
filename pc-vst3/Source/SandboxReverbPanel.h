@@ -913,6 +913,19 @@ private:
                     g.setColour(isSel ? juce::Colour(0xfffde047) : mc);
                     if (p.obsShape[oi] == 0) g.drawEllipse(cx - rw * 0.5f, cz - rd * 0.5f, rw, rd, isSel ? 2.6f : 1.5f);
                     else g.drawRect(cx - rw * 0.5f, cz - rd * 0.5f, rw, rd, isSel ? 2.6f : 1.5f);
+                    if (isSel) {
+                        const int ci = owner_.obsCat_[oi];
+                        const bool isWm = (ci >= 0 && ci < kCatalogCount) && kItemCatalog[ci].wallMount;
+                        if (!isWm) {
+                            const float hOff = juce::jmax(rw, rd) * 0.5f + 18.0f;
+                            g.setColour(juce::Colour(0xff38bdf8));
+                            g.drawLine(cx, cz, cx + hOff, cz, 1.6f);
+                            g.setColour(juce::Colour(0xff0b1220));
+                            g.fillEllipse(cx + hOff - 6.0f, cz - 6.0f, 12.0f, 12.0f);
+                            g.setColour(juce::Colour(0xff38bdf8));
+                            g.drawEllipse(cx + hOff - 6.0f, cz - 6.0f, 12.0f, 12.0f, 2.0f);
+                        }
+                    }
                 }
                 g.setColour(juce::Colour(0xff38bdf8));
                 for (const auto& pt : owner_.polyPts_) {
@@ -1152,6 +1165,22 @@ private:
             else if (dSrc < 26.0f) dragMode_ = 1;
             else if (dMic < 26.0f) dragMode_ = 2;
             else if ([&]() {
+                if (owner_.selectedObs_ >= 0 && owner_.selectedObs_ < p.obsCount) {
+                    const int soi = owner_.selectedObs_;
+                    const int sci = owner_.obsCat_[soi];
+                    const bool isWm = (sci >= 0 && sci < kCatalogCount) && kItemCatalog[sci].wallMount;
+                    if (!isWm) {
+                        const float ocx = roomRect_.getX() + p.obsX[soi] * scale_;
+                        const float ocz = roomRect_.getY() + p.obsZ[soi] * scale_;
+                        const float hOff = juce::jmax(p.obsRx[soi], p.obsRz[soi]) * scale_ + 18.0f;
+                        const float hx = ocx + std::cos(p.obsAngle[soi]) * hOff;
+                        const float hz = ocz + std::sin(p.obsAngle[soi]) * hOff;
+                        if (std::hypot(e.position.x - hx, e.position.y - hz) < 16.0f) {
+                            dragMode_ = 14;
+                            return true;
+                        }
+                    }
+                }
                 for (int oi = p.obsCount - 1; oi >= 0; --oi) {
                     const float ocx = roomRect_.getX() + p.obsX[oi] * scale_;
                     const float ocz = roomRect_.getY() + p.obsZ[oi] * scale_;
@@ -1274,6 +1303,14 @@ private:
                     if (def.wallMount || def.wallSnap) owner_.snapObsToWallIfNeeded(oi, def.wallMount, def.wallSnap);
                 }
                 owner_.separateSolidObstacle(oi);
+                owner_.syncState();
+            }
+            else if (dragMode_ == 14 && owner_.selectedObs_ >= 0 && owner_.selectedObs_ < p.obsCount)
+            {
+                const int oi = owner_.selectedObs_;
+                const float ocx = roomRect_.getX() + p.obsX[oi] * scale_;
+                const float ocz = roomRect_.getY() + p.obsZ[oi] * scale_;
+                p.obsAngle[oi] = std::atan2(e.position.y - ocz, e.position.x - ocx);
                 owner_.syncState();
             }
             else if (dragMode_ == 9 && dragEdge_ >= 0 && !edgeOrigPts_.empty())
@@ -1601,6 +1638,62 @@ private:
                                 hitClutter = true;
                             }
                         }
+                        // Check ray intersections with user-added custom obstacles (circle & rotated OBB)
+                        for (int oi = 0; oi < p.obsCount; ++oi)
+                        {
+                            if ((p.obsMat[oi] & 0x80) != 0) continue; // skip ceiling lamps
+                            const float cx = p.obsX[oi], cz = p.obsZ[oi];
+                            if (p.obsShape[oi] == 0)
+                            {
+                                const float rad = juce::jmax(0.08f, juce::jmax(p.obsRx[oi], p.obsRz[oi]));
+                                const float lx = ox - cx, lz = oz - cz;
+                                const float b = lx * dx + lz * dz;
+                                const float c = lx * lx + lz * lz - rad * rad;
+                                const float disc = b * b - c;
+                                if (disc <= 0.0f) continue;
+                                const float t = -b - std::sqrt(disc);
+                                if (t > 1e-3f && t < bestT)
+                                {
+                                    bestT = t;
+                                    const float hx = ox + dx * t, hz = oz + dz * t;
+                                    const float inv = 1.0f / juce::jmax(1e-4f, std::hypot(hx - cx, hz - cz));
+                                    hitNx = (hx - cx) * inv; hitNz = (hz - cz) * inv;
+                                    hitClutter = true;
+                                }
+                            }
+                            else
+                            {
+                                const float ca = std::cos(p.obsAngle[oi]), sa = std::sin(p.obsAngle[oi]);
+                                const float rx = juce::jmax(0.05f, p.obsRx[oi]), rz = juce::jmax(0.05f, p.obsRz[oi]);
+                                const float relX = ox - cx, relZ = oz - cz;
+                                const float loX = relX * ca + relZ * sa;
+                                const float loZ = -relX * sa + relZ * ca;
+                                const float ldX = dx * ca + dz * sa;
+                                const float ldZ = -dx * sa + dz * ca;
+                                float tMin = -1e9f, tMax = 1e9f, nLocX = 0.0f, nLocZ = 0.0f;
+                                if (std::fabs(ldX) > 1e-6f) {
+                                    float tx1 = (-rx - loX) / ldX, tx2 = (rx - loX) / ldX;
+                                    float n1 = -1.0f;
+                                    if (tx1 > tx2) { std::swap(tx1, tx2); n1 = 1.0f; }
+                                    if (tx1 > tMin) { tMin = tx1; nLocX = n1; nLocZ = 0.0f; }
+                                    tMax = juce::jmin(tMax, tx2);
+                                } else if (loX < -rx || loX > rx) continue;
+                                if (std::fabs(ldZ) > 1e-6f) {
+                                    float tz1 = (-rz - loZ) / ldZ, tz2 = (rz - loZ) / ldZ;
+                                    float n1 = -1.0f;
+                                    if (tz1 > tz2) { std::swap(tz1, tz2); n1 = 1.0f; }
+                                    if (tz1 > tMin) { tMin = tz1; nLocX = 0.0f; nLocZ = n1; }
+                                    tMax = juce::jmin(tMax, tz2);
+                                } else if (loZ < -rz || loZ > rz) continue;
+                                if (tMax >= tMin && tMin > 1e-3f && tMin < bestT)
+                                {
+                                    bestT = tMin;
+                                    hitNx = nLocX * ca - nLocZ * sa;
+                                    hitNz = nLocX * sa + nLocZ * ca;
+                                    hitClutter = true;
+                                }
+                            }
+                        }
                         if (bestT > 1e8f) break;
 
                         const float nx = ox + dx * bestT;
@@ -1779,7 +1872,7 @@ private:
                        14, 10, static_cast<int>(w - 28), 20, juce::Justification::centredLeft);
             g.setColour(juce::Colour(0xff94a3b8));
             g.setFont(juce::Font(juce::FontOptions(11.0f)));
-            g.drawText("S Y=" + juce::String(p.srcY, 1) + "m  |  M Y=" + juce::String(p.micY, 1) + u8"m  |  \u70B9\u5DE6\u4E0B\u89D2\u56DE\u4FEF\u89C6\u56FE",
+            g.drawText("S Y=" + juce::String(p.srcY, 1) + "m  |  M Y=" + juce::String(p.micY, 1) + juce::String::fromUTF8(u8"m  |  \u70B9\u5DE6\u4E0B\u89D2\u56DE\u4FEF\u89C6\u56FE"),
                        14, 30, static_cast<int>(w - 28), 18, juce::Justification::centredLeft);
         }
 
@@ -1886,8 +1979,8 @@ private:
     juce::Label clutterLabel_, wetLabel_, hintLabel_;
     juce::Slider clutterSlider_, wetSlider_;
     juce::TextButton qualityBtn_;
-    juce::TextButton selWallMatBtn_, addWinBtn_{u8"+\u7A97"}, addGlassDoorBtn_{u8"+\u73BB\u7483\u95E8"}, addDoorwayBtn_{u8"+\u95E8\u6D1E"};
-    juce::TextButton curtainBtn_, openRatioBtn_, delOpeningBtn_{u8"\u5220\u5F00\u53E3"}, delObsBtn_{u8"\u5220\u5BB6\u5177"};
+    juce::TextButton selWallMatBtn_, addWinBtn_{juce::String::fromUTF8(u8"+\u7A97")}, addGlassDoorBtn_{juce::String::fromUTF8(u8"+\u73BB\u7483\u95E8")}, addDoorwayBtn_{juce::String::fromUTF8(u8"+\u95E8\u6D1E")};
+    juce::TextButton curtainBtn_, openRatioBtn_, delOpeningBtn_{juce::String::fromUTF8(u8"\u5220\u5F00\u53E3")}, delObsBtn_{juce::String::fromUTF8(u8"\u5220\u5BB6\u5177")};
     std::vector<std::unique_ptr<juce::TextButton>> itemBtns_;
     int selectedWall_ = 0;
     int selectedObs_ = -1;
