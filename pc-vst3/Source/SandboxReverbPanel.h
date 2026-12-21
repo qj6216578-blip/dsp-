@@ -763,6 +763,7 @@ private:
 
         void reseedClutter() { lastClutterCount_ = -1; }
 
+        void invalidateClutter() { lastClutterCount_ = -1; }
         void pushAudioEnergy(float envL, float envR)
         {
             const auto& p = owner_.params_;
@@ -995,17 +996,17 @@ private:
                     const float az = roomRect_.getY() + owner_.polyPts_[static_cast<size_t>(i0)].y * roomRect_.getHeight();
                     const float bx = roomRect_.getX() + owner_.polyPts_[static_cast<size_t>(i1)].x * roomRect_.getWidth();
                     const float bz = roomRect_.getY() + owner_.polyPts_[static_cast<size_t>(i1)].y * roomRect_.getHeight();
-                    const float mx = 0.5f * (ax + bx), mz = 0.5f * (az + bz);
+                    const float emx = 0.5f * (ax + bx), emz = 0.5f * (az + bz);
                     const float lenM = std::hypot((owner_.polyPts_[static_cast<size_t>(i1)].x - owner_.polyPts_[static_cast<size_t>(i0)].x) * p.width,
                                                   (owner_.polyPts_[static_cast<size_t>(i1)].y - owner_.polyPts_[static_cast<size_t>(i0)].y) * p.depth);
                     const juce::String eTxt = (edgeDeltaM_ >= 0.0f ? "+" : "") + juce::String(edgeDeltaM_, 1) + "m | " + juce::String(lenM, 1) + "m";
                     g.setColour(juce::Colour(0xe60f172a));
-                    g.fillRoundedRectangle(mx - 48.0f, mz - 24.0f, 96.0f, 20.0f, 4.0f);
+                    g.fillRoundedRectangle(emx - 48.0f, emz - 24.0f, 96.0f, 20.0f, 4.0f);
                     g.setColour(juce::Colour(0xff38bdf8));
-                    g.drawRoundedRectangle(mx - 48.0f, mz - 24.0f, 96.0f, 20.0f, 4.0f, 1.0f);
+                    g.drawRoundedRectangle(emx - 48.0f, emz - 24.0f, 96.0f, 20.0f, 4.0f, 1.0f);
                     g.setColour(juce::Colour(0xffe0f2fe));
                     g.setFont(juce::Font(juce::FontOptions(10.5f).withStyle("Bold")));
-                    g.drawText(eTxt, static_cast<int>(mx - 48.0f), static_cast<int>(mz - 24.0f), 96, 20, juce::Justification::centred);
+                    g.drawText(eTxt, static_cast<int>(emx - 48.0f), static_cast<int>(emz - 24.0f), 96, 20, juce::Justification::centred);
                 }
                 if (dragMode_ == 3)
                 {
@@ -1382,7 +1383,6 @@ private:
             return best;
         }
 
-        void invalidateClutter() { lastClutterCount_ = -1; }
 
         void rebuildClutterIfNeeded()
         {
