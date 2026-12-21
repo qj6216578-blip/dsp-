@@ -23,6 +23,7 @@
 #include <deque>
 #include <fstream>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -51,10 +52,56 @@ std::atomic<double>   gSandboxLatencyMs{ 0.0 };
 std::atomic<int64_t>  gLastSandboxDspMs{ 0 };
 std::mutex            gRemoteSandboxMutex;
 remotejsfx::SandboxParamsPayload gRemoteSandboxParams{};
+std::atomic<uint32_t> gLastSandboxInstanceId{ 1 };
 std::atomic<int64_t>  gRemoteSandboxSeq{ 0 };
 // Multi-instance reverb registry keyed by PC track instance_id (0 = local phone audition)
 std::mutex gSandboxMapMutex;
 std::unordered_map<uint32_t, std::unique_ptr<remotejsfx::SandboxReverbEngine>> gSandboxInstances;
+static void unpackSandboxPayload(const remotejsfx::SandboxParamsPayload& sp,
+                                 remotejsfx::SandboxReverbEngine::Params& rp) {
+    rp.width = sp.width; rp.depth = sp.depth; rp.height = sp.height;
+    rp.srcX = sp.src_x; rp.srcZ = sp.src_z; rp.srcY = sp.src_y; rp.srcWidth = sp.src_width;
+    rp.micX = sp.mic_x; rp.micZ = sp.mic_z; rp.micY = sp.mic_y; rp.micYaw = sp.mic_yaw; rp.srcYaw = sp.src_yaw;
+    rp.clutter = sp.clutter; rp.wet = sp.wet; rp.dry = sp.dry;
+    rp.sourceMode = sp.source_mode; rp.micMode = sp.mic_mode;
+    rp.wallMat = std::clamp(static_cast<int>(sp.wall_mat), 0, 6);
+    rp.floorMat = std::clamp(static_cast<int>(sp.floor_mat), 0, 6);
+    rp.ceilMat = std::clamp(static_cast<int>(sp.ceil_mat), 0, 6);
+    rp.ceilShape = std::clamp(static_cast<int>(sp.ceil_shape), 0, 2);
+    rp.qualityMode = std::clamp(static_cast<int>(sp.quality_mode), 0, 1);
+    if (sp.poly_count >= 3 && sp.poly_count <= remotejsfx::SandboxReverbEngine::kMaxPolyVerts) {
+        rp.polyCount = static_cast<int>(sp.poly_count);
+        for (int i = 0; i < rp.polyCount; ++i) {
+            rp.polyX[i] = std::clamp(sp.poly_x[i], -0.45f, 1.45f);
+            rp.polyZ[i] = std::clamp(sp.poly_z[i], -0.45f, 1.45f);
+            rp.wallMats[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(sp.wall_mats[i]), 0, 6));
+        }
+    }
+    const int nOp = std::clamp(static_cast<int>(sp.opening_count), 0, remotejsfx::SandboxReverbEngine::kMaxOpenings);
+    rp.openingCount = nOp;
+    for (int i = 0; i < nOp; ++i) {
+        rp.openings[i].wallIdx   = sp.opening_wall[i];
+        rp.openings[i].type      = static_cast<uint8_t>(std::clamp(static_cast<int>(sp.opening_type[i]), 0, 2));
+        rp.openings[i].curtain   = static_cast<uint8_t>(std::clamp(static_cast<int>(sp.opening_curtain[i]), 0, 2));
+        rp.openings[i].t0        = std::clamp(sp.opening_t0[i], 0.0f, 1.0f);
+        rp.openings[i].t1        = std::clamp(sp.opening_t1[i], rp.openings[i].t0, 1.0f);
+        rp.openings[i].openRatio = std::clamp(sp.opening_open[i], 0.0f, 1.0f);
+    }
+    const int nOb = std::clamp(static_cast<int>(sp.obs_count), 0, remotejsfx::SandboxReverbEngine::kMaxObstacles);
+    rp.customObsCount = nOb;
+    for (int i = 0; i < nOb; ++i) {
+        rp.customObs[i].shape      = static_cast<uint8_t>(std::clamp(static_cast<int>(sp.obs_shape[i]), 0, 2));
+        rp.customObs[i].mat        = static_cast<uint8_t>(std::clamp(static_cast<int>(sp.obs_mat[i] & 0x0Fu), 0, 6));
+        rp.customObs[i].hasClutter = (sp.obs_mat[i] & 0x40u) != 0;
+        rp.customObs[i].isCeil     = (sp.obs_mat[i] & 0x80u) != 0;
+        rp.customObs[i].x          = sp.obs_x[i];
+        rp.customObs[i].z          = sp.obs_z[i];
+        rp.customObs[i].rx         = std::max(0.05f, sp.obs_rx[i]);
+        rp.customObs[i].rz         = std::max(0.05f, sp.obs_rz[i]);
+        rp.customObs[i].angle      = sp.obs_angle[i];
+    }
+}
+
 remotejsfx::SandboxReverbEngine& getOrCreateSandboxLocked(uint32_t instanceId) {
     auto& slot = gSandboxInstances[instanceId];
     if (!slot) slot = std::make_unique<remotejsfx::SandboxReverbEngine>(48000.0f);
@@ -666,19 +713,7 @@ void handleMuxConnection(int fd) {
             remotejsfx::SandboxParamsPayload sp{};
             std::memcpy(&sp, payload.data(), sizeof(sp));
             remotejsfx::SandboxReverbEngine::Params rp;
-            rp.width = sp.width; rp.depth = sp.depth; rp.height = sp.height;
-            rp.srcX = sp.src_x; rp.srcZ = sp.src_z; rp.srcY = sp.src_y; rp.srcWidth = sp.src_width;
-            rp.micX = sp.mic_x; rp.micZ = sp.mic_z; rp.micY = sp.mic_y; rp.micYaw = sp.mic_yaw; rp.srcYaw = sp.src_yaw;
-            rp.clutter = sp.clutter; rp.wet = sp.wet; rp.dry = sp.dry;
-            rp.sourceMode = sp.source_mode; rp.micMode = sp.mic_mode;
-            rp.wallMat = sp.wall_mat; rp.floorMat = sp.floor_mat; rp.ceilMat = sp.ceil_mat; rp.ceilShape = sp.ceil_shape;
-            if (sp.poly_count >= 3 && sp.poly_count <= remotejsfx::SandboxReverbEngine::kMaxPolyVerts) {
-                rp.polyCount = static_cast<int>(sp.poly_count);
-                for (int i = 0; i < rp.polyCount; ++i) {
-                    rp.polyX[i] = std::clamp(sp.poly_x[i], -0.45f, 1.45f);
-                    rp.polyZ[i] = std::clamp(sp.poly_z[i], -0.45f, 1.45f);
-                }
-            }
+            unpackSandboxPayload(sp, rp);
             {
                 std::lock_guard<std::mutex> lk(gSandboxMapMutex);
                 auto& eng = getOrCreateSandboxLocked(hdr.instance_id);
@@ -688,6 +723,7 @@ void handleMuxConnection(int fd) {
             {
                 std::lock_guard<std::mutex> rl(gRemoteSandboxMutex);
                 gRemoteSandboxParams = sp;
+                gLastSandboxInstanceId.store(hdr.instance_id, std::memory_order_relaxed);
                 gRemoteSandboxSeq.fetch_add(1, std::memory_order_release);
             }
         } else if (type == remotejsfx::MsgType::MeterFrame && payload.size() >= sizeof(remotejsfx::MeterFramePayload)) {
@@ -990,6 +1026,34 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxSetEnabled(JNIEnv*, jobject, jboolea
     getOrCreateSandboxLocked(0).setEnabled(enabled == JNI_TRUE);
 }
 
+static void syncLocalSandboxToActiveAndPc(const std::function<void(remotejsfx::SandboxParamsPayload&)>& mutate) {
+    remotejsfx::SandboxParamsPayload sp{};
+    {
+        std::lock_guard<std::mutex> rl(gRemoteSandboxMutex);
+        mutate(gRemoteSandboxParams);
+        gRemoteSandboxParams.enabled = 1;
+        sp = gRemoteSandboxParams;
+    }
+    // Apply immediately to active PC reverb instance(s) on phone so audio responds live!
+    {
+        remotejsfx::SandboxReverbEngine::Params rp;
+        unpackSandboxPayload(sp, rp);
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        for (auto& kv : gSandboxInstances) {
+            if (kv.first != 0 && kv.second) kv.second->setParams(rp);
+        }
+    }
+    // Push back to PC over active USB/AOA/TCP socket so PC UI mirrors phone live!
+    {
+        std::lock_guard<std::mutex> flock(gClientFdMutex);
+        int cfd = gActiveClientFd.load();
+        if (cfd >= 0) {
+            const uint32_t iid = gLastSandboxInstanceId.load(std::memory_order_relaxed);
+            sendPacket(cfd, remotejsfx::MsgType::SandboxParams, remotejsfx::kFlagSandboxReverb, iid, &sp, sizeof(sp));
+        }
+    }
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_MainActivity_sandboxSetParams(JNIEnv* env, jobject, jfloatArray params) {
     if (!params) return;
@@ -998,15 +1062,47 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxSetParams(JNIEnv* env, jobject, jflo
     const int count = std::min(static_cast<int>(n), 17);
     float tmp[17]{};
     env->GetFloatArrayRegion(params, 0, count, tmp);
-    std::lock_guard<std::mutex> lk(gSandboxMapMutex);
-    getOrCreateSandboxLocked(0).setGeometryAndMix(tmp, count);
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        getOrCreateSandboxLocked(0).setGeometryAndMix(tmp, count);
+    }
+    syncLocalSandboxToActiveAndPc([&tmp, count](remotejsfx::SandboxParamsPayload& sp) {
+        sp.width = tmp[0]; sp.depth = tmp[1]; sp.height = tmp[2];
+        sp.src_x = tmp[3]; sp.src_z = tmp[4]; sp.src_y = tmp[5]; sp.src_width = tmp[6];
+        sp.mic_x = tmp[7]; sp.mic_z = tmp[8]; sp.mic_y = tmp[9]; sp.mic_yaw = tmp[10];
+        sp.clutter = tmp[11]; sp.wet = tmp[12]; sp.dry = tmp[13];
+        sp.source_mode = static_cast<uint8_t>(tmp[14] + 0.5f);
+        sp.mic_mode    = static_cast<uint8_t>(tmp[15] + 0.5f);
+        if (count >= 17) sp.src_yaw = tmp[16];
+    });
 }
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_remotejsfx_dsp_MainActivity_sandboxSetMaterials(
     JNIEnv*, jobject, jint wallMat, jint floorMat, jint ceilMat, jint ceilShape) {
-    std::lock_guard<std::mutex> lk(gSandboxMapMutex);
-    getOrCreateSandboxLocked(0).setMaterials(wallMat, floorMat, ceilMat, ceilShape);
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        getOrCreateSandboxLocked(0).setMaterials(wallMat, floorMat, ceilMat, ceilShape);
+    }
+    syncLocalSandboxToActiveAndPc([wallMat, floorMat, ceilMat, ceilShape](remotejsfx::SandboxParamsPayload& sp) {
+        sp.wall_mat   = static_cast<uint8_t>(std::clamp(wallMat, 0, 6));
+        sp.floor_mat  = static_cast<uint8_t>(std::clamp(floorMat, 0, 6));
+        sp.ceil_mat   = static_cast<uint8_t>(std::clamp(ceilMat, 0, 6));
+        sp.ceil_shape = static_cast<uint8_t>(std::clamp(ceilShape, 0, 2));
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetQualityMode(JNIEnv*, jobject, jint qualityMode) {
+    const int qm = std::clamp(static_cast<int>(qualityMode), 0, 1);
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        getOrCreateSandboxLocked(0).setQualityMode(qm);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX", "[SBX_QUALITY] mode=%d", qm);
+    syncLocalSandboxToActiveAndPc([qm](remotejsfx::SandboxParamsPayload& sp) {
+        sp.quality_mode = static_cast<uint8_t>(qm);
+    });
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1021,8 +1117,136 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxSetPolygon(
     float tmpZ[remotejsfx::SandboxReverbEngine::kMaxPolyVerts]{};
     env->GetFloatArrayRegion(xs, 0, n, tmpX);
     env->GetFloatArrayRegion(zs, 0, n, tmpZ);
-    std::lock_guard<std::mutex> lk(gSandboxMapMutex);
-    getOrCreateSandboxLocked(0).setPolygon(tmpX, tmpZ, n);
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        getOrCreateSandboxLocked(0).setPolygon(tmpX, tmpZ, n);
+    }
+    syncLocalSandboxToActiveAndPc([&tmpX, &tmpZ, n](remotejsfx::SandboxParamsPayload& sp) {
+        sp.poly_count = static_cast<uint8_t>(n);
+        for (int i = 0; i < n; ++i) {
+            sp.poly_x[i] = std::clamp(tmpX[i], -0.45f, 1.45f);
+            sp.poly_z[i] = std::clamp(tmpZ[i], -0.45f, 1.45f);
+        }
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetWallMaterials(
+    JNIEnv* env, jobject, jintArray mats) {
+    if (!mats) return;
+    const int n = std::min(static_cast<int>(env->GetArrayLength(mats)), remotejsfx::SandboxReverbEngine::kMaxPolyVerts);
+    if (n <= 0) return;
+    jint tmp[remotejsfx::SandboxReverbEngine::kMaxPolyVerts]{};
+    uint8_t u8[remotejsfx::SandboxReverbEngine::kMaxPolyVerts]{};
+    env->GetIntArrayRegion(mats, 0, n, tmp);
+    for (int i = 0; i < n; ++i) {
+        u8[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(tmp[i]), 0, remotejsfx::SandboxReverbEngine::kMaxMaterials - 1));
+    }
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        getOrCreateSandboxLocked(0).setWallMaterials(u8, n);
+    }
+    syncLocalSandboxToActiveAndPc([&u8, n](remotejsfx::SandboxParamsPayload& sp) {
+        for (int i = 0; i < n; ++i) sp.wall_mats[i] = u8[i];
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetOpenings(
+    JNIEnv* env, jobject, jint count,
+    jintArray walls, jintArray types, jintArray curtains,
+    jfloatArray t0s, jfloatArray t1s, jfloatArray opens) {
+    const int n = (walls && types && curtains && t0s && t1s && opens)
+        ? std::clamp(static_cast<int>(count), 0, remotejsfx::SandboxReverbEngine::kMaxOpenings)
+        : 0;
+    remotejsfx::SandboxReverbEngine::Params::OpeningSpec ops[remotejsfx::SandboxReverbEngine::kMaxOpenings]{};
+    if (n > 0) {
+        jint wArr[8]{}, tyArr[8]{}, cArr[8]{};
+        jfloat t0Arr[8]{}, t1Arr[8]{}, opArr[8]{};
+        env->GetIntArrayRegion(walls, 0, n, wArr);
+        env->GetIntArrayRegion(types, 0, n, tyArr);
+        env->GetIntArrayRegion(curtains, 0, n, cArr);
+        env->GetFloatArrayRegion(t0s, 0, n, t0Arr);
+        env->GetFloatArrayRegion(t1s, 0, n, t1Arr);
+        env->GetFloatArrayRegion(opens, 0, n, opArr);
+        for (int i = 0; i < n; ++i) {
+            ops[i].wallIdx = static_cast<uint8_t>(std::clamp(static_cast<int>(wArr[i]), 0, 15));
+            ops[i].type = static_cast<uint8_t>(std::clamp(static_cast<int>(tyArr[i]), 0, 2));
+            ops[i].curtain = static_cast<uint8_t>(std::clamp(static_cast<int>(cArr[i]), 0, 2));
+            ops[i].t0 = std::clamp(t0Arr[i], 0.0f, 0.95f);
+            ops[i].t1 = std::clamp(t1Arr[i], ops[i].t0 + 0.05f, 1.0f);
+            ops[i].openRatio = std::clamp(opArr[i], 0.0f, 1.0f);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        getOrCreateSandboxLocked(0).setOpenings(ops, n);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX", "[SBX_OPENINGS] count=%d", n);
+    syncLocalSandboxToActiveAndPc([&ops, n](remotejsfx::SandboxParamsPayload& sp) {
+        sp.opening_count = static_cast<uint8_t>(n);
+        for (int i = 0; i < n; ++i) {
+            sp.opening_wall[i] = ops[i].wallIdx;
+            sp.opening_type[i] = ops[i].type;
+            sp.opening_curtain[i] = ops[i].curtain;
+            sp.opening_t0[i] = ops[i].t0;
+            sp.opening_t1[i] = ops[i].t1;
+            sp.opening_open[i] = ops[i].openRatio;
+        }
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetObstacles(
+    JNIEnv* env, jobject, jint count,
+    jintArray shapes, jintArray mats,
+    jfloatArray xs, jfloatArray zs, jfloatArray rxs, jfloatArray rzs, jfloatArray angles) {
+    const int n = (shapes && mats && xs && zs && rxs && rzs && angles)
+        ? std::clamp(static_cast<int>(count), 0, remotejsfx::SandboxReverbEngine::kMaxObstacles)
+        : 0;
+    remotejsfx::SandboxReverbEngine::Params::ObstacleSpec obs[remotejsfx::SandboxReverbEngine::kMaxObstacles]{};
+    uint8_t rawMats[remotejsfx::SandboxReverbEngine::kMaxObstacles]{};
+    if (n > 0) {
+        jint shArr[12]{}, mArr[12]{};
+        jfloat xArr[12]{}, zArr[12]{}, rxArr[12]{}, rzArr[12]{}, aArr[12]{};
+        env->GetIntArrayRegion(shapes, 0, n, shArr);
+        env->GetIntArrayRegion(mats, 0, n, mArr);
+        env->GetFloatArrayRegion(xs, 0, n, xArr);
+        env->GetFloatArrayRegion(zs, 0, n, zArr);
+        env->GetFloatArrayRegion(rxs, 0, n, rxArr);
+        env->GetFloatArrayRegion(rzs, 0, n, rzArr);
+        env->GetFloatArrayRegion(angles, 0, n, aArr);
+        for (int i = 0; i < n; ++i) {
+            obs[i].shape = static_cast<uint8_t>(std::clamp(static_cast<int>(shArr[i]), 0, 2));
+            const int rm = static_cast<int>(mArr[i]);
+            rawMats[i] = static_cast<uint8_t>(rm & 0xFF);
+            obs[i].mat = static_cast<uint8_t>(std::clamp(rm & 0x0F, 0, remotejsfx::SandboxReverbEngine::kMaxMaterials - 1));
+            obs[i].hasClutter = (rm & 0x40) != 0;
+            obs[i].isCeil = (rm & 0x80) != 0;
+            obs[i].x = std::clamp(xArr[i], -20.0f, 100.0f);
+            obs[i].z = std::clamp(zArr[i], -20.0f, 100.0f);
+            obs[i].rx = std::clamp(rxArr[i], 0.04f, 20.0f);
+            obs[i].rz = std::clamp(rzArr[i], 0.04f, 20.0f);
+            obs[i].angle = aArr[i];
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        getOrCreateSandboxLocked(0).setCustomObstacles(obs, n);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX", "[SBX_OBS] count=%d", n);
+    syncLocalSandboxToActiveAndPc([&obs, &rawMats, n](remotejsfx::SandboxParamsPayload& sp) {
+        sp.obs_count = static_cast<uint8_t>(n);
+        for (int i = 0; i < n; ++i) {
+            sp.obs_shape[i] = obs[i].shape;
+            sp.obs_mat[i] = rawMats[i];
+            sp.obs_x[i] = obs[i].x;
+            sp.obs_z[i] = obs[i].z;
+            sp.obs_rx[i] = obs[i].rx;
+            sp.obs_rz[i] = obs[i].rz;
+            sp.obs_angle[i] = obs[i].angle;
+        }
+    });
 }
 
 extern "C" JNIEXPORT void JNICALL

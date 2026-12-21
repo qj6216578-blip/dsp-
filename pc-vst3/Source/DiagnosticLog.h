@@ -60,6 +60,7 @@ public:
         }
 
         int nResync = 0, nShed = 0, nBackoff = 0, nDropLearn = 0, nConnErr = 0, nAoaErr = 0;
+        int nSbxClip = 0, nSbxNan = 0, nSbxErr = 0, nSbxParam = 0, nSbxRemote = 0;
         std::vector<size_t> anomalyIdx;
         for (size_t i = 0; i < snap.size(); ++i)
         {
@@ -71,12 +72,17 @@ public:
             else if (t == "AI_DROP_LEARN"){ ++nDropLearn; isAnomaly = true; }
             else if (t == "CONN_ERR")     { ++nConnErr; isAnomaly = true; }
             else if (t == "AOA_ERR")      { ++nAoaErr; isAnomaly = true; }
+            else if (t == "SBX_CLIP")     { ++nSbxClip; isAnomaly = true; }
+            else if (t == "SBX_NAN")      { ++nSbxNan; isAnomaly = true; }
+            else if (t == "SBX_ERR")      { ++nSbxErr; isAnomaly = true; }
+            else if (t == "SBX_PARAM")    { ++nSbxParam; }
+            else if (t == "SBX_REMOTE")   { ++nSbxRemote; }
             if (isAnomaly)
                 anomalyIdx.push_back(i);
         }
 
         juce::String out;
-        out << "=== RemoteJSFX v6.4 Objective Anomaly Digest ===\n"
+        out << "=== RemoteJSFX v7.0 Objective Anomaly Digest ===\n"
             << "Generated: " << juce::Time::getCurrentTime().formatted("%Y-%m-%d %H:%M:%S") << "\n"
             << "Buffered Events: " << juce::String(static_cast<int>(snap.size())) << "\n"
             << "Summary Counts:\n"
@@ -85,7 +91,12 @@ public:
             << "  AI_BW_BACKOFF : " << nBackoff << "\n"
             << "  AI_DROP_LEARN : " << nDropLearn << "\n"
             << "  CONN_ERR      : " << nConnErr << "\n"
-            << "  AOA_ERR       : " << nAoaErr << "\n\n";
+            << "  AOA_ERR       : " << nAoaErr << "\n"
+            << "  SBX_CLIP      : " << nSbxClip << "\n"
+            << "  SBX_NAN       : " << nSbxNan << "\n"
+            << "  SBX_ERR       : " << nSbxErr << "\n"
+            << "  SBX_PARAM     : " << nSbxParam << "\n"
+            << "  SBX_REMOTE    : " << nSbxRemote << "\n\n";
 
         if (anomalyIdx.empty())
         {
@@ -125,7 +136,7 @@ private:
         logFile_ = juce::File::getSpecialLocation(juce::File::userDesktopDirectory)
                        .getChildFile("RemoteJSFX_diag.log");
         auto ts = juce::Time::getCurrentTime().formatted("%Y-%m-%d %H:%M:%S");
-        logFile_.appendText("\n=== RemoteJSFX v6.4.9 Diag Session " + ts + " ===\n");
+        logFile_.appendText("\n=== RemoteJSFX v7.0 Diag Session " + ts + " ===\n");
     }
 
     std::mutex mutex_;

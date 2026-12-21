@@ -19,10 +19,13 @@ class SandboxReverbEngine {
 public:
     static constexpr double kPi = 3.14159265358979323846;
     static constexpr float  kSpeedOfSound = 343.0f;
-    static constexpr int    kMaxMaterials = 6;
-    static constexpr int    kFdnChannels = 8;
+    static constexpr int    kMaxMaterials = 7;
+    static constexpr int    kFdnChannels = 16; // ECO uses 8 active, Ultra uses all 16
     static constexpr int    kDiffStages = 6;
     static constexpr int    kMaxPolyVerts = 16;
+    static constexpr int    kMaxOpenings = 8;
+    static constexpr int    kMaxObstacles = 12;
+    static constexpr int    kMaxRoomModes = 12;
     static constexpr int    kMaxDelaySamples = 65536; // ~1.36s @ 48kHz
 
     struct MaterialSpec {
@@ -34,12 +37,13 @@ public:
 
     static const MaterialSpec& getMaterial(int idx) {
         static constexpr MaterialSpec kMats[kMaxMaterials] = {
-            { "瓷砖",   0.015f, 0.025f, 0.08f }, // 0: Tile
-            { "混凝土", 0.020f, 0.045f, 0.12f }, // 1: Concrete
-            { "石膏板", 0.100f, 0.080f, 0.18f }, // 2: Plaster / Drywall
-            { "木板",   0.150f, 0.120f, 0.28f }, // 3: Wood
-            { "吸音棉", 0.320f, 0.860f, 0.55f }, // 4: Acoustic Foam
-            { "地毯帘", 0.180f, 0.580f, 0.45f }, // 5: Carpet / Curtain
+            { "混凝土", 0.020f, 0.050f, 0.12f }, // 0: Concrete
+            { "瓷砖",   0.015f, 0.030f, 0.08f }, // 1: Tile
+            { "石膏板", 0.120f, 0.070f, 0.18f }, // 2: Plaster / Drywall
+            { "木板",   0.150f, 0.110f, 0.25f }, // 3: Wood
+            { "玻璃",   0.260f, 0.040f, 0.04f }, // 4: Glass
+            { "吸音棉", 0.280f, 0.820f, 0.45f }, // 5: Acoustic Foam / Sofa
+            { "厚窗帘", 0.140f, 0.680f, 0.35f }, // 6: Curtain / Fabric
         };
         if (idx < 0) idx = 0;
         if (idx >= kMaxMaterials) idx = kMaxMaterials - 1;
@@ -72,6 +76,25 @@ public:
         int   polyCount = 4;
         float polyX[kMaxPolyVerts] = { 0.f, 1.f, 1.f, 0.f };
         float polyZ[kMaxPolyVerts] = { 0.f, 0.f, 1.f, 1.f };
+        int   qualityMode = 0; // 0=ECO (<20%/track), 1=Ultra (16ch + 3D modes + dense ray ER)
+        uint8_t wallMats[kMaxPolyVerts] = { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 };
+        struct OpeningSpec {
+            uint8_t wallIdx = 0;
+            uint8_t type = 0;    // 0=window, 1=sliding glass door, 2=open doorway
+            uint8_t curtain = 0; // 0=none, 1=half, 2=closed
+            float t0 = 0.3f, t1 = 0.7f, openRatio = 0.0f;
+        };
+        int openingCount = 0;
+        OpeningSpec openings[kMaxOpenings]{};
+        struct ObstacleSpec {
+            uint8_t shape = 1; // 0=circle, 1=rect, 2=triangle
+            uint8_t mat = 3;
+            bool isCeil = false;
+            bool hasClutter = false;
+            float x = 0.0f, z = 0.0f, rx = 0.5f, rz = 0.5f, angle = 0.0f;
+        };
+        int customObsCount = 0;
+        ObstacleSpec customObs[kMaxObstacles]{};
     };
 
     struct Metrics {
@@ -164,7 +187,41 @@ public:
         params_.wallMat   = std::clamp(wallMat, 0, kMaxMaterials - 1);
         params_.floorMat  = std::clamp(floorMat, 0, kMaxMaterials - 1);
         params_.ceilMat   = std::clamp(ceilMat, 0, kMaxMaterials - 1);
-        params_.ceilShape = std::clamp(ceilShape, 0, 3);
+        params_.ceilShape = std::clamp(ceilShape, 0, 2);
+        rebuildAcousticsLocked();
+    }
+
+    void setQualityMode(int mode) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const int nm = std::clamp(mode, 0, 1);
+        if (params_.qualityMode == nm) return;
+        params_.qualityMode = nm;
+        rebuildAcousticsLocked();
+    }
+
+    void setWallMaterials(const uint8_t* mats, int count) {
+        if (!mats || count <= 0) return;
+        std::lock_guard<std::mutex> lk(mutex_);
+        const int n = std::min(count, kMaxPolyVerts);
+        for (int i = 0; i < n; ++i) {
+            params_.wallMats[i] = static_cast<uint8_t>(std::clamp(static_cast<int>(mats[i]), 0, kMaxMaterials - 1));
+        }
+        rebuildAcousticsLocked();
+    }
+
+    void setOpenings(const Params::OpeningSpec* ops, int count) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const int n = ops ? std::clamp(count, 0, kMaxOpenings) : 0;
+        params_.openingCount = n;
+        for (int i = 0; i < n; ++i) params_.openings[i] = ops[i];
+        rebuildAcousticsLocked();
+    }
+
+    void setCustomObstacles(const Params::ObstacleSpec* obs, int count) {
+        std::lock_guard<std::mutex> lk(mutex_);
+        const int n = obs ? std::clamp(count, 0, kMaxObstacles) : 0;
+        params_.customObsCount = n;
+        for (int i = 0; i < n; ++i) params_.customObs[i] = obs[i];
         rebuildAcousticsLocked();
     }
 
@@ -360,8 +417,8 @@ private:
     }
 
     void clampParamsLocked() {
-        params_.width  = std::clamp(params_.width, 2.0f, 30.0f);
-        params_.depth  = std::clamp(params_.depth, 2.0f, 30.0f);
+        params_.width  = std::clamp(params_.width, 2.0f, 80.0f);
+        params_.depth  = std::clamp(params_.depth, 2.0f, 80.0f);
         params_.height = std::clamp(params_.height, 2.0f, 15.0f);
         params_.srcX   = std::clamp(params_.srcX, 0.25f, params_.width - 0.25f);
         params_.srcZ   = std::clamp(params_.srcZ, 0.25f, params_.depth - 0.25f);
@@ -531,21 +588,42 @@ private:
         }
     }
 
-    // Unified 2D ray-traced ER bounces matching the EXACT UI rays (walls + clutter obstacles + srcYaw)
+    // Ray-segment intersection helper reused for walls, rectangles, and triangles
+    static bool raySegHit2D(float ox, float oz, float dx, float dz,
+                            float ax, float az, float bx, float bz,
+                            float& outT, float& outU, float& outNx, float& outNz) {
+        const float ex = bx - ax, ez = bz - az;
+        const float denom = dx * ez - dz * ex;
+        if (std::fabs(denom) < 1e-6f) return false;
+        const float qx = ax - ox, qz = az - oz;
+        const float t = (qx * ez - qz * ex) / denom;
+        const float u = (qx * dz - qz * dx) / denom;
+        if (t > 1e-3f && u >= 0.0f && u <= 1.0f) {
+            outT = t; outU = u;
+            const float elen = std::hypot(ex, ez);
+            if (elen > 1e-5f) { outNx = -ez / elen; outNz = ex / elen; }
+            else { outNx = 0.0f; outNz = 1.0f; }
+            return true;
+        }
+        return false;
+    }
+
+    // Unified 2D ray-traced ER bounces matching EXACT UI walls, per-wall materials, openings, and multi-shape obstacles
     void addUnifiedRayReflectionsLocked(float sx, float sy, float sz, bool fromRight,
                                         float wallReflLow, float wallReflHigh) {
         const int nPoly = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
         const float W = params_.width, D = params_.depth;
         const float roomSpan = std::max(W, D);
-        const float maxDist = std::clamp(roomSpan * 2.35f, 6.0f, 36.0f);
-        const int numRays = 12;
+        const float maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 3.1f : 2.35f), 6.0f, 90.0f);
+        const int numRays = (params_.qualityMode == 1) ? 20 : 12;
+        const int maxBounces = (params_.qualityMode == 1) ? 4 : 3;
         const float baseAim = std::atan2(std::cos(params_.srcYaw), std::sin(params_.srcYaw));
-        const float spread = static_cast<float>(52.0 * kPi / 180.0);
+        const float spread = static_cast<float>(56.0 * kPi / 180.0);
         const float dy = sy - params_.micY;
 
         for (int r = 0; r < numRays; ++r) {
             const float frac = (static_cast<float>(r) / static_cast<float>(numRays - 1)) - 0.5f;
-            const float angle = (r % 4 == 0)
+            const float angle = (r % 3 == 0)
                 ? baseAim + frac * static_cast<float>(2.0 * kPi)
                 : baseAim + frac * spread * 2.0f;
             float ox = sx, oz = sz;
@@ -553,79 +631,162 @@ private:
             float distSoFar = 0.0f;
             float att = 1.0f;
 
-            for (int bounce = 0; bounce < 3 && distSoFar < maxDist; ++bounce) {
-                float bestT = 1e9f;
+            for (int bounce = 0; bounce < maxBounces && distSoFar < maxDist; ++bounce) {
+                float bestT = 1e9f, bestU = 0.0f;
                 float hitNx = 0.0f, hitNz = 0.0f;
-                bool hitClutter = false;
+                int hitKind = 0; // 0=wall, 1=clutter, 2=customObs
+                int hitWallIdx = -1;
+                int hitObsIdx = -1;
 
+                // Walls
                 for (int i = 0; i < nPoly; ++i) {
                     const int j = (i + 1) % nPoly;
-                    const float ax = params_.polyX[i] * W, az = params_.polyZ[i] * D;
-                    const float bx = params_.polyX[j] * W, bz = params_.polyZ[j] * D;
-                    const float ex = bx - ax, ez = bz - az;
-                    const float denom = dx * ez - dz * ex;
-                    if (std::fabs(denom) < 1e-5f) continue;
-                    const float qx = ax - ox, qz = az - oz;
-                    const float t = (qx * ez - qz * ex) / denom;
-                    const float u = (qx * dz - qz * dx) / denom;
-                    if (t > 1e-3f && t < bestT && u >= 0.0f && u <= 1.0f) {
-                        bestT = t;
-                        const float elen = std::hypot(ex, ez);
-                        if (elen > 1e-5f) { hitNx = -ez / elen; hitNz = ex / elen; }
+                    float t, u, nx, nz;
+                    if (raySegHit2D(ox, oz, dx, dz,
+                                    params_.polyX[i] * W, params_.polyZ[i] * D,
+                                    params_.polyX[j] * W, params_.polyZ[j] * D, t, u, nx, nz)) {
+                        if (t < bestT) { bestT = t; bestU = u; hitNx = nx; hitNz = nz; hitKind = 0; hitWallIdx = i; }
                     }
                 }
-                for (const auto& ob : clutterObjs_) {
-                    const float cx = ob.x * W, cz = ob.z * D, rad = ob.rM;
-                    const float lx = ox - cx, lz = oz - cz;
-                    const float b = lx * dx + lz * dz;
-                    const float c = lx * lx + lz * lz - rad * rad;
-                    const float disc = b * b - c;
-                    if (disc <= 0.0f) continue;
-                    const float t = -b - std::sqrt(disc);
-                    if (t > 1e-3f && t < bestT) {
-                        bestT = t;
-                        const float hx = ox + dx * t, hz = oz + dz * t;
-                        const float inv = 1.0f / std::max(1e-4f, std::hypot(hx - cx, hz - cz));
-                        hitNx = (hx - cx) * inv;
-                        hitNz = (hz - cz) * inv;
-                        hitClutter = true;
+
+                // Custom multi-shape obstacles (circle / rect / triangle)
+                if (params_.customObsCount > 0) {
+                    for (int oi = 0; oi < params_.customObsCount; ++oi) {
+                        const auto& ob = params_.customObs[oi];
+                        if (ob.isCeil) continue; // Ceiling lamps affect vertical path, not horizontal rays
+                        if (ob.shape == 0) {
+                            const float rad = std::max(0.12f, 0.5f * (ob.rx + ob.rz));
+                            const float lx = ox - ob.x, lz = oz - ob.z;
+                            const float b = lx * dx + lz * dz;
+                            const float c = lx * lx + lz * lz - rad * rad;
+                            const float disc = b * b - c;
+                            if (disc > 0.0f) {
+                                const float t = -b - std::sqrt(disc);
+                                if (t > 1e-3f && t < bestT) {
+                                    bestT = t;
+                                    const float hx = ox + dx * t, hz = oz + dz * t;
+                                    const float inv = 1.0f / std::max(1e-4f, std::hypot(hx - ob.x, hz - ob.z));
+                                    hitNx = (hx - ob.x) * inv; hitNz = (hz - ob.z) * inv;
+                                    hitKind = 2; hitObsIdx = oi;
+                                }
+                            }
+                        } else {
+                            const float ca = std::cos(ob.angle), sa = std::sin(ob.angle);
+                            auto xf = [&](float lx, float lz, float& wx, float& wz) {
+                                wx = ob.x + lx * ca - lz * sa;
+                                wz = ob.z + lx * sa + lz * ca;
+                            };
+                            float vx[4], vz[4];
+                            const int nV = (ob.shape == 1) ? 4 : 3;
+                            if (ob.shape == 1) {
+                                xf(-ob.rx, -ob.rz, vx[0], vz[0]);
+                                xf( ob.rx, -ob.rz, vx[1], vz[1]);
+                                xf( ob.rx,  ob.rz, vx[2], vz[2]);
+                                xf(-ob.rx,  ob.rz, vx[3], vz[3]);
+                            } else {
+                                xf(0.0f, -ob.rz, vx[0], vz[0]);
+                                xf( ob.rx,  ob.rz, vx[1], vz[1]);
+                                xf(-ob.rx,  ob.rz, vx[2], vz[2]);
+                            }
+                            for (int e = 0; e < nV; ++e) {
+                                const int e2 = (e + 1) % nV;
+                                float t, u, nx, nz;
+                                if (raySegHit2D(ox, oz, dx, dz, vx[e], vz[e], vx[e2], vz[e2], t, u, nx, nz)) {
+                                    if (t < bestT) { bestT = t; bestU = u; hitNx = nx; hitNz = nz; hitKind = 2; hitObsIdx = oi; }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (const auto& ob : clutterObjs_) {
+                        const float cx = ob.x * W, cz = ob.z * D, rad = ob.rM;
+                        const float lx = ox - cx, lz = oz - cz;
+                        const float b = lx * dx + lz * dz;
+                        const float c = lx * lx + lz * lz - rad * rad;
+                        const float disc = b * b - c;
+                        if (disc <= 0.0f) continue;
+                        const float t = -b - std::sqrt(disc);
+                        if (t > 1e-3f && t < bestT) {
+                            bestT = t;
+                            const float hx = ox + dx * t, hz = oz + dz * t;
+                            const float inv = 1.0f / std::max(1e-4f, std::hypot(hx - cx, hz - cz));
+                            hitNx = (hx - cx) * inv; hitNz = (hz - cz) * inv;
+                            hitKind = 1;
+                        }
                     }
                 }
+
                 if (bestT > 1e8f) break;
 
                 const float hx = ox + dx * bestT;
                 const float hz = oz + dz * bestT;
                 distSoFar += bestT;
-                att *= hitClutter ? 0.68f : wallReflLow;
 
-                // Push real ER tap arriving at mic from this exact wall/clutter bounce point
+                float rLow = wallReflLow, rHigh = wallReflHigh, scatter = 0.14f;
+                bool escaped = false;
+
+                if (hitKind == 0 && hitWallIdx >= 0) {
+                    const auto& wm = getMaterial(params_.wallMats[hitWallIdx]);
+                    rLow = 1.0f - wm.alphaLow;
+                    rHigh = 1.0f - wm.alphaHigh;
+                    scatter = wm.scatter;
+                    for (int oi = 0; oi < params_.openingCount; ++oi) {
+                        const auto& op = params_.openings[oi];
+                        if (op.wallIdx == hitWallIdx && bestU >= op.t0 && bestU <= op.t1) {
+                            if (op.type == 2) { escaped = true; break; }
+                            const float span = std::max(0.001f, op.t1 - op.t0);
+                            const float localU = (bestU - op.t0) / span;
+                            if (op.type == 1 && localU < op.openRatio) { escaped = true; break; }
+                            const float hFrac = (op.type == 1) ? 0.80f : 0.42f;
+                            // Double-pass curtain acoustic impedance over glass
+                            float gReflL = 0.74f, gReflH = 0.96f;
+                            if (op.curtain == 1) { gReflL = 0.68f; gReflH = 0.56f; scatter = 0.28f; }
+                            else if (op.curtain == 2) { gReflL = 0.60f; gReflH = 0.24f; scatter = 0.36f; }
+                            rLow  = rLow  * (1.0f - hFrac) + gReflL * hFrac;
+                            rHigh = rHigh * (1.0f - hFrac) + gReflH * hFrac;
+                            break;
+                        }
+                    }
+                } else if (hitKind == 2 && hitObsIdx >= 0) {
+                    const auto& ob = params_.customObs[hitObsIdx];
+                    const auto& om = getMaterial(ob.mat);
+                    rLow = 1.0f - om.alphaLow;
+                    rHigh = 1.0f - om.alphaHigh;
+                    scatter = om.scatter + (ob.hasClutter ? 0.32f : 0.0f);
+                } else if (hitKind == 1) {
+                    rLow = 0.68f; rHigh = 0.42f; scatter = 0.38f;
+                }
+
+                if (escaped) break;
+
+                att *= rLow;
+                if (att < 0.04f) break;
+
                 const float mx = params_.micX - hx, mz = params_.micZ - hz;
                 const float dMic = std::sqrt(mx * mx + mz * mz + dy * dy);
                 const float totalD = distSoFar + dMic;
-                if (totalD > 0.2f && totalD < 80.0f) {
+                if (totalD > 0.2f && totalD < 120.0f) {
                     float dL, dR, gL, gR, shL, shR;
                     computeEarResponseLocked(hx - params_.micX, hz - params_.micZ, totalD, dL, dR, gL, gR, shL, shR);
                     ErTap tap;
                     tap.delayL = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
                     tap.delayR = std::clamp(static_cast<int>(dR + 0.5f), 1, kMaxDelaySamples - 2);
-                    const float gainScale = (hitClutter ? 0.34f : 0.28f) / std::sqrt(static_cast<float>(numRays));
+                    const float gainScale = ((hitKind == 0) ? 0.28f : 0.34f) / std::sqrt(static_cast<float>(numRays));
                     tap.gainL = gL * att * gainScale;
                     tap.gainR = gR * att * gainScale;
-                    const float rHigh = hitClutter ? 0.42f : wallReflHigh;
-                    tap.dampCoeff = std::clamp((1.0f - rHigh) * 0.72f + 0.28f + params_.clutter * 0.14f, 0.28f, 0.92f);
+                    tap.dampCoeff = std::clamp((1.0f - rHigh) * 0.72f + 0.28f + scatter * 0.14f, 0.26f, 0.92f);
                     tap.shadowL = shL;
                     tap.shadowR = shR;
                     tap.fromRightSrc = fromRight;
                     erTaps_.push_back(tap);
                 }
 
-                // Exact same specular + clutter diffusion reflection as UI
                 if (dx * hitNx + dz * hitNz > 0.0f) { hitNx = -hitNx; hitNz = -hitNz; }
                 const float ndot = dx * hitNx + dz * hitNz;
                 dx -= 2.0f * ndot * hitNx;
                 dz -= 2.0f * ndot * hitNz;
-                if (hitClutter) {
-                    const float jitter = (((r * 37 + bounce * 19) % 11) - 5) * 0.065f;
+                if (scatter > 0.16f) {
+                    const float jitter = (((r * 37 + bounce * 19) % 11) - 5) * 0.075f * scatter;
                     const float cj = std::cos(jitter), sj = std::sin(jitter);
                     const float tx = dx * cj - dz * sj;
                     const float tz = dx * sj + dz * cj;
@@ -816,12 +977,14 @@ private:
             if (ms < minErMs) minErMs = ms;
         }
 
-        // Silky, warm, anti-metallic FDN tuning
+        // Silky, warm, zero-aliasing 16-ch mutually coprime FDN tuning (ECO uses 8, Ultra uses all 16)
         static constexpr float kBaseRatios[kFdnChannels] = {
-            1.000f, 1.153f, 1.321f, 1.511f, 1.723f, 1.973f, 2.237f, 2.521f
+            1.000f, 1.089f, 1.179f, 1.277f, 1.381f, 1.493f, 1.613f, 1.741f,
+            1.879f, 2.027f, 2.179f, 2.341f, 2.511f, 2.693f, 2.887f, 3.089f
         };
         static constexpr float kLfoHz[kFdnChannels] = {
-            0.31f, 0.47f, 0.61f, 0.79f, 0.91f, 1.03f, 0.39f, 0.69f
+            0.27f, 0.37f, 0.47f, 0.59f, 0.67f, 0.79f, 0.89f, 0.97f,
+            0.31f, 0.43f, 0.53f, 0.61f, 0.73f, 0.83f, 0.93f, 1.07f
         };
         const float baseTankMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 2.35f, 33.0f, 82.0f);
         const float modDepthMs = std::clamp(0.55f + baseTankMs * 0.013f, 0.65f, 1.45f);
@@ -853,6 +1016,42 @@ private:
         const float warmFc = std::clamp(7800.0f - params_.clutter * 1800.0f - std::min(V, 1200.0f) * 1.4f, 4200.0f, 8200.0f);
         wetToneCoeff_ = std::exp(-2.0f * static_cast<float>(kPi) * warmFc / sampleRate_);
 
+        // Real 3D Low-Frequency Room Modes (40-300 Hz) for Ultra mode standing-wave realism
+        static constexpr int kModeIdx[kMaxRoomModes][3] = {
+            {1,0,0},{0,0,1},{0,1,0},{1,0,1},{2,0,0},{0,0,2},
+            {1,1,0},{0,1,1},{2,0,1},{1,0,2},{1,1,1},{2,0,2}
+        };
+        const float sxN = std::clamp(params_.srcX / std::max(0.5f, params_.width), 0.0f, 1.0f);
+        const float syN = std::clamp(params_.srcY / std::max(0.5f, params_.height), 0.0f, 1.0f);
+        const float szN = std::clamp(params_.srcZ / std::max(0.5f, params_.depth), 0.0f, 1.0f);
+        const float mxN = std::clamp(params_.micX / std::max(0.5f, params_.width), 0.0f, 1.0f);
+        const float myN = std::clamp(params_.micY / std::max(0.5f, params_.height), 0.0f, 1.0f);
+        const float mzN = std::clamp(params_.micZ / std::max(0.5f, params_.depth), 0.0f, 1.0f);
+        for (int m = 0; m < kMaxRoomModes; ++m) {
+            const float nx = static_cast<float>(kModeIdx[m][0]);
+            const float ny = static_cast<float>(kModeIdx[m][1]);
+            const float nz = static_cast<float>(kModeIdx[m][2]);
+            const float f = 0.5f * kSpeedOfSound * std::sqrt(
+                (nx / params_.width) * (nx / params_.width) +
+                (ny / params_.height) * (ny / params_.height) +
+                (nz / params_.depth) * (nz / params_.depth));
+            const float fc = std::clamp(f, 32.0f, 340.0f);
+            const float w0 = 2.0f * static_cast<float>(kPi) * fc / sampleRate_;
+            const float q = std::clamp(rt60Low * fc * 0.45f, 3.0f, 22.0f);
+            const float alpha = std::sin(w0) / (2.0f * q);
+            const float a0 = 1.0f + alpha;
+            modeB0_[m] = alpha / a0;
+            modeA1_[m] = (-2.0f * std::cos(w0)) / a0;
+            modeA2_[m] = (1.0f - alpha) / a0;
+            const float gSrc = std::cos(nx * static_cast<float>(kPi) * sxN)
+                             * std::cos(ny * static_cast<float>(kPi) * syN)
+                             * std::cos(nz * static_cast<float>(kPi) * szN);
+            const float gMic = std::cos(nx * static_cast<float>(kPi) * mxN)
+                             * std::cos(ny * static_cast<float>(kPi) * myN)
+                             * std::cos(nz * static_cast<float>(kPi) * mzN);
+            modeGain_[m] = (f >= 28.0f && f <= 360.0f) ? (gSrc * gMic * 0.045f) : 0.0f;
+        }
+
         metrics_.volumeM3 = V;
         metrics_.rt60LowS = rt60Low;
         metrics_.rt60HighS = rt60High;
@@ -861,15 +1060,23 @@ private:
         metrics_.meanFreePathM = mfp;
     }
 
+    // 4-point Hermite cubic interpolation -> zero-aliasing silky modulated tails
     inline float readFdnLinearLocked(int ch, float delaySamples) const {
         float rPos = static_cast<float>(fdnWriteIdx_[ch]) - delaySamples;
         while (rPos < 0.0f) rPos += static_cast<float>(kFdnMaxLine);
         while (rPos >= static_cast<float>(kFdnMaxLine)) rPos -= static_cast<float>(kFdnMaxLine);
-        const int i0 = static_cast<int>(rPos);
-        const int i1 = (i0 + 1 >= kFdnMaxLine) ? 0 : (i0 + 1);
-        const float frac = rPos - static_cast<float>(i0);
+        const int i1 = static_cast<int>(rPos);
+        const float t = rPos - static_cast<float>(i1);
+        const int im1 = (i1 - 1 < 0) ? (kFdnMaxLine - 1) : (i1 - 1);
+        const int i2 = (i1 + 1 >= kFdnMaxLine) ? 0 : (i1 + 1);
+        const int i3 = (i2 + 1 >= kFdnMaxLine) ? 0 : (i2 + 1);
         const auto& b = fdnBuf_[ch];
-        return b[i0] + frac * (b[i1] - b[i0]);
+        const float y0 = b[im1], y1 = b[i1], y2 = b[i2], y3 = b[i3];
+        const float c0 = y1;
+        const float c1 = 0.5f * (y2 - y0);
+        const float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        const float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+        return ((c3 * t + c2) * t + c1) * t + c0;
     }
 
     void processFrameLocked(float inL, float inR, float& outL, float& outR) {
@@ -923,9 +1130,10 @@ private:
             diffInR = diffR_[s].process(diffInR);
         }
 
-        double y[kFdnChannels];
+        const int activeCh = (params_.qualityMode == 1) ? kFdnChannels : 8;
+        double y[kFdnChannels]{};
         double sum = 0.0;
-        for (int c = 0; c < kFdnChannels; ++c) {
+        for (int c = 0; c < activeCh; ++c) {
             const float mod = static_cast<float>(std::sin(lfoPhase_[c])) * modDepthSamples_;
             lfoPhase_[c] += lfoInc_[c];
             if (lfoPhase_[c] >= 2.0 * kPi) lfoPhase_[c] -= 2.0 * kPi;
@@ -937,19 +1145,37 @@ private:
             y[c] = damped * fdnGain_[c];
             sum += y[c];
         }
-        const double householder = sum * (2.0 / kFdnChannels);
+        const double householder = sum * (2.0 / static_cast<double>(activeCh));
 
         float lateL = 0.0f, lateR = 0.0f;
-        for (int c = 0; c < kFdnChannels; ++c) {
+        const double injScale = (activeCh == 16) ? 0.165 : 0.23;
+        for (int c = 0; c < activeCh; ++c) {
             const double inj = (c & 1) ? static_cast<double>(diffInR) : static_cast<double>(diffInL);
             const double sign = (c & 2) ? -1.0 : 1.0;
-            fdnBuf_[c][fdnWriteIdx_[c]] = static_cast<float>(y[c] - householder + inj * 0.23 * sign);
+            fdnBuf_[c][fdnWriteIdx_[c]] = static_cast<float>(y[c] - householder + inj * injScale * sign);
             if (++fdnWriteIdx_[c] >= kFdnMaxLine) fdnWriteIdx_[c] = 0;
             if (c & 1) lateR += static_cast<float>(y[c]);
             else       lateL += static_cast<float>(y[c]);
         }
-        lateL *= 0.35f;
-        lateR *= 0.35f;
+        const float outNorm = (activeCh == 16) ? 0.25f : 0.35f;
+        lateL *= outNorm;
+        lateR *= outNorm;
+
+        // Ultra mode: real 3D low-frequency room mode resonator bank (standing waves)
+        if (params_.qualityMode == 1) {
+            const float mIn = 0.5f * (inL + ((params_.sourceMode == 1) ? inR : inL));
+            float modeSum = 0.0f;
+            for (int m = 0; m < kMaxRoomModes; ++m) {
+                if (std::fabs(modeGain_[m]) < 1e-4f) continue;
+                const float x0 = mIn;
+                const float out = modeB0_[m] * (x0 - modeX2_[m]) - modeA1_[m] * modeY1_[m] - modeA2_[m] * modeY2_[m];
+                modeX2_[m] = modeX1_[m]; modeX1_[m] = x0;
+                modeY2_[m] = modeY1_[m]; modeY1_[m] = out;
+                modeSum += out * modeGain_[m];
+            }
+            lateL += modeSum;
+            lateR += modeSum;
+        }
 
         // Warm silky air roll-off on combined wet signal
         float rawWetL = erSumL * 0.52f + lateL;
@@ -996,6 +1222,12 @@ private:
     float  wetToneCoeff_ = 0.40f;
     float  wetToneL_ = 0.0f;
     float  wetToneR_ = 0.0f;
+    float  modeB0_[kMaxRoomModes]{};
+    float  modeA1_[kMaxRoomModes]{};
+    float  modeA2_[kMaxRoomModes]{};
+    float  modeGain_[kMaxRoomModes]{};
+    float  modeX1_[kMaxRoomModes]{}, modeX2_[kMaxRoomModes]{};
+    float  modeY1_[kMaxRoomModes]{}, modeY2_[kMaxRoomModes]{};
 
     bool     exciterActive_ = false;
     int      exciterType_ = 0;

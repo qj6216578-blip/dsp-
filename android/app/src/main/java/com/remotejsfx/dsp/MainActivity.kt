@@ -48,6 +48,10 @@ class MainActivity : AppCompatActivity() {
     external fun sandboxSetParams(params: FloatArray)
     external fun sandboxSetMaterials(wallMat: Int, floorMat: Int, ceilMat: Int, ceilShape: Int)
     external fun sandboxSetPolygon(xs: FloatArray, zs: FloatArray)
+    external fun sandboxSetQualityMode(qualityMode: Int)
+    external fun sandboxSetWallMaterials(mats: IntArray)
+    external fun sandboxSetOpenings(count: Int, walls: IntArray, types: IntArray, curtains: IntArray, t0s: FloatArray, t1s: FloatArray, opens: FloatArray)
+    external fun sandboxSetObstacles(count: Int, shapes: IntArray, mats: IntArray, xs: FloatArray, zs: FloatArray, rxs: FloatArray, rzs: FloatArray, angles: FloatArray)
     external fun sandboxTriggerTest(exciterType: Int)
     external fun sandboxPullAudio(dst: FloatArray): Int
     external fun sandboxGetMetrics(): FloatArray?
@@ -526,6 +530,10 @@ class MainActivity : AppCompatActivity() {
             onParamsChanged = { arr -> sandboxSetParams(arr) },
             onMaterialsChanged = { w, f, c, s -> sandboxSetMaterials(w, f, c, s) },
             onPolygonChanged = { xs, zs -> sandboxSetPolygon(xs, zs) },
+            onQualityModeChanged = { q -> sandboxSetQualityMode(q) },
+            onWallMaterialsChanged = { mats -> sandboxSetWallMaterials(mats) },
+            onOpeningsChanged = { c, w, ty, cur, t0, t1, op -> sandboxSetOpenings(c, w, ty, cur, t0, t1, op) },
+            onObstaclesChanged = { c, sh, m, x, z, rx, rz, a -> sandboxSetObstacles(c, sh, m, x, z, rx, rz, a) },
             onTriggerTest = { exc ->
                 sandboxAuditionUntilMs = System.currentTimeMillis() + 3500L
                 if (!sandboxAudioPlaying) startSandboxAudio()

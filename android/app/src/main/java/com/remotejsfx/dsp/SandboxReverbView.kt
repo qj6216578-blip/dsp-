@@ -27,6 +27,10 @@ class SandboxReverbView(
     private val onParamsChanged: (FloatArray) -> Unit,
     private val onMaterialsChanged: (Int, Int, Int, Int) -> Unit,
     private val onPolygonChanged: (FloatArray, FloatArray) -> Unit,
+    private val onQualityModeChanged: (Int) -> Unit = {},
+    private val onWallMaterialsChanged: (IntArray) -> Unit = {},
+    private val onOpeningsChanged: (Int, IntArray, IntArray, IntArray, FloatArray, FloatArray, FloatArray) -> Unit = { _, _, _, _, _, _, _ -> },
+    private val onObstaclesChanged: (Int, IntArray, IntArray, FloatArray, FloatArray, FloatArray, FloatArray, FloatArray) -> Unit = { _, _, _, _, _, _, _, _ -> },
     private val onTriggerTest: (Int) -> Unit,
     private val onRequestMetrics: () -> FloatArray?
 ) : LinearLayout(context) {
@@ -40,18 +44,49 @@ class SandboxReverbView(
 
     private data class RayPulse(var dist: Float, val intensity: Float, val isR: Boolean, val maxDist: Float)
     private data class ClutterItem(val x: Float, val z: Float, val rM: Float)
+    private data class ItemDef(
+        val name: String, val shape: Int, val mat: Int,
+        val isCeil: Boolean, val hasClutter: Boolean,
+        val wallMount: Boolean, val wallSnap: Boolean,
+        val defRx: Float, val defRz: Float,
+        val minRx: Float, val maxRx: Float,
+        val minRz: Float, val maxRz: Float,
+        val sceneMask: Int
+    )
 
     companion object {
-        val MAT_NAMES = arrayOf("瓷砖", "混凝土", "石膏板", "木板", "吸音棉", "地毯帘")
-        val CEIL_NAMES = arrayOf("平顶", "人字顶", "单坡顶", "圆拱顶")
+        val MAT_NAMES = arrayOf("混凝土", "瓷砖", "石膏板", "木板", "玻璃", "吸音棉", "厚窗帘")
+        val MAT_COLORS = intArrayOf(
+            Color.parseColor("#64748B"), Color.parseColor("#22D3EE"), Color.parseColor("#CBD5E1"),
+            Color.parseColor("#D97706"), Color.parseColor("#38BDF8"), Color.parseColor("#34D399"),
+            Color.parseColor("#C084FC")
+        )
+        private val ITEM_CATALOG = arrayOf(
+            ItemDef("马桶",   1, 1, false, false, true,  false, 0.21f, 0.34f, 0.18f, 0.24f, 0.30f, 0.39f, 0x0001),
+            ItemDef("洗漱台", 1, 1, false, false, true,  false, 0.45f, 0.27f, 0.30f, 0.75f, 0.22f, 0.32f, 0x0001),
+            ItemDef("浴缸",   1, 1, false, false, false, true,  0.85f, 0.40f, 0.65f, 0.95f, 0.35f, 0.45f, 0x0001),
+            ItemDef("玻璃隔", 1, 4, false, false, false, true,  0.55f, 0.04f, 0.35f, 1.20f, 0.03f, 0.06f, 0x0029),
+            ItemDef("电视",   1, 4, false, false, true,  false, 0.68f, 0.05f, 0.42f, 1.45f, 0.04f, 0.08f, 0x0026),
+            ItemDef("沙发",   1, 6, false, false, false, true,  1.05f, 0.45f, 0.65f, 1.65f, 0.38f, 0.55f, 0x002E),
+            ItemDef("床",     1, 6, false, false, false, true,  0.90f, 1.00f, 0.60f, 1.10f, 0.95f, 1.10f, 0x0002),
+            ItemDef("茶几",   1, 3, false, true,  false, false, 0.60f, 0.35f, 0.35f, 0.95f, 0.25f, 0.55f, 0x0026),
+            ItemDef("柜子",   1, 3, false, false, false, true,  0.75f, 0.28f, 0.40f, 1.40f, 0.20f, 0.38f, 0x01EE),
+            ItemDef("吊灯",   0, 4, true,  false, false, false, 0.38f, 0.38f, 0.15f, 0.80f, 0.15f, 0.80f, 0x01FF),
+            ItemDef("柱子",   0, 0, false, false, false, false, 0.32f, 0.32f, 0.18f, 0.85f, 0.18f, 0.85f, 0x01E8),
+            ItemDef("汽车",   1, 0, false, false, false, false, 0.92f, 2.30f, 0.85f, 1.05f, 2.00f, 2.65f, 0x00C0)
+        )
+        val CEIL_NAMES = arrayOf("平顶", "人字顶", "圆拱顶")
         val MIC_NAMES = arrayOf("Binaural", "ORTF", "AB", "XY", "MS", "Mono")
         val PRESETS = arrayOf(
-            RoomPreset("小浴室", 2.4f, 2.8f, 2.5f, 0, 0, 0, 0, 0.08f, 0.65f),
-            RoomPreset("卧室",   4.0f, 4.8f, 2.8f, 2, 3, 2, 0, 0.38f, 0.45f),
-            RoomPreset("客厅",   6.0f, 8.2f, 3.0f, 2, 3, 2, 0, 0.32f, 0.50f),
-            RoomPreset("走廊",   2.2f, 18.0f,2.9f, 1, 0, 2, 0, 0.05f, 0.62f),
-            RoomPreset("楼梯井", 3.2f, 5.2f, 9.5f, 1, 1, 1, 2, 0.12f, 0.72f),
-            RoomPreset("空厂房", 18.0f,24.0f,9.0f, 1, 1, 1, 1, 0.06f, 0.78f)
+            RoomPreset("小浴室",     2.6f,  3.0f,  2.5f, 1, 1, 1, 0, 0.00f, 0.65f),
+            RoomPreset("卧室",       4.0f,  4.8f,  2.8f, 2, 3, 2, 0, 0.00f, 0.45f),
+            RoomPreset("客厅",       6.0f,  8.2f,  3.0f, 2, 3, 2, 0, 0.00f, 0.50f),
+            RoomPreset("走廊",       2.4f, 16.0f,  2.9f, 2, 1, 2, 0, 0.00f, 0.62f),
+            RoomPreset("楼梯井",     3.4f,  5.4f,  9.2f, 0, 0, 0, 2, 0.00f, 0.72f),
+            RoomPreset("大厅",      18.0f, 28.0f, 10.5f, 3, 1, 2, 1, 0.00f, 0.74f),
+            RoomPreset("车库",       6.5f,  7.5f,  2.8f, 0, 0, 0, 0, 0.00f, 0.68f),
+            RoomPreset("地下停车场",26.0f, 36.0f,  3.0f, 0, 0, 0, 0, 0.00f, 0.76f),
+            RoomPreset("空厂房",    18.0f, 24.0f,  9.0f, 0, 0, 0, 1, 0.00f, 0.78f)
         )
     }
 
@@ -78,6 +113,33 @@ class SandboxReverbView(
     private var ceilMat = 2
     private var ceilShape = 0
     private var activePresetIdx = 2
+    private var qualityMode = 0 // 0=ECO, 1=Ultra
+    private val wallMats = IntArray(16) { 2 }
+    private var selectedWall = 0
+    private var openingCount = 0
+    private val openingWall = IntArray(8)
+    private val openingType = IntArray(8)
+    private val openingCurtain = IntArray(8)
+    private val openingT0 = FloatArray(8)
+    private val openingT1 = FloatArray(8)
+    private val openingOpen = FloatArray(8)
+    private var obsCount = 0
+    private val obsShape = IntArray(12)
+    private val obsMat = IntArray(12)
+    private val obsX = FloatArray(12)
+    private val obsZ = FloatArray(12)
+    private val obsRx = FloatArray(12)
+    private val obsRz = FloatArray(12)
+    private val obsAngle = FloatArray(12)
+    private val obsCat = IntArray(12) { -1 }
+    private var selectedObs = -1
+    private lateinit var qualityBtn: Button
+    private lateinit var selWallMatBtn: Button
+    private lateinit var curtainBtn: Button
+    private lateinit var openRatioBtn: Button
+    private lateinit var delOpeningBtn: Button
+    private lateinit var delObsBtn: Button
+    private val itemBtns = mutableListOf<Button>()
     // Free-form polygon vertices normalized (0..1) inside W x D
     private val polyPts = mutableListOf(
         Pair(0f, 0f), Pair(1f, 0f), Pair(1f, 1f), Pair(0f, 1f)
@@ -133,9 +195,9 @@ class SandboxReverbView(
         }
         panel.addView(metricsText, matchWrap(bottom = 6))
 
-        // Presets (2 rows x 3)
+        // Presets (3 rows x 3)
         panel.addView(sectionLabel("室内预设"))
-        for (r in 0..1) {
+        for (r in 0..2) {
             val row = LinearLayout(context).apply { orientation = HORIZONTAL }
             for (c in 0..2) {
                 val idx = r * 3 + c
@@ -227,8 +289,11 @@ class SandboxReverbView(
         wallBtn = compactButton("墙: ${MAT_NAMES[wallMat]}") {}
         wallBtn.setOnClickListener {
             wallMat = (wallMat + 1) % MAT_NAMES.size
+            for (i in wallMats.indices) wallMats[i] = wallMat
             wallBtn.text = "墙: ${MAT_NAMES[wallMat]}"
             pushMaterials()
+            pushWallMats()
+            syncCadButtons()
         }
         floorBtn = compactButton("地: ${MAT_NAMES[floorMat]}") {}
         floorBtn.setOnClickListener {
@@ -284,6 +349,58 @@ class SandboxReverbView(
         panel.addView(wetLabel)
         panel.addView(wetSeek)
 
+        // ECO / Ultra quality toggle
+        qualityBtn = compactButton("音质: ECO 省电 (<20%/轨)") {}
+        qualityBtn.setOnClickListener {
+            qualityMode = if (qualityMode == 0) 1 else 0
+            onQualityModeChanged(qualityMode)
+            syncCadButtons()
+        }
+        panel.addView(qualityBtn, LayoutParams(LayoutParams.MATCH_PARENT, dp(32)).apply { topMargin = dp(6); bottomMargin = dp(6) })
+
+        // Per-wall material & CAD openings section
+        panel.addView(sectionLabel("单墙材质 / 门窗开口"))
+        val cadRow1 = LinearLayout(context).apply { orientation = HORIZONTAL }
+        selWallMatBtn = compactButton("墙#1:石膏板") {}
+        selWallMatBtn.setOnClickListener {
+            val w = selectedWall.coerceIn(0, (polyPts.size - 1).coerceAtLeast(0))
+            wallMats[w] = (wallMats[w] + 1) % MAT_NAMES.size
+            pushWallMats()
+            syncCadButtons()
+        }
+        val addWinBtn = compactButton("+窗") { addOpeningOnSelectedWall(0) }
+        val addGlassBtn = compactButton("+玻璃门") { addOpeningOnSelectedWall(1) }
+        val addDoorBtn = compactButton("+门洞") { addOpeningOnSelectedWall(2) }
+        cadRow1.addView(selWallMatBtn, LayoutParams(0, dp(30), 1.4f).apply { marginEnd = dp(3) })
+        cadRow1.addView(addWinBtn, LayoutParams(0, dp(30), 0.7f).apply { marginEnd = dp(3) })
+        cadRow1.addView(addGlassBtn, LayoutParams(0, dp(30), 0.95f).apply { marginEnd = dp(3) })
+        cadRow1.addView(addDoorBtn, LayoutParams(0, dp(30), 0.8f))
+        panel.addView(cadRow1, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) })
+
+        val cadRow2 = LinearLayout(context).apply { orientation = HORIZONTAL }
+        curtainBtn = compactButton("帘:-") { cycleSelectedOpeningCurtain() }
+        openRatioBtn = compactButton("开:-") { stepSelectedOpeningRatio() }
+        delOpeningBtn = compactButton("删开口") { deleteOpeningOnSelectedWall() }
+        delObsBtn = compactButton("删家具") { deleteSelectedObstacle() }
+        cadRow2.addView(curtainBtn, LayoutParams(0, dp(28), 1f).apply { marginEnd = dp(3) })
+        cadRow2.addView(openRatioBtn, LayoutParams(0, dp(28), 1f).apply { marginEnd = dp(3) })
+        cadRow2.addView(delOpeningBtn, LayoutParams(0, dp(28), 1f).apply { marginEnd = dp(3) })
+        cadRow2.addView(delObsBtn, LayoutParams(0, dp(28), 1f))
+        panel.addView(cadRow2, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(6) })
+
+        // Scene-aware physical furniture/fixture palette (3x4 grid)
+        panel.addView(sectionLabel("场景家具 / 设施 (物理尺寸+吸附)"))
+        for (r in 0 until 3) {
+            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
+            for (c in 0 until 4) {
+                val idx = r * 4 + c
+                val b = compactButton(ITEM_CATALOG[idx].name) { addCatalogItem(idx) }
+                itemBtns.add(b)
+                row.addView(b, LayoutParams(0, dp(28), 1f).apply { if (c < 3) marginEnd = dp(3); bottomMargin = dp(3) })
+            }
+            panel.addView(row)
+        }
+
         controlScroll.addView(panel)
         addView(blueprintCanvas)
         addView(controlScroll)
@@ -308,8 +425,213 @@ class SandboxReverbView(
     }
 
     fun pushStateToNative() {
+        for (i in wallMats.indices) wallMats[i] = wallMat
+        openingCount = 0
+        obsCount = 0
+        selectedObs = -1
+        selectedWall = 0
         pushMaterials()
+        pushWallMats()
+        pushOpenings()
+        pushObstacles()
+        syncCadButtons()
         pushAll()
+    }
+
+    private fun pushWallMats() {
+        onWallMaterialsChanged(wallMats.copyOf())
+        blueprintCanvas.invalidate()
+    }
+
+    private fun pushOpenings() {
+        onOpeningsChanged(openingCount, openingWall.copyOf(), openingType.copyOf(), openingCurtain.copyOf(),
+            openingT0.copyOf(), openingT1.copyOf(), openingOpen.copyOf())
+        blueprintCanvas.invalidate()
+    }
+
+    private fun pushObstacles() {
+        onObstaclesChanged(obsCount, obsShape.copyOf(), obsMat.copyOf(),
+            obsX.copyOf(), obsZ.copyOf(), obsRx.copyOf(), obsRz.copyOf(), obsAngle.copyOf())
+        blueprintCanvas.invalidate()
+    }
+
+    private fun findOpeningOnWall(w: Int): Int {
+        for (i in 0 until openingCount) if (openingWall[i] == w) return i
+        return -1
+    }
+
+    private fun addOpeningOnSelectedWall(type: Int) {
+        val w = selectedWall.coerceIn(0, (polyPts.size - 1).coerceAtLeast(0))
+        var idx = findOpeningOnWall(w)
+        if (idx < 0) {
+            if (openingCount >= 8) return
+            idx = openingCount++
+        }
+        openingWall[idx] = w
+        openingType[idx] = type
+        openingCurtain[idx] = 0
+        openingT0[idx] = 0.30f
+        openingT1[idx] = if (type == 0) 0.68f else 0.72f
+        openingOpen[idx] = if (type == 2) 1.0f else 0.0f
+        pushOpenings()
+        syncCadButtons()
+    }
+
+    private fun cycleSelectedOpeningCurtain() {
+        val idx = findOpeningOnWall(selectedWall)
+        if (idx < 0) return
+        openingCurtain[idx] = (openingCurtain[idx] + 1) % 3
+        pushOpenings()
+        syncCadButtons()
+    }
+
+    private fun stepSelectedOpeningRatio() {
+        val idx = findOpeningOnWall(selectedWall)
+        if (idx < 0) return
+        var r = openingOpen[idx] + 0.25f
+        if (r > 1.01f) r = 0.0f
+        openingOpen[idx] = r
+        pushOpenings()
+        syncCadButtons()
+    }
+
+    private fun deleteOpeningOnSelectedWall() {
+        val idx = findOpeningOnWall(selectedWall)
+        if (idx < 0) return
+        for (i in idx until openingCount - 1) {
+            openingWall[i] = openingWall[i + 1]
+            openingType[i] = openingType[i + 1]
+            openingCurtain[i] = openingCurtain[i + 1]
+            openingT0[i] = openingT0[i + 1]
+            openingT1[i] = openingT1[i + 1]
+            openingOpen[i] = openingOpen[i + 1]
+        }
+        openingCount--
+        pushOpenings()
+        syncCadButtons()
+    }
+
+    private fun snapObsToWallIfNeeded(idx: Int, forceWallMount: Boolean, allowWallSnap: Boolean) {
+        if (idx !in 0 until obsCount || polyPts.size < 3) return
+        val ox = obsX[idx]; val oz = obsZ[idx]
+        var bestD = 1e9f; var bestTx = ox; var bestTz = oz; var bestNx = 0f; var bestNz = 1f; var bestAng = 0f
+        val n = polyPts.size
+        for (i in 0 until n) {
+            val j = (i + 1) % n
+            val ax = polyPts[i].first * roomW; val az = polyPts[i].second * roomD
+            val bx = polyPts[j].first * roomW; val bz = polyPts[j].second * roomD
+            val ex = bx - ax; val ez = bz - az
+            val l2 = ex * ex + ez * ez
+            if (l2 < 1e-4f) continue
+            val t = (((ox - ax) * ex + (oz - az) * ez) / l2).coerceIn(0f, 1f)
+            val px = ax + ex * t; val pz = az + ez * t
+            val d = hypot(ox - px, oz - pz)
+            if (d < bestD) {
+                bestD = d; bestTx = px; bestTz = pz
+                val el = kotlin.math.sqrt(l2)
+                var nx = -(bz - az) / el; var nz = (bx - ax) / el
+                if ((roomW * 0.5f - px) * nx + (roomD * 0.5f - pz) * nz < 0f) { nx = -nx; nz = -nz }
+                bestNx = nx; bestNz = nz
+                bestAng = kotlin.math.atan2(ez, ex)
+            }
+        }
+        if (forceWallMount || (allowWallSnap && bestD < 0.55f)) {
+            val pad = obsRz[idx] + 0.02f
+            obsX[idx] = bestTx + bestNx * pad
+            obsZ[idx] = bestTz + bestNz * pad
+            obsAngle[idx] = bestAng
+        }
+    }
+
+    private fun separateSolidObstacle(idx: Int) {
+        if (idx !in 0 until obsCount || (obsMat[idx] and 0x80) != 0) return
+        val r1 = max(obsRx[idx], obsRz[idx]) * 0.72f
+        repeat(4) {
+            for (j in 0 until obsCount) {
+                if (j == idx || (obsMat[j] and 0x80) != 0) continue
+                val r2 = max(obsRx[j], obsRz[j]) * 0.72f
+                val dx = obsX[idx] - obsX[j]; val dz = obsZ[idx] - obsZ[j]
+                val d = hypot(dx, dz)
+                val minD = r1 + r2 + 0.06f
+                if (d < minD) {
+                    val nx = if (d > 1e-4f) dx / d else 1f
+                    val nz = if (d > 1e-4f) dz / d else 0f
+                    obsX[idx] += nx * (minD - d + 0.02f)
+                    obsZ[idx] += nz * (minD - d + 0.02f)
+                }
+            }
+        }
+        obsX[idx] = obsX[idx].coerceIn(0.2f, (roomW - 0.2f).coerceAtLeast(0.2f))
+        obsZ[idx] = obsZ[idx].coerceIn(0.2f, (roomD - 0.2f).coerceAtLeast(0.2f))
+    }
+
+    private fun addCatalogItem(catIdx: Int) {
+        if (catIdx !in ITEM_CATALOG.indices || obsCount >= 12) return
+        val def = ITEM_CATALOG[catIdx]
+        if ((def.sceneMask and (1 shl activePresetIdx.coerceIn(0, 8))) == 0) return
+        val roomArea = max(1f, roomW * roomD)
+        var rx = def.defRx.coerceIn(def.minRx, def.maxRx)
+        var rz = def.defRz.coerceIn(def.minRz, def.maxRz)
+        val itemArea = if (def.shape == 0) (Math.PI.toFloat() * rx * rx) else (4f * rx * rz)
+        if (!def.isCeil && itemArea > roomArea * 0.30f) {
+            val s = kotlin.math.sqrt((roomArea * 0.28f) / max(0.01f, itemArea))
+            rx = max(def.minRx, rx * s)
+            rz = max(def.minRz, rz * s)
+        }
+        val idx = obsCount++
+        obsShape[idx] = def.shape
+        obsMat[idx] = (def.mat and 0x0F) or (if (def.hasClutter) 0x40 else 0) or (if (def.isCeil) 0x80 else 0)
+        obsX[idx] = (roomW * 0.5f + ((idx % 3) - 1) * 0.65f).coerceIn(0.3f, (roomW - 0.3f).coerceAtLeast(0.3f))
+        obsZ[idx] = if (def.wallMount) 0.35f else (roomD * 0.5f + (((idx / 3) % 3) - 1) * 0.65f).coerceIn(0.3f, (roomD - 0.3f).coerceAtLeast(0.3f))
+        obsRx[idx] = rx
+        obsRz[idx] = rz
+        obsAngle[idx] = 0f
+        obsCat[idx] = catIdx
+        if (def.wallMount || def.wallSnap) snapObsToWallIfNeeded(idx, def.wallMount, def.wallSnap)
+        separateSolidObstacle(idx)
+        selectedObs = idx
+        pushObstacles()
+        syncCadButtons()
+    }
+
+    private fun deleteSelectedObstacle() {
+        if (selectedObs !in 0 until obsCount) return
+        for (i in selectedObs until obsCount - 1) {
+            obsShape[i] = obsShape[i + 1]
+            obsMat[i] = obsMat[i + 1]
+            obsX[i] = obsX[i + 1]
+            obsZ[i] = obsZ[i + 1]
+            obsRx[i] = obsRx[i + 1]
+            obsRz[i] = obsRz[i + 1]
+            obsAngle[i] = obsAngle[i + 1]
+            obsCat[i] = obsCat[i + 1]
+        }
+        obsCount--
+        selectedObs = if (obsCount > 0) min(selectedObs, obsCount - 1) else -1
+        pushObstacles()
+        syncCadButtons()
+    }
+
+    private fun syncCadButtons() {
+        if (!::qualityBtn.isInitialized) return
+        qualityBtn.text = if (qualityMode == 1) "音质: 满血 Ultra (16ch+模态)" else "音质: ECO 省电 (<20%/轨)"
+        qualityBtn.setBackgroundColor(Color.parseColor(if (qualityMode == 1) "#0284C7" else "#1E293B"))
+        val sw = selectedWall.coerceIn(0, (polyPts.size - 1).coerceAtLeast(0))
+        selWallMatBtn.text = "墙#${sw + 1}:${MAT_NAMES[wallMats[sw].coerceIn(0, MAT_NAMES.size - 1)]}"
+        val opIdx = findOpeningOnWall(sw)
+        val cNames = arrayOf("无", "半", "全")
+        curtainBtn.text = if (opIdx >= 0) "帘:${cNames[openingCurtain[opIdx].coerceIn(0, 2)]}" else "帘:-"
+        openRatioBtn.text = if (opIdx >= 0) "开:${(openingOpen[opIdx] * 100f).toInt()}%" else "开:-"
+        curtainBtn.isEnabled = opIdx >= 0
+        openRatioBtn.isEnabled = opIdx >= 0
+        delOpeningBtn.isEnabled = opIdx >= 0
+        delObsBtn.isEnabled = selectedObs in 0 until obsCount
+        val presetBit = 1 shl activePresetIdx.coerceIn(0, 8)
+        itemBtns.forEachIndexed { i, b ->
+            val ok = (ITEM_CATALOG[i].sceneMask and presetBit) != 0 && obsCount < 12
+            b.isEnabled = ok
+            b.alpha = if (ok) 1f else 0.35f
+        }
     }
 
     private fun pushPolygon() {
@@ -326,9 +648,9 @@ class SandboxReverbView(
 
     fun applyRemoteParams(arr: FloatArray) {
         if (arr.size < 21) return
-        roomW = arr[1].coerceIn(2.0f, 30.0f)
-        roomD = arr[2].coerceIn(2.0f, 30.0f)
-        roomH = arr[3].coerceIn(2.0f, 15.0f)
+        roomW = arr[1].coerceIn(2.0f, 80.0f)
+        roomD = arr[2].coerceIn(2.0f, 80.0f)
+        roomH = arr[3].coerceIn(2.0f, 18.0f)
         srcX = arr[4].coerceIn(0.25f, roomW - 0.25f)
         srcZ = arr[5].coerceIn(0.25f, roomD - 0.25f)
         srcY = arr[6].coerceIn(0.3f, roomH - 0.25f)
@@ -554,13 +876,33 @@ class SandboxReverbView(
 
         private val roomRect = RectF()
         private var scale = 1f
-        private var dragMode = 0 // 0=none, 1=src, 2=mic, 3=resizeCorner, 4=vertex
+        private var dragMode = 0 // 0=none, 1=src, 2=mic, 3=resizeCorner, 4=vertex, 10=zSrc, 11=zMic, 12=zRoof
+        private var zViewMode = false
+        private val insetRect = RectF()
+        private val zRect = RectF()
+        private var zBaseY = 0f
+        private var zScaleX = 1f
+        private var zScaleY = 1f
+        private var zRoofStartY = 0f
+        private var zRoofStartH = 3.0f
+        private var zRoofStartScaleY = 1f
         private var dragVertexIdx = -1
         private var resizeStartX = 0f
         private var resizeStartY = 0f
         private var resizeStartW = 5.5f
         private var resizeStartD = 7.0f
         private var resizeStartScale = 40f
+        private var resizeOriginX = 0f
+        private var resizeOriginY = 0f
+        private var resizeLocked = false
+        private var stereoFixedX = 2.75f
+        private var dragEdgeIdx = -1
+        private var edgeStartX = 0f
+        private var edgeStartZ = 0f
+        private var edgeNx = 0f
+        private var edgeNz = 1f
+        private var edgeDeltaM = 0f
+        private var edgeOrigPts: List<Pair<Float, Float>> = emptyList()
         private var lastTapMs = 0L
         private val pulses = mutableListOf<RayPulse>()
         private var prevIL = 0f
@@ -588,14 +930,14 @@ class SandboxReverbView(
             val iL = if (sourceMode == 1) toInten(envL) else toInten(max(envL, envR))
             val iR = if (sourceMode == 1) toInten(envR) else 0f
             var spawned = false
-            if (iL > 0f && ((iL > prevIL * 1.25f + 0.08f) || coolL <= 0)) {
-                if (pulses.size < 28) pulses.add(RayPulse(0f, iL, false, maxDist))
-                coolL = if (iL > 0.65f) 3 else 5
+            if (iL > 0f && ((iL > prevIL * 1.45f + 0.14f) || coolL <= 0)) {
+                if (pulses.size < 7) pulses.add(RayPulse(0f, iL, false, maxDist))
+                coolL = if (iL > 0.65f) 9 else 13
                 spawned = true
             }
-            if (iR > 0f && ((iR > prevIR * 1.25f + 0.08f) || coolR <= 0)) {
-                if (pulses.size < 28) pulses.add(RayPulse(0f, iR, true, maxDist))
-                coolR = if (iR > 0.65f) 3 else 5
+            if (iR > 0f && ((iR > prevIR * 1.45f + 0.14f) || coolR <= 0)) {
+                if (pulses.size < 7) pulses.add(RayPulse(0f, iR, true, maxDist))
+                coolR = if (iR > 0.65f) 9 else 13
                 spawned = true
             }
             prevIL = iL; prevIR = iR
@@ -645,6 +987,11 @@ class SandboxReverbView(
         private val vertexPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8") }
 
         private fun computeTransform(w: Float, h: Float) {
+            if (resizeLocked) {
+                scale = resizeStartScale
+                roomRect.set(resizeOriginX, resizeOriginY, resizeOriginX + roomW * scale, resizeOriginY + roomD * scale)
+                return
+            }
             val padL = w * 0.08f
             val padR = w * 0.08f
             val padT = h * 0.14f
@@ -674,6 +1021,15 @@ class SandboxReverbView(
             while (gx < w) { canvas.drawLine(gx, 0f, gx, h, gridPaint); gx += step }
             var gy = 0f
             while (gy < h) { canvas.drawLine(0f, gy, w, gy, gridPaint); gy += step }
+
+            val insetW = min(220f, w * 0.36f)
+            insetRect.set(18f, h - 118f, 18f + insetW, h - 20f)
+
+            if (zViewMode) {
+                drawFullElevation(canvas, w, h)
+                drawMiniTopDown(canvas, insetRect.left, insetRect.top, insetRect.width(), insetRect.height())
+                return
+            }
 
             computeTransform(w, h)
 
@@ -713,7 +1069,72 @@ class SandboxReverbView(
             }
 
             if (polyPts.size >= 3) {
-                canvas.drawPath(roomPolyPath, roomStroke)
+                val edgeP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
+                for (i in polyPts.indices) {
+                    val j = (i + 1) % polyPts.size
+                    val ax = roomRect.left + polyPts[i].first * roomRect.width()
+                    val az = roomRect.top + polyPts[i].second * roomRect.height()
+                    val bx = roomRect.left + polyPts[j].first * roomRect.width()
+                    val bz = roomRect.top + polyPts[j].second * roomRect.height()
+                    val isSel = (i == selectedWall)
+                    edgeP.color = if (isSel) Color.parseColor("#FDE047") else MAT_COLORS[wallMats[i].coerceIn(0, MAT_COLORS.size - 1)]
+                    edgeP.strokeWidth = if (isSel) 8f else 5f
+                    canvas.drawLine(ax, az, bx, bz, edgeP)
+                }
+                // CAD openings on walls
+                for (oi in 0 until openingCount) {
+                    val wi = openingWall[oi]
+                    if (wi !in polyPts.indices) continue
+                    val wj = (wi + 1) % polyPts.size
+                    val ax = roomRect.left + polyPts[wi].first * roomRect.width()
+                    val az = roomRect.top + polyPts[wi].second * roomRect.height()
+                    val bx = roomRect.left + polyPts[wj].first * roomRect.width()
+                    val bz = roomRect.top + polyPts[wj].second * roomRect.height()
+                    val x0 = ax + (bx - ax) * openingT0[oi]; val z0 = az + (bz - az) * openingT0[oi]
+                    val x1 = ax + (bx - ax) * openingT1[oi]; val z1 = az + (bz - az) * openingT1[oi]
+                    val el = hypot(bx - ax, bz - az)
+                    val nx = if (el > 1f) -(bz - az) / el else 0f
+                    val nz = if (el > 1f) (bx - ax) / el else 1f
+                    edgeP.color = Color.parseColor("#0B0F14"); edgeP.strokeWidth = 10f
+                    canvas.drawLine(x0, z0, x1, z1, edgeP)
+                    if (openingType[oi] == 0 || openingType[oi] == 1) {
+                        val mx = x0 + (x1 - x0) * (1f - openingOpen[oi])
+                        val mz = z0 + (z1 - z0) * (1f - openingOpen[oi])
+                        edgeP.color = Color.parseColor(if (openingType[oi] == 0) "#38BDF8" else "#2DD4BF")
+                        edgeP.strokeWidth = 3f
+                        canvas.drawLine(x0 + nx * 3f, z0 + nz * 3f, mx + nx * 3f, mz + nz * 3f, edgeP)
+                        canvas.drawLine(x0 - nx * 3f, z0 - nz * 3f, mx - nx * 3f, mz - nz * 3f, edgeP)
+                    }
+                    if (openingCurtain[oi] > 0) {
+                        val cFrac = if (openingCurtain[oi] == 1) 0.5f else 1f
+                        edgeP.color = Color.parseColor("#C084FC"); edgeP.strokeWidth = 3.5f
+                        canvas.drawLine(x0 + nx * 8f, z0 + nz * 8f,
+                            x0 + (x1 - x0) * cFrac + nx * 8f, z0 + (z1 - z0) * cFrac + nz * 8f, edgeP)
+                    }
+                }
+                // Custom physical furniture / obstacles
+                val obsFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+                val obsStr = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+                for (oi in 0 until obsCount) {
+                    val isCeil = (obsMat[oi] and 0x80) != 0
+                    val isSel = (oi == selectedObs)
+                    val cx = wx(obsX[oi]); val cz = wz(obsZ[oi])
+                    val hw = obsRx[oi] * scale; val hd = obsRz[oi] * scale
+                    val baseCol = MAT_COLORS[(obsMat[oi] and 0x0F).coerceIn(0, MAT_COLORS.size - 1)]
+                    obsFill.color = ((if (isCeil) 0x33 else 0x77) shl 24) or (baseCol and 0x00FFFFFF)
+                    obsStr.color = if (isSel) Color.parseColor("#FDE047") else baseCol
+                    obsStr.strokeWidth = if (isSel) 4f else 2.2f
+                    canvas.save()
+                    canvas.rotate(Math.toDegrees(obsAngle[oi].toDouble()).toFloat(), cx, cz)
+                    if (obsShape[oi] == 0) {
+                        canvas.drawOval(RectF(cx - hw, cz - hd, cx + hw, cz + hd), obsFill)
+                        canvas.drawOval(RectF(cx - hw, cz - hd, cx + hw, cz + hd), obsStr)
+                    } else {
+                        canvas.drawRect(cx - hw, cz - hd, cx + hw, cz + hd, obsFill)
+                        canvas.drawRect(cx - hw, cz - hd, cx + hw, cz + hd, obsStr)
+                    }
+                    canvas.restore()
+                }
                 polyPts.forEach { pt ->
                     val px = roomRect.left + pt.first * roomRect.width()
                     val pz = roomRect.top + pt.second * roomRect.height()
@@ -735,6 +1156,9 @@ class SandboxReverbView(
             } else {
                 listOf(Triple(srcX, srcZ, "S"))
             }
+
+            // Draw rays UNDERNEATH source/mic pins so S/L/R/M are always crystal clear on top
+            drawAnimatedRays(canvas, emitters)
 
             for ((ex, ez, tag) in emitters) {
                 val sx = wx(ex)
@@ -763,9 +1187,6 @@ class SandboxReverbView(
                 canvas.drawText(tag, sx, sz + 8f, labelPaint)
             }
 
-            // Real-time animated ray dots with fading tails bouncing off polygon walls
-            drawAnimatedRays(canvas, emitters)
-
             // Mic pickup pattern sectors (accurate per micMode) + rotation handle
             drawMicPattern(canvas, mx, mz, micYaw, micMode)
 
@@ -791,6 +1212,24 @@ class SandboxReverbView(
             canvas.drawRoundRect(RectF(rx - 18f, ry - 18f, rx + 18f, ry + 18f), 8f, 8f, gripBg)
             canvas.drawLine(rx - 7f, ry + 9f, rx + 9f, ry - 7f, gripLine)
             canvas.drawLine(rx + 1f, ry + 9f, rx + 9f, ry + 1f, gripLine)
+            if (dragMode == 9 && dragEdgeIdx in polyPts.indices) {
+                val i0 = dragEdgeIdx
+                val i1 = (dragEdgeIdx + 1) % polyPts.size
+                val ax = roomRect.left + polyPts[i0].first * roomRect.width()
+                val az = roomRect.top + polyPts[i0].second * roomRect.height()
+                val bx = roomRect.left + polyPts[i1].first * roomRect.width()
+                val bz = roomRect.top + polyPts[i1].second * roomRect.height()
+                val emx = 0.5f * (ax + bx); val emz = 0.5f * (az + bz)
+                val lenM = hypot((polyPts[i1].first - polyPts[i0].first) * roomW, (polyPts[i1].second - polyPts[i0].second) * roomD)
+                val badge = RectF(emx - 95f, emz - 46f, emx + 95f, emz - 6f)
+                val bFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E60F172A") }
+                val bStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8"); style = Paint.Style.STROKE; strokeWidth = 2f }
+                val bTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E0F2FE"); textSize = 24f; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER }
+                canvas.drawRoundRect(badge, 10f, 10f, bFill)
+                canvas.drawRoundRect(badge, 10f, 10f, bStroke)
+                val sign = if (edgeDeltaM >= 0f) "+" else ""
+                canvas.drawText(String.format(Locale.US, "%s%.1fm | %.1fm", sign, edgeDeltaM, lenM), badge.centerX(), badge.centerY() + 8f, bTxt)
+            }
             if (dragMode == 3) {
                 val badge = RectF(rx - 150f, ry - 68f, rx - 4f, ry - 26f)
                 val bFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#E60F172A") }
@@ -825,7 +1264,7 @@ class SandboxReverbView(
             )
 
             // Bottom-left mini Z cross-section profile
-            drawCrossSection(canvas, 18f, h - 118f, min(220f, w * 0.36f), 98f)
+            drawCrossSection(canvas, insetRect.left, insetRect.top, insetRect.width(), insetRect.height())
         }
 
         private val clutterItems = mutableListOf<ClutterItem>()
@@ -1018,7 +1457,7 @@ class SandboxReverbView(
                 if (emIdx >= emitters.size) continue
                 val (ex0, ez0, tag) = emitters[emIdx]
                 val inten = pl.intensity
-                val numRays = if (inten > 0.65f) 12 else if (inten > 0.35f) 8 else 5
+                val numRays = if (inten > 0.65f) 6 else if (inten > 0.35f) 4 else 3
                 val tailLen = baseTail * (0.55f + 0.65f * inten)
                 val sHead = pl.dist
                 val sTail = sHead - tailLen
@@ -1026,7 +1465,9 @@ class SandboxReverbView(
                 val deepDir = if (tag == "R") 0xE11D48 else 0xD97706
                 val dirColor = lerpRgb(paleDir, deepDir, inten)
                 val refColor = lerpRgb(0xBAE6FD, 0x0284C7, inten)
-                val alphaGain = 0.30f + 0.70f * inten
+                val distFade = kotlin.math.pow((1f - (sHead / pl.maxDist)).coerceIn(0f, 1f).toDouble(), 1.65).toFloat()
+                val alphaGain = (0.18f + 0.34f * inten) * distFade
+                if (alphaGain < 0.02f) continue
                 val maxBounces = if (inten > 0.45f) 3 else 2
 
                 for (r in 0 until numRays) {
@@ -1099,12 +1540,12 @@ class SandboxReverbView(
                         val d0 = distSoFar
                         val d1 = distSoFar + bestT
                         val baseRgb = if (bounce == 0) dirColor else refColor
-                        val bounceAtt = when (bounce) { 0 -> 1.0f; 1 -> 0.78f; else -> 0.50f }
+                        val bounceAtt = when (bounce) { 0 -> 1.0f; 1 -> 0.52f; else -> 0.24f }
 
                         if (bounce < maxBounces - 1 && sHead >= d1 && sHead <= d1 + tailLen * 0.45f) {
                             val kk = (sHead - d1) / (tailLen * 0.45f)
                             val rad = (4f + 3.5f * inten) + kk * (12f + 12f * inten)
-                            val a = ((1f - kk) * 0.72f * alphaGain * 255f).toInt().coerceIn(0, 255)
+                            val a = ((1f - kk) * 0.50f * alphaGain * 255f).toInt().coerceIn(0, 255)
                             rayRipplePaint.color = (a shl 24) or refColor
                             rayRipplePaint.strokeWidth = 1.6f + 1.6f * inten
                             canvas.drawCircle(wx(nx), wz(nz), rad, rayRipplePaint)
@@ -1122,7 +1563,7 @@ class SandboxReverbView(
                                 val life = ((sb - sTail) / tailLen).coerceIn(0f, 1f)
                                 val a = (life * life * bounceAtt * 0.90f * alphaGain * 255f).toInt().coerceIn(0, 255)
                                 rayTailPaint.color = (a shl 24) or baseRgb
-                                rayTailPaint.strokeWidth = (1.5f + 1.6f * inten) + life * (2.2f + 2.6f * inten)
+                                rayTailPaint.strokeWidth = (1.0f + 0.8f * inten) * (0.5f + 0.5f * distFade) + life * (1.2f + 1.0f * inten)
                                 canvas.drawLine(
                                     wx(ox + (nx - ox) * fa), wz(oz + (nz - oz) * fa),
                                     wx(ox + (nx - ox) * fb), wz(oz + (nz - oz) * fb),
@@ -1135,8 +1576,9 @@ class SandboxReverbView(
                             val fh = (sHead - d0) / bestT
                             val hx = wx(ox + (nx - ox) * fh)
                             val hz = wz(oz + (nz - oz) * fh)
-                            val haloR = 7f + 10f * inten
-                            val coreR = 2.8f + 3.6f * inten
+                            val szScale = (0.55f + 0.45f * distFade) * (0.65f + 0.35f * bounceAtt)
+                            val haloR = (5.5f + 5.5f * inten) * szScale
+                            val coreR = (2.2f + 2.0f * inten) * szScale
                             val ha = (0.42f * bounceAtt * alphaGain * 255f).toInt().coerceIn(0, 255)
                             rayDotPaint.color = (ha shl 24) or baseRgb
                             canvas.drawCircle(hx, hz, haloR, rayDotPaint)
@@ -1198,10 +1640,6 @@ class SandboxReverbView(
                     profilePath.lineTo(ix + iw * 0.5f, peakY)
                     profilePath.lineTo(ix + iw, wallTopY + 6f)
                 }
-                2 -> { // slope
-                    profilePath.lineTo(ix, peakY)
-                    profilePath.lineTo(ix + iw, wallTopY + 10f)
-                }
                 else -> { // vault
                     profilePath.lineTo(ix, wallTopY + 10f)
                     profilePath.quadTo(ix + iw * 0.5f, peakY - 8f, ix + iw, wallTopY + 10f)
@@ -1223,6 +1661,217 @@ class SandboxReverbView(
             tinyPaint.textSize = 18f
             tinyPaint.color = Color.parseColor("#CBD5E1")
             canvas.drawText(String.format(Locale.US, "Z 剖面 · %.1fm %s", roomH, CEIL_NAMES[ceilShape]), x + 8f, y + ph - 3f, tinyPaint)
+            tinyPaint.textAlign = Paint.Align.RIGHT
+            tinyPaint.color = Color.parseColor("#38BDF8")
+            canvas.drawText("⇄ 放大", x + pw - 8f, y + 18f, tinyPaint)
+            tinyPaint.textAlign = Paint.Align.LEFT
+            tinyPaint.textSize = 21f
+        }
+
+        private fun ceilHeightAt(zNorm: Float): Float {
+            val u = zNorm.coerceIn(0f, 1f)
+            return when (ceilShape) {
+                1 -> roomH * (0.80f + 0.35f * (1f - kotlin.math.abs(u - 0.5f) * 2f))
+                2 -> {
+                    val dx = (u - 0.5f) * 2f
+                    roomH * (0.78f + 0.37f * kotlin.math.sqrt((1f - dx * dx).coerceAtLeast(0f)))
+                }
+                else -> roomH
+            }
+        }
+
+        private fun drawFullElevation(canvas: Canvas, w: Float, h: Float) {
+            val padX = 42f
+            val topY = 92f
+            val botY = h - 142f
+            val availW = max(80f, w - padX * 2f)
+            val availH = max(80f, botY - topY)
+            val maxCeilH = roomH * if (ceilShape == 0) 1.0f else 1.15f
+            zScaleX = availW / roomD.coerceAtLeast(0.5f)
+            zScaleY = availH / maxCeilH.coerceAtLeast(0.5f)
+            // Keep visual aspect comfortable without stretching vertically too far
+            val s = min(zScaleX, zScaleY * 1.35f)
+            zScaleX = s
+            zScaleY = min(zScaleY, s * 1.25f)
+            val drawW = roomD * zScaleX
+            val drawH = maxCeilH * zScaleY
+            val left = (w - drawW) * 0.5f
+            zBaseY = topY + (availH + drawH) * 0.5f
+            zRect.set(left, zBaseY - drawH, left + drawW, zBaseY)
+
+            // Interior tint
+            val tint = when (ceilMat) {
+                0 -> "#161E29"
+                1 -> "#102838"
+                2 -> "#132234"
+                3 -> "#241B14"
+                4 -> "#122936"
+                5 -> "#14241E"
+                else -> "#211926"
+            }
+            roomFill.color = Color.parseColor(tint)
+
+            // Build side elevation silhouette matching ceilShape
+            profilePath.reset()
+            profilePath.moveTo(zRect.left, zBaseY)
+            val segs = if (ceilShape == 2) 28 else if (ceilShape == 1) 2 else 1
+            for (i in 0..segs) {
+                val u = i.toFloat() / segs.toFloat()
+                val px = zRect.left + u * drawW
+                val py = zBaseY - ceilHeightAt(u) * zScaleY
+                profilePath.lineTo(px, py)
+            }
+            profilePath.lineTo(zRect.right, zBaseY)
+            profilePath.close()
+            canvas.drawPath(profilePath, roomFill)
+            canvas.drawPath(profilePath, roomStroke)
+
+            // Roof height drag handle bar
+            val ridgeY = zBaseY - ceilHeightAt(0.5f) * zScaleY
+            val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (dragMode == 12) Color.parseColor("#7DD3FC") else Color.parseColor("#38BDF8")
+                style = Paint.Style.STROKE
+                strokeWidth = 5f
+                strokeCap = Paint.Cap.ROUND
+            }
+            val cx = zRect.centerX()
+            canvas.drawLine(cx - 42f, ridgeY, cx + 42f, ridgeY, handlePaint)
+            tinyPaint.textAlign = Paint.Align.CENTER
+            tinyPaint.textSize = 20f
+            tinyPaint.color = Color.parseColor("#7DD3FC")
+            canvas.drawText(String.format(Locale.US, "↕ 顶高 %.1fm (%s)", roomH, CEIL_NAMES[ceilShape]), cx, ridgeY - 12f, tinyPaint)
+
+            // Source & mic positions in side elevation
+            val sx = zRect.left + srcZ.coerceIn(0f, roomD) * zScaleX
+            val sy = zBaseY - srcY.coerceIn(0f, maxCeilH) * zScaleY
+            val mx = zRect.left + micZ.coerceIn(0f, roomD) * zScaleX
+            val my = zBaseY - micY.coerceIn(0f, maxCeilH) * zScaleY
+
+            // Direct & vertical reflection rays (floor / ceiling / 2nd-order / front-back wall)
+            val rayP = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+            fun drawBounce(z0: Float, y0: Float, z1: Float, y1: Float, rgb: Int, alpha: Int, width: Float) {
+                rayP.color = (alpha shl 24) or rgb
+                rayP.strokeWidth = width
+                canvas.drawLine(
+                    zRect.left + z0 * zScaleX, zBaseY - y0 * zScaleY,
+                    zRect.left + z1 * zScaleX, zBaseY - y1 * zScaleY,
+                    rayP
+                )
+            }
+
+            // Direct line
+            drawBounce(srcZ, srcY, micZ, micY, 0x38BDF8, 120, 2.2f)
+
+            // 1st-order floor bounce (mirror src across y=0)
+            val tFloor = srcY / max(0.05f, srcY + micY)
+            val zFloor = (srcZ + (micZ - srcZ) * tFloor).coerceIn(0f, roomD)
+            drawBounce(srcZ, srcY, zFloor, 0f, 0xFBBF24, 175, 2.4f)
+            drawBounce(zFloor, 0f, micZ, micY, 0xFBBF24, 120, 2.0f)
+
+            // 1st-order ceiling bounce (mirror src across local ceiling height)
+            val midZNorm = (0.5f * (srcZ + micZ) / roomD.coerceAtLeast(0.5f)).coerceIn(0f, 1f)
+            val cH = ceilHeightAt(midZNorm)
+            val dUp = max(0.05f, cH - srcY)
+            val dDn = max(0.05f, cH - micY)
+            val zCeil = (srcZ + (micZ - srcZ) * (dUp / (dUp + dDn))).coerceIn(0f, roomD)
+            val cHAtHit = ceilHeightAt(zCeil / roomD.coerceAtLeast(0.5f))
+            drawBounce(srcZ, srcY, zCeil, cHAtHit, 0x38BDF8, 180, 2.4f)
+            drawBounce(zCeil, cHAtHit, micZ, micY, 0x38BDF8, 120, 2.0f)
+
+            // 2nd-order floor -> ceiling bounce (dimmer)
+            val imgY2 = -srcY
+            val t2a = (cHAtHit - micY) / max(0.1f, cHAtHit - imgY2)
+            val z2b = (micZ + (srcZ - micZ) * t2a).coerceIn(0f, roomD)
+            val z2a = (srcZ + (z2b - srcZ) * (srcY / max(0.05f, srcY + cHAtHit))).coerceIn(0f, roomD)
+            val cH2 = ceilHeightAt(z2b / roomD.coerceAtLeast(0.5f))
+            drawBounce(srcZ, srcY, z2a, 0f, 0xF59E0B, 85, 1.5f)
+            drawBounce(z2a, 0f, z2b, cH2, 0xF59E0B, 68, 1.4f)
+            drawBounce(z2b, cH2, micZ, micY, 0xF59E0B, 52, 1.2f)
+
+            // Front (z=0) & Back (z=roomD) vertical wall bounces
+            val tFront = srcZ / max(0.05f, srcZ + micZ)
+            val yFront = (srcY + (micY - srcY) * tFront).coerceIn(0f, ceilHeightAt(0f))
+            drawBounce(srcZ, srcY, 0f, yFront, 0xA78BFA, 110, 1.6f)
+            drawBounce(0f, yFront, micZ, micY, 0xA78BFA, 72, 1.3f)
+            val tBack = (roomD - srcZ) / max(0.05f, (roomD - srcZ) + (roomD - micZ))
+            val yBack = (srcY + (micY - srcY) * tBack).coerceIn(0f, ceilHeightAt(1f))
+            drawBounce(srcZ, srcY, roomD, yBack, 0xA78BFA, 110, 1.6f)
+            drawBounce(roomD, yBack, micZ, micY, 0xA78BFA, 72, 1.3f)
+
+            // Draw S & M dots with height labels
+            canvas.drawCircle(sx, sy, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#44F59E0B") })
+            canvas.drawCircle(sx, sy, 13f, srcPaint)
+            canvas.drawCircle(mx, my, 22f, Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#4438BDF8") })
+            canvas.drawCircle(mx, my, 13f, micPaint)
+
+            tinyPaint.textAlign = Paint.Align.CENTER
+            tinyPaint.textSize = 20f
+            tinyPaint.color = Color.parseColor("#FDE68A")
+            canvas.drawText(String.format(Locale.US, "S %.1fm", srcY), sx, sy - 24f, tinyPaint)
+            tinyPaint.color = Color.parseColor("#BAE6FD")
+            canvas.drawText(String.format(Locale.US, "M %.1fm", micY), mx, my - 24f, tinyPaint)
+
+            // Top HUD
+            tinyPaint.textAlign = Paint.Align.LEFT
+            tinyPaint.textSize = 22f
+            tinyPaint.color = Color.parseColor("#E2E8F0")
+            canvas.drawText(
+                String.format(Locale.US, "Z 纵向剖面 %.1f×%.1fm %s (拖 S·M 调高度/前后 · 拖顶线调高)", roomD, roomH, CEIL_NAMES[ceilShape]),
+                18f, 32f, tinyPaint
+            )
+            tinyPaint.textSize = 20f
+            tinyPaint.color = Color.parseColor("#94A3B8")
+            canvas.drawText(
+                String.format(Locale.US, "S高 %.2fm (Z %.2fm) · M高 %.2fm (Z %.2fm) · 顶:%s 地:%s", srcY, srcZ, micY, micZ, MAT_NAMES[ceilMat], MAT_NAMES[floorMat]),
+                18f, 58f, tinyPaint
+            )
+        }
+
+        private fun drawMiniTopDown(canvas: Canvas, x: Float, y: Float, pw: Float, ph: Float) {
+            val box = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#DD0F172A")
+                style = Paint.Style.FILL
+            }
+            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#38BDF8")
+                style = Paint.Style.STROKE
+                strokeWidth = 2.0f
+            }
+            canvas.drawRect(x, y, x + pw, y + ph, box)
+            canvas.drawRect(x, y, x + pw, y + ph, border)
+
+            val pad = 16f
+            val iw = max(10f, pw - pad * 2f)
+            val ih = max(10f, ph - 34f)
+            val s = min(iw / roomW.coerceAtLeast(0.5f), ih / roomD.coerceAtLeast(0.5f))
+            val rw = roomW * s
+            val rd = roomD * s
+            val rx = x + (pw - rw) * 0.5f
+            val ry = y + 20f + (ih - rd) * 0.5f
+
+            roomPolyPath.reset()
+            if (polyPts.size >= 3) {
+                polyPts.forEachIndexed { i, pt ->
+                    val px = rx + pt.first * rw
+                    val pz = ry + pt.second * rd
+                    if (i == 0) roomPolyPath.moveTo(px, pz) else roomPolyPath.lineTo(px, pz)
+                }
+                roomPolyPath.close()
+                canvas.drawPath(roomPolyPath, roomStroke)
+            } else {
+                canvas.drawRect(rx, ry, rx + rw, ry + rd, roomStroke)
+            }
+            canvas.drawCircle(rx + srcX * s, ry + srcZ * s, 5f, srcPaint)
+            canvas.drawCircle(rx + micX * s, ry + micZ * s, 5f, micPaint)
+
+            tinyPaint.textAlign = Paint.Align.LEFT
+            tinyPaint.textSize = 18f
+            tinyPaint.color = Color.parseColor("#CBD5E1")
+            canvas.drawText("2D 平面", x + 8f, y + ph - 3f, tinyPaint)
+            tinyPaint.textAlign = Paint.Align.RIGHT
+            tinyPaint.color = Color.parseColor("#38BDF8")
+            canvas.drawText("⇄ 返回", x + pw - 8f, y + 18f, tinyPaint)
+            tinyPaint.textAlign = Paint.Align.LEFT
             tinyPaint.textSize = 21f
         }
 
@@ -1241,6 +1890,32 @@ class SandboxReverbView(
             val ty = event.y
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    if (insetRect.contains(tx, ty)) {
+                        zViewMode = !zViewMode
+                        dragMode = 0
+                        invalidate()
+                        return true
+                    }
+                    if (zViewMode) {
+                        val sx = zRect.left + srcZ * zScaleX
+                        val sy = zBaseY - srcY * zScaleY
+                        val mx = zRect.left + micZ * zScaleX
+                        val my = zBaseY - micY * zScaleY
+                        val ridgeY = zBaseY - ceilHeightAt(0.5f) * zScaleY
+                        dragMode = when {
+                            hypot(tx - sx, ty - sy) < 48f -> 10
+                            hypot(tx - mx, ty - my) < 48f -> 11
+                            kotlin.math.abs(ty - ridgeY) < 34f && tx in (zRect.left..zRect.right) -> {
+                                zRoofStartY = ty
+                                zRoofStartH = roomH
+                                zRoofStartScaleY = max(4f, zScaleY)
+                                12
+                            }
+                            else -> 0
+                        }
+                        if (dragMode != 0) parent?.requestDisallowInterceptTouchEvent(true)
+                        return dragMode != 0
+                    }
                     val now = System.currentTimeMillis()
                     val isDoubleTap = (now - lastTapMs < 320L) && (hypot(tx - lastTapX, ty - lastTapY) < 60f)
                     lastTapMs = now
@@ -1297,10 +1972,16 @@ class SandboxReverbView(
                     val dCorner = hypot(tx - roomRect.right, ty - roomRect.bottom)
                     var dSrcL = 1e9f
                     var dSrcR = 1e9f
+                    var dSrcMid = 1e9f
+                    var lxM = srcX
+                    var rxM = srcX
                     if (sourceMode == 1) {
                         val hw = srcWidth * 0.5f
-                        dSrcL = hypot(tx - wx((srcX - hw).coerceIn(0.2f, roomW - 0.2f)), ty - wz(srcZ))
-                        dSrcR = hypot(tx - wx((srcX + hw).coerceIn(0.2f, roomW - 0.2f)), ty - wz(srcZ))
+                        lxM = (srcX - hw).coerceIn(0.2f, roomW - 0.2f)
+                        rxM = (srcX + hw).coerceIn(0.2f, roomW - 0.2f)
+                        dSrcL = hypot(tx - wx(lxM), ty - wz(srcZ))
+                        dSrcR = hypot(tx - wx(rxM), ty - wz(srcZ))
+                        dSrcMid = hypot(tx - 0.5f * (wx(lxM) + wx(rxM)), ty - wz(srcZ))
                     }
                     val dSrc = hypot(tx - wx(srcX), ty - wz(srcZ))
                     val dMic = hypot(tx - wx(micX), ty - wz(micZ))
@@ -1310,6 +1991,20 @@ class SandboxReverbView(
                         val pz = roomRect.top + polyPts[i].second * roomRect.height()
                         if (hypot(tx - px, ty - pz) < 34f) { hitVert = i; break }
                     }
+                    var hitEdge = -1
+                    var bestEdgeD = 28f
+                    for (i in polyPts.indices) {
+                        val j = (i + 1) % polyPts.size
+                        val ax = roomRect.left + polyPts[i].first * roomRect.width()
+                        val az = roomRect.top + polyPts[i].second * roomRect.height()
+                        val bx = roomRect.left + polyPts[j].first * roomRect.width()
+                        val bz = roomRect.top + polyPts[j].second * roomRect.height()
+                        val ex = bx - ax; val ez = bz - az
+                        val l2 = ex * ex + ez * ez
+                        val t = if (l2 > 1e-4f) (((tx - ax) * ex + (ty - az) * ez) / l2).coerceIn(0f, 1f) else 0f
+                        val ed = hypot(tx - (ax + ex * t), ty - (az + ez * t))
+                        if (ed < bestEdgeD) { bestEdgeD = ed; hitEdge = i }
+                    }
                     dragMode = when {
                         dSrcHandle < 38f -> 5
                         dMicHandle < 38f -> 6
@@ -1318,13 +2013,47 @@ class SandboxReverbView(
                             resizeStartY = ty
                             resizeStartW = roomW
                             resizeStartD = roomD
-                            resizeStartScale = max(22f, scale)
+                            resizeStartScale = max(10f, scale)
+                            resizeOriginX = roomRect.left
+                            resizeOriginY = roomRect.top
+                            resizeLocked = true
                             3
                         }
-                        sourceMode == 1 && (dSrcL < 44f || dSrcR < 44f) -> if (dSrcL <= dSrcR) 7 else 8
+                        sourceMode == 1 && dSrcMid < 34f -> 1
+                        sourceMode == 1 && (dSrcL < 42f || dSrcR < 42f) -> {
+                            if (dSrcL <= dSrcR) { stereoFixedX = rxM; 7 } else { stereoFixedX = lxM; 8 }
+                        }
                         dSrc < 48f -> 1
                         dMic < 48f -> 2
                         hitVert >= 0 -> { dragVertexIdx = hitVert; 4 }
+                        run {
+                            var foundObs = -1
+                            for (oi in obsCount - 1 downTo 0) {
+                                val ocx = wx(obsX[oi]); val ocz = wz(obsZ[oi])
+                                if (hypot(tx - ocx, ty - ocz) < max(36f, max(obsRx[oi], obsRz[oi]) * scale)) {
+                                    foundObs = oi; break
+                                }
+                            }
+                            if (foundObs >= 0) { selectedObs = foundObs; syncCadButtons(); true } else false
+                        } -> 13
+                        hitEdge >= 0 -> {
+                            selectedWall = hitEdge
+                            syncCadButtons()
+                            dragEdgeIdx = hitEdge
+                            edgeOrigPts = polyPts.map { Pair(it.first, it.second) }
+                            edgeStartX = (tx - roomRect.left) / scale
+                            edgeStartZ = (ty - roomRect.top) / scale
+                            val j = (hitEdge + 1) % polyPts.size
+                            val ax = edgeOrigPts[hitEdge].first * roomW
+                            val az = edgeOrigPts[hitEdge].second * roomD
+                            val bx = edgeOrigPts[j].first * roomW
+                            val bz = edgeOrigPts[j].second * roomD
+                            val elen = hypot(bx - ax, bz - az).coerceAtLeast(1e-4f)
+                            edgeNx = -(bz - az) / elen
+                            edgeNz = (bx - ax) / elen
+                            edgeDeltaM = 0f
+                            9
+                        }
                         else -> 0
                     }
                     if (dragMode != 0) parent?.requestDisallowInterceptTouchEvent(true)
@@ -1335,14 +2064,35 @@ class SandboxReverbView(
                         srcX = ((tx - roomRect.left) / scale).coerceIn(0.3f, roomW - 0.3f)
                         srcZ = ((ty - roomRect.top) / scale).coerceIn(0.3f, roomD - 0.3f)
                         pushAll()
-                    } else if (dragMode == 7 || dragMode == 8) {
-                        val curX = (tx - roomRect.left) / scale
-                        val distFromMid = kotlin.math.abs(curX - srcX)
-                        srcWidth = (distFromMid * 2f).coerceIn(0.2f, min(6.0f, roomW - 0.4f))
+                    } else if (dragMode == 7) {
+                        val curX = ((tx - roomRect.left) / scale).coerceIn(0.2f, (stereoFixedX - 0.2f).coerceAtLeast(0.2f))
+                        srcX = 0.5f * (curX + stereoFixedX)
+                        srcWidth = (stereoFixedX - curX).coerceIn(0.2f, min(6.0f, roomW - 0.4f))
                         srcZ = ((ty - roomRect.top) / scale).coerceIn(0.3f, roomD - 0.3f)
                         widthSeek.progress = ((srcWidth - 0.2f) * 10f).toInt().coerceIn(0, 58)
                         widthLabel.text = String.format(Locale.US, "L/R 间距: %.1f m", srcWidth)
                         pushAll()
+                    } else if (dragMode == 8) {
+                        val curX = ((tx - roomRect.left) / scale).coerceIn((stereoFixedX + 0.2f).coerceAtMost(roomW - 0.2f), roomW - 0.2f)
+                        srcX = 0.5f * (stereoFixedX + curX)
+                        srcWidth = (curX - stereoFixedX).coerceIn(0.2f, min(6.0f, roomW - 0.4f))
+                        srcZ = ((ty - roomRect.top) / scale).coerceIn(0.3f, roomD - 0.3f)
+                        widthSeek.progress = ((srcWidth - 0.2f) * 10f).toInt().coerceIn(0, 58)
+                        widthLabel.text = String.format(Locale.US, "L/R 间距: %.1f m", srcWidth)
+                        pushAll()
+                    } else if (dragMode == 9 && dragEdgeIdx in polyPts.indices && edgeOrigPts.size == polyPts.size) {
+                        val curX = (tx - roomRect.left) / scale
+                        val curZ = (ty - roomRect.top) / scale
+                        val rawDelta = (curX - edgeStartX) * edgeNx + (curZ - edgeStartZ) * edgeNz
+                        edgeDeltaM = kotlin.math.round(rawDelta * 10f) / 10f
+                        val i0 = dragEdgeIdx
+                        val i1 = (dragEdgeIdx + 1) % polyPts.size
+                        val offX = edgeNx * edgeDeltaM / roomW.coerceAtLeast(0.5f)
+                        val offZ = edgeNz * edgeDeltaM / roomD.coerceAtLeast(0.5f)
+                        polyPts[i0] = Pair((edgeOrigPts[i0].first + offX).coerceIn(-0.45f, 1.45f), (edgeOrigPts[i0].second + offZ).coerceIn(-0.45f, 1.45f))
+                        polyPts[i1] = Pair((edgeOrigPts[i1].first + offX).coerceIn(-0.45f, 1.45f), (edgeOrigPts[i1].second + offZ).coerceIn(-0.45f, 1.45f))
+                        invalidateClutter()
+                        pushPolygon()
                     } else if (dragMode == 2) {
                         micX = ((tx - roomRect.left) / scale).coerceIn(0.3f, roomW - 0.3f)
                         micZ = ((ty - roomRect.top) / scale).coerceIn(0.3f, roomD - 0.3f)
@@ -1351,8 +2101,8 @@ class SandboxReverbView(
                         // Proportional scaling keeps S & M visually anchored in the room!
                         val oldW = roomW.coerceAtLeast(0.5f)
                         val oldD = roomD.coerceAtLeast(0.5f)
-                        val nw = (resizeStartW + (tx - resizeStartX) / resizeStartScale).coerceIn(2.0f, 30.0f)
-                        val nd = (resizeStartD + (ty - resizeStartY) / resizeStartScale).coerceIn(2.0f, 30.0f)
+                        val nw = (resizeStartW + (tx - resizeStartX) / resizeStartScale).coerceIn(2.0f, 80.0f)
+                        val nd = (resizeStartD + (ty - resizeStartY) / resizeStartScale).coerceIn(2.0f, 80.0f)
                         val sxRatio = nw / oldW
                         val szRatio = nd / oldD
                         roomW = nw
@@ -1375,11 +2125,39 @@ class SandboxReverbView(
                         polyPts[dragVertexIdx] = Pair(nx, nz)
                         invalidateClutter()
                         pushPolygon()
+                    } else if (dragMode == 10) {
+                        srcZ = ((tx - zRect.left) / max(1f, zScaleX)).coerceIn(0.25f, (roomD - 0.25f).coerceAtLeast(0.25f))
+                        val maxY = (ceilHeightAt(srcZ / roomD.coerceAtLeast(0.5f)) - 0.2f).coerceAtLeast(0.4f)
+                        srcY = ((zBaseY - ty) / max(1f, zScaleY)).coerceIn(0.25f, maxY)
+                        pushAll()
+                    } else if (dragMode == 11) {
+                        micZ = ((tx - zRect.left) / max(1f, zScaleX)).coerceIn(0.25f, (roomD - 0.25f).coerceAtLeast(0.25f))
+                        val maxY = (ceilHeightAt(micZ / roomD.coerceAtLeast(0.5f)) - 0.2f).coerceAtLeast(0.4f)
+                        micY = ((zBaseY - ty) / max(1f, zScaleY)).coerceIn(0.25f, maxY)
+                        pushAll()
+                    } else if (dragMode == 13 && selectedObs in 0 until obsCount) {
+                        val oi = selectedObs
+                        obsX[oi] = ((tx - roomRect.left) / max(1f, scale)).coerceIn(0.2f, (roomW - 0.2f).coerceAtLeast(0.2f))
+                        obsZ[oi] = ((ty - roomRect.top) / max(1f, scale)).coerceIn(0.2f, (roomD - 0.2f).coerceAtLeast(0.2f))
+                        val ci = obsCat[oi]
+                        if (ci in ITEM_CATALOG.indices) {
+                            val def = ITEM_CATALOG[ci]
+                            if (def.wallMount || def.wallSnap) snapObsToWallIfNeeded(oi, def.wallMount, def.wallSnap)
+                        }
+                        separateSolidObstacle(oi)
+                        pushObstacles()
+                    } else if (dragMode == 12) {
+                        roomH = (zRoofStartH + (zRoofStartY - ty) / zRoofStartScaleY).coerceIn(2.0f, 18.0f)
+                        srcY = srcY.coerceIn(0.25f, (ceilHeightAt(srcZ / roomD.coerceAtLeast(0.5f)) - 0.2f).coerceAtLeast(0.4f))
+                        micY = micY.coerceIn(0.25f, (ceilHeightAt(micZ / roomD.coerceAtLeast(0.5f)) - 0.2f).coerceAtLeast(0.4f))
+                        pushAll()
                     }
                     return dragMode != 0
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     dragMode = 0
+                    dragEdgeIdx = -1
+                    resizeLocked = false
                     parent?.requestDisallowInterceptTouchEvent(false)
                     invalidate()
                     return true

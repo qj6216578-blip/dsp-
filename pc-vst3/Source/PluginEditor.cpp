@@ -1,3 +1,4 @@
+#include "DiagnosticLog.h"
 #include "PluginEditor.h"
 #include <cmath>
 #include <utility>
@@ -273,10 +274,68 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         p.ceil_mat = static_cast<uint8_t>(sp.ceilMat);
         p.ceil_shape = static_cast<uint8_t>(sp.ceilShape);
         p.enabled = 1;
+        p.quality_mode = static_cast<uint8_t>(juce::jlimit(0, 1, sp.qualityMode));
+        for (int i = 0; i < 16; ++i) p.wall_mats[i] = static_cast<uint8_t>(juce::jlimit(0, 6, static_cast<int>(sp.wallMats[i])));
+        p.opening_count = static_cast<uint8_t>(juce::jlimit(0, 8, sp.openingCount));
+        for (int i = 0; i < p.opening_count; ++i) {
+            p.opening_wall[i] = static_cast<uint8_t>(juce::jlimit(0, 15, static_cast<int>(sp.openingWall[i])));
+            p.opening_type[i] = static_cast<uint8_t>(juce::jlimit(0, 2, static_cast<int>(sp.openingType[i])));
+            p.opening_curtain[i] = static_cast<uint8_t>(juce::jlimit(0, 2, static_cast<int>(sp.openingCurtain[i])));
+            p.opening_t0[i] = juce::jlimit(0.0f, 0.95f, sp.openingT0[i]);
+            p.opening_t1[i] = juce::jlimit(p.opening_t0[i] + 0.05f, 1.0f, sp.openingT1[i]);
+            p.opening_open[i] = juce::jlimit(0.0f, 1.0f, sp.openingOpen[i]);
+        }
+        p.obs_count = static_cast<uint8_t>(juce::jlimit(0, 12, sp.obsCount));
+        for (int i = 0; i < p.obs_count; ++i) {
+            p.obs_shape[i] = static_cast<uint8_t>(juce::jlimit(0, 2, static_cast<int>(sp.obsShape[i])));
+            p.obs_mat[i] = sp.obsMat[i];
+            p.obs_x[i] = sp.obsX[i];
+            p.obs_z[i] = sp.obsZ[i];
+            p.obs_rx[i] = sp.obsRx[i];
+            p.obs_rz[i] = sp.obsRz[i];
+            p.obs_angle[i] = sp.obsAngle[i];
+        }
         p.poly_count = static_cast<uint8_t>(juce::jlimit(3, 16, sp.polyCount));
         for (int i = 0; i < 16; ++i) {
             p.poly_x[i] = sp.polyX[i];
             p.poly_z[i] = sp.polyZ[i];
+        }
+        if (!std::isfinite(p.width) || !std::isfinite(p.depth) || !std::isfinite(p.height)
+            || !std::isfinite(p.src_x) || !std::isfinite(p.src_z) || !std::isfinite(p.src_y)
+            || !std::isfinite(p.mic_x) || !std::isfinite(p.mic_z) || !std::isfinite(p.mic_y))
+        {
+            RJ_LOG("SBX_NAN", "inst=" + juce::String(processor_.getInstanceId()) + " pc_outgoing_nan_or_inf");
+        }
+        else if (p.width < 1.9f || p.depth < 1.9f || p.height < 1.9f || p.width > 80.1f || p.depth > 80.1f || p.height > 18.1f)
+        {
+            RJ_LOG("SBX_ERR", "inst=" + juce::String(processor_.getInstanceId())
+                + " out_of_range WxDxH=" + juce::String(p.width, 1) + "x" + juce::String(p.depth, 1) + "x" + juce::String(p.height, 1));
+        }
+        else
+        {
+            static int64_t lastSbxLogMs = 0;
+            static int lastSig = -1;
+            const int sig = (int)p.quality_mode | ((int)p.ceil_shape << 2) | ((int)p.wall_mat << 4)
+                          | ((int)p.opening_count << 8) | ((int)p.obs_count << 12)
+                          | ((int)p.source_mode << 16) | ((int)p.mic_mode << 18) | ((int)p.poly_count << 22);
+            const int64_t nowMs = juce::Time::currentTimeMillis();
+            if (sig != lastSig || nowMs - lastSbxLogMs >= 250)
+            {
+                lastSig = sig;
+                lastSbxLogMs = nowMs;
+                RJ_LOG("SBX_PARAM", "inst=" + juce::String(processor_.getInstanceId())
+                    + " q=" + juce::String((int)p.quality_mode)
+                    + " " + juce::String(p.width, 1) + "x" + juce::String(p.depth, 1) + "x" + juce::String(p.height, 1)
+                    + " poly=" + juce::String((int)p.poly_count)
+                    + " wall=" + juce::String((int)p.wall_mat)
+                    + " ceil=" + juce::String((int)p.ceil_shape)
+                    + " ops=" + juce::String((int)p.opening_count)
+                    + " obs=" + juce::String((int)p.obs_count)
+                    + " mic=" + juce::String((int)p.mic_mode)
+                    + " srcY=" + juce::String(p.src_y, 1)
+                    + " micY=" + juce::String(p.mic_y, 1)
+                    + " wet=" + juce::String(p.wet, 2));
+            }
         }
         remotejsfx::MultiplexedTransport::instance().sendSandboxParams(processor_.getInstanceId(), p);
     };
@@ -477,6 +536,48 @@ void RemoteJSFXEditor::updateEditorLayoutSize()
 void RemoteJSFXEditor::timerCallback()
 {
     sandboxPanel_.pushAudioEnergy(processor_.takeInputEnvL(), processor_.takeInputEnvR());
+    remotejsfx::SandboxParamsPayload rSp{};
+    if (remotejsfx::MultiplexedTransport::instance().pollRemoteSandboxParams(lastRemoteSandboxSeq_, rSp))
+    {
+        RJ_LOG("SBX_REMOTE", "inst=" + juce::String(processor_.getInstanceId())
+            + " q=" + juce::String((int)rSp.quality_mode)
+            + " " + juce::String(rSp.width, 1) + "x" + juce::String(rSp.depth, 1) + "x" + juce::String(rSp.height, 1)
+            + " ops=" + juce::String((int)rSp.opening_count)
+            + " obs=" + juce::String((int)rSp.obs_count)
+            + " srcY=" + juce::String(rSp.src_y, 1)
+            + " micY=" + juce::String(rSp.mic_y, 1));
+        SandboxUiParams u;
+        u.width = rSp.width; u.depth = rSp.depth; u.height = rSp.height;
+        u.srcX = rSp.src_x; u.srcZ = rSp.src_z; u.srcY = rSp.src_y; u.srcWidth = rSp.src_width;
+        u.micX = rSp.mic_x; u.micZ = rSp.mic_z; u.micY = rSp.mic_y; u.micYaw = rSp.mic_yaw; u.srcYaw = rSp.src_yaw;
+        u.clutter = rSp.clutter; u.wet = rSp.wet; u.dry = rSp.dry;
+        u.sourceMode = rSp.source_mode; u.micMode = rSp.mic_mode;
+        u.qualityMode = rSp.quality_mode;
+        for (int i = 0; i < 16; ++i) u.wallMats[i] = static_cast<uint8_t>(juce::jlimit(0, 6, static_cast<int>(rSp.wall_mats[i])));
+        u.openingCount = juce::jlimit(0, 8, static_cast<int>(rSp.opening_count));
+        for (int i = 0; i < u.openingCount; ++i) {
+            u.openingWall[i] = rSp.opening_wall[i];
+            u.openingType[i] = rSp.opening_type[i];
+            u.openingCurtain[i] = rSp.opening_curtain[i];
+            u.openingT0[i] = rSp.opening_t0[i];
+            u.openingT1[i] = rSp.opening_t1[i];
+            u.openingOpen[i] = rSp.opening_open[i];
+        }
+        u.obsCount = juce::jlimit(0, 12, static_cast<int>(rSp.obs_count));
+        for (int i = 0; i < u.obsCount; ++i) {
+            u.obsShape[i] = rSp.obs_shape[i];
+            u.obsMat[i] = rSp.obs_mat[i];
+            u.obsX[i] = rSp.obs_x[i];
+            u.obsZ[i] = rSp.obs_z[i];
+            u.obsRx[i] = rSp.obs_rx[i];
+            u.obsRz[i] = rSp.obs_rz[i];
+            u.obsAngle[i] = rSp.obs_angle[i];
+        }
+        u.wallMat = rSp.wall_mat; u.floorMat = rSp.floor_mat; u.ceilMat = rSp.ceil_mat; u.ceilShape = rSp.ceil_shape;
+        u.polyCount = rSp.poly_count;
+        for (int i = 0; i < 16; ++i) { u.polyX[i] = rSp.poly_x[i]; u.polyZ[i] = rSp.poly_z[i]; }
+        sandboxPanel_.applyRemoteParams(u);
+    }
     if (processor_.getScriptVersion() != lastScriptVersion_)
     {
         reloadGfxEffect();

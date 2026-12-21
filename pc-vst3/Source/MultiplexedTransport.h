@@ -103,6 +103,16 @@ public:
         sendPacket(MsgType::SandboxParams, kFlagSandboxReverb, instanceId, &params, static_cast<uint32_t>(sizeof(params)));
     }
 
+    bool pollRemoteSandboxParams(int64_t& lastSeq, SandboxParamsPayload& out)
+    {
+        const int64_t cur = remoteSandboxSeq_.load(std::memory_order_acquire);
+        if (cur <= lastSeq) return false;
+        std::lock_guard<std::mutex> lk(remoteSandboxMutex_);
+        out = remoteSandboxParams_;
+        lastSeq = cur;
+        return true;
+    }
+
     void sendMonitorAudio(int numSamples, int numChannels, int sampleRate, const float* interleaved)
     {
         if (!connected_.load() || !interleaved || numSamples <= 0 || numChannels <= 0) return;
@@ -626,7 +636,7 @@ private:
             return;
         }
 
-        if (type == MsgType::ScriptInfo || type == MsgType::HeartbeatRes || type == MsgType::AudioRes)
+        if (type == MsgType::ScriptInfo || type == MsgType::HeartbeatRes || type == MsgType::AudioRes || type == MsgType::SandboxParams)
         {
             if (!sessionVerified_.exchange(true))
             {
@@ -671,6 +681,12 @@ private:
         else if (type == MsgType::AudioRes)
         {
             handleAudioRes(hdr, rxBuf.data(), hdr.payload_len, decompBuf);
+        }
+        else if (type == MsgType::SandboxParams && hdr.payload_len >= sizeof(SandboxParamsPayload))
+        {
+            std::lock_guard<std::mutex> lk(remoteSandboxMutex_);
+            std::memcpy(&remoteSandboxParams_, rxBuf.data(), sizeof(SandboxParamsPayload));
+            remoteSandboxSeq_.fetch_add(1, std::memory_order_release);
         }
     }
 
@@ -1032,7 +1048,7 @@ private:
                 break;
             }
 
-            if (type == MsgType::ScriptInfo || type == MsgType::HeartbeatRes || type == MsgType::AudioRes)
+            if (type == MsgType::ScriptInfo || type == MsgType::HeartbeatRes || type == MsgType::AudioRes || type == MsgType::SandboxParams)
             {
                 if (!sessionVerified_.exchange(true))
                 {
@@ -1076,6 +1092,12 @@ private:
             else if (type == MsgType::AudioRes)
             {
                 handleAudioRes(hdr, rxBuf.data(), hdr.payload_len, decompBuf);
+            }
+            else if (type == MsgType::SandboxParams && hdr.payload_len >= sizeof(SandboxParamsPayload))
+            {
+                std::lock_guard<std::mutex> lk(remoteSandboxMutex_);
+                std::memcpy(&remoteSandboxParams_, rxBuf.data(), sizeof(SandboxParamsPayload));
+                remoteSandboxSeq_.fetch_add(1, std::memory_order_release);
             }
         }
 
@@ -1295,6 +1317,9 @@ private:
     std::vector<std::vector<uint8_t>> txAudioQueue_;
     std::unordered_map<uint64_t, double> sendTimes_;
 
+    std::mutex remoteSandboxMutex_;
+    SandboxParamsPayload remoteSandboxParams_{};
+    std::atomic<int64_t> remoteSandboxSeq_{0};
     std::mutex offlineMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<OfflineWaiter>> offlineWaiters_;
 

@@ -21,6 +21,9 @@ constexpr uint16_t kFlagSandboxReverb   = 1u << 9; // AudioReq/AudioRes routed t
 
 constexpr int kMeterSpectrumBands = 64;
 constexpr int kMeterPhaseBins = 64;
+constexpr int kSandboxMaxWalls = 16;
+constexpr int kSandboxMaxOpenings = 8;
+constexpr int kSandboxMaxObstacles = 12;
 
 enum class AudioCodecMode : uint8_t {
     LosslessWavPack = 0, // Default: WavPack pure lossless 32f, auto raw fallback
@@ -44,7 +47,7 @@ enum class MsgType : uint16_t {
     AudioBatchRes = 0x89,
     MeterFrame    = 0x0A, // One-way Master Loudness / Spectrum / Phase telemetry (PC -> Android)
     MonitorAudio  = 0x0B, // One-way phone speaker monitor audio tee (PC -> Android)
-    SandboxParams = 0x0C  // Per-instance SandboxReverbEngine parameters (PC -> Android)
+    SandboxParams = 0x0C  // Per-instance SandboxReverbEngine parameters (PC <-> Android)
 };
 
 #pragma pack(push, 1)
@@ -142,13 +145,32 @@ struct SandboxParamsPayload {
     uint8_t  wall_mat;
     uint8_t  floor_mat;
     uint8_t  ceil_mat;
-    uint8_t  ceil_shape;  // 0=Flat, 1=Gable, 2=Slope, 3=Vault
+    uint8_t  ceil_shape;  // 0=Flat, 1=Gable, 2=Vault
     uint8_t  enabled;     // 1=active on phone, 0=unload/bypass
-    uint8_t  reserved;
+    uint8_t  quality_mode;// 0=ECO (<20%/track), 1=Ultra (full power)
     uint8_t  poly_count;  // 3..16 (0 = default 4-corner rect)
-    float    poly_x[16];  // normalized 0..1 inside width
-    float    poly_z[16];  // normalized 0..1 inside depth
+    float    poly_x[kSandboxMaxWalls];  // normalized inside width (-0.45..1.45)
+    float    poly_z[kSandboxMaxWalls];  // normalized inside depth (-0.45..1.45)
     float    src_yaw;     // radians, 0 = pointing toward +Z (downward toward mic)
+
+    // v7 CAD extensions: per-wall materials, wall openings, multi-shape obstacles
+    uint8_t  wall_mats[kSandboxMaxWalls];          // 0..6 material idx per wall edge
+    uint8_t  opening_count;                        // 0..8
+    uint8_t  opening_wall[kSandboxMaxOpenings];
+    uint8_t  opening_type[kSandboxMaxOpenings];    // 0=window, 1=sliding glass door, 2=open doorway
+    uint8_t  opening_curtain[kSandboxMaxOpenings]; // 0=none, 1=half, 2=closed
+    float    opening_t0[kSandboxMaxOpenings];
+    float    opening_t1[kSandboxMaxOpenings];
+    float    opening_open[kSandboxMaxOpenings];    // 0..1 open ratio
+
+    uint8_t  obs_count;                            // 0..12
+    uint8_t  obs_shape[kSandboxMaxObstacles];      // 0=circle, 1=rect, 2=triangle
+    uint8_t  obs_mat[kSandboxMaxObstacles];        // low 4 bits: mat idx; bit6 (0x40)=hasClutter; bit7 (0x80)=isCeil
+    float    obs_x[kSandboxMaxObstacles];          // meters
+    float    obs_z[kSandboxMaxObstacles];          // meters
+    float    obs_rx[kSandboxMaxObstacles];         // half-width meters
+    float    obs_rz[kSandboxMaxObstacles];         // half-depth meters
+    float    obs_angle[kSandboxMaxObstacles];      // radians
 };
 #pragma pack(pop)
 

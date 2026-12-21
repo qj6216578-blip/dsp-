@@ -13,6 +13,23 @@ struct SandboxUiParams {
     int polyCount = 4;
     float polyX[16] = { 0.f, 1.f, 1.f, 0.f };
     float polyZ[16] = { 0.f, 0.f, 1.f, 1.f };
+    int qualityMode = 0; // 0=ECO (<20%/track), 1=Ultra
+    uint8_t wallMats[16] = { 2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2 };
+    int openingCount = 0;
+    uint8_t openingWall[8]{};
+    uint8_t openingType[8]{};    // 0=window, 1=sliding glass door, 2=open doorway
+    uint8_t openingCurtain[8]{}; // 0=none, 1=half, 2=closed
+    float openingT0[8]{};
+    float openingT1[8]{};
+    float openingOpen[8]{};
+    int obsCount = 0;
+    uint8_t obsShape[12]{};      // 0=circle, 1=rect, 2=triangle
+    uint8_t obsMat[12]{};        // low bits: mat 0..6; 0x40=hasClutter; 0x80=isCeil
+    float obsX[12]{};
+    float obsZ[12]{};
+    float obsRx[12]{};
+    float obsRz[12]{};
+    float obsAngle[12]{};
 };
 #include <cmath>
 #include <memory>
@@ -35,16 +52,78 @@ public:
     std::function<void(const SandboxUiParams&)> onSendParams;
     void pushAudioEnergy(float envL, float envR) { if (canvas_) canvas_->pushAudioEnergy(envL, envR); }
 
+    void applyRemoteParams(const SandboxUiParams& sp)
+    {
+        params_.width = juce::jlimit(2.0f, 80.0f, sp.width);
+        params_.depth = juce::jlimit(2.0f, 80.0f, sp.depth);
+        params_.height = juce::jlimit(2.0f, 15.0f, sp.height);
+        params_.srcX = juce::jlimit(0.25f, params_.width - 0.25f, sp.srcX);
+        params_.srcZ = juce::jlimit(0.25f, params_.depth - 0.25f, sp.srcZ);
+        params_.srcY = juce::jlimit(0.3f, params_.height - 0.25f, sp.srcY);
+        params_.srcWidth = juce::jlimit(0.2f, 6.0f, sp.srcWidth);
+        params_.micX = juce::jlimit(0.25f, params_.width - 0.25f, sp.micX);
+        params_.micZ = juce::jlimit(0.25f, params_.depth - 0.25f, sp.micZ);
+        params_.micY = juce::jlimit(0.3f, params_.height - 0.25f, sp.micY);
+        params_.micYaw = sp.micYaw;
+        params_.srcYaw = sp.srcYaw;
+        params_.clutter = juce::jlimit(0.0f, 1.0f, sp.clutter);
+        params_.wet = juce::jlimit(0.0f, 1.0f, sp.wet);
+        params_.dry = juce::jlimit(0.0f, 1.0f, sp.dry);
+        params_.sourceMode = juce::jlimit(0, 1, sp.sourceMode);
+        params_.micMode = juce::jlimit(0, 5, sp.micMode);
+        params_.wallMat = juce::jlimit(0, 6, sp.wallMat);
+        params_.floorMat = juce::jlimit(0, 6, sp.floorMat);
+        params_.ceilMat = juce::jlimit(0, 6, sp.ceilMat);
+        params_.ceilShape = juce::jlimit(0, 2, sp.ceilShape);
+        params_.qualityMode = juce::jlimit(0, 1, sp.qualityMode);
+        for (int i = 0; i < 16; ++i) params_.wallMats[i] = static_cast<uint8_t>(juce::jlimit(0, 6, static_cast<int>(sp.wallMats[i])));
+        params_.openingCount = juce::jlimit(0, 8, sp.openingCount);
+        for (int i = 0; i < params_.openingCount; ++i) {
+            params_.openingWall[i] = sp.openingWall[i];
+            params_.openingType[i] = sp.openingType[i];
+            params_.openingCurtain[i] = sp.openingCurtain[i];
+            params_.openingT0[i] = sp.openingT0[i];
+            params_.openingT1[i] = sp.openingT1[i];
+            params_.openingOpen[i] = sp.openingOpen[i];
+        }
+        params_.obsCount = juce::jlimit(0, 12, sp.obsCount);
+        for (int i = 0; i < params_.obsCount; ++i) {
+            params_.obsShape[i] = sp.obsShape[i];
+            params_.obsMat[i] = sp.obsMat[i];
+            params_.obsX[i] = sp.obsX[i];
+            params_.obsZ[i] = sp.obsZ[i];
+            params_.obsRx[i] = sp.obsRx[i];
+            params_.obsRz[i] = sp.obsRz[i];
+            params_.obsAngle[i] = sp.obsAngle[i];
+        }
+        if (sp.polyCount >= 3 && sp.polyCount <= 16)
+        {
+            polyPts_.clear();
+            for (int i = 0; i < sp.polyCount; ++i)
+                polyPts_.push_back({ juce::jlimit(-0.45f, 1.45f, sp.polyX[i]), juce::jlimit(-0.45f, 1.45f, sp.polyZ[i]) });
+            if (canvas_) canvas_->invalidateClutter();
+        }
+        clutterSlider_.setValue(params_.clutter * 100.0, juce::dontSendNotification);
+        wetSlider_.setValue(params_.wet * 100.0, juce::dontSendNotification);
+        widthSlider_.setValue(params_.srcWidth, juce::dontSendNotification);
+        suppressSend_ = true;
+        syncState();
+        suppressSend_ = false;
+    }
+
     SandboxReverbPanel()
     {
         static const char* kMicNames[6] = { "Binaural", "ORTF", "AB", "XY", "MS", "Mono" };
-        static const char* kPresetNames[6] = {
-            u8"\u5C0F\u6D74\u5BA4", // 小浴室
-            u8"\u5367\u5BA4",       // 卧室
-            u8"\u5BA2\u5385",       // 客厅
-            u8"\u8D70\u5ECA",       // 走廊
-            u8"\u697C\u68AF\u4E95", // 楼梯井
-            u8"\u7A7A\u5382\u623F"  // 空厂房
+        static const char* kPresetNames[9] = {
+            u8"\u5C0F\u6D74\u5BA4",         // 小浴室
+            u8"\u5367\u5BA4",               // 卧室
+            u8"\u5BA2\u5385",               // 客厅
+            u8"\u8D70\u5ECA",               // 走廊
+            u8"\u697C\u68AF\u4E95",         // 楼梯井
+            u8"\u5927\u5385",               // 大厅
+            u8"\u8F66\u5E93",               // 车库
+            u8"\u5730\u4E0B\u505C\u8F66\u573A", // 地下停车场
+            u8"\u7A7A\u5382\u623F"          // 空厂房
         };
 
         canvas_ = std::make_unique<BlueprintCanvas>(*this);
@@ -69,8 +148,8 @@ public:
         setupSec(micSecLabel_,    u8"\u62FE\u97F3\u5236\u5F0F");
         setupSec(matSecLabel_,    u8"\u6750\u8D28\u4E0E\u9876\u578B (\u70B9\u51FB\u5207\u6362)");
 
-        // 6 presets
-        for (int i = 0; i < 6; ++i)
+        // 9 indoor presets
+        for (int i = 0; i < 9; ++i)
         {
             auto btn = std::make_unique<juce::TextButton>(juce::String::fromUTF8(kPresetNames[i]));
             btn->onClick = [this, i] { applyPreset(i); };
@@ -110,15 +189,49 @@ public:
             micBtns_.push_back(std::move(btn));
         }
 
-        // Material & ceiling cycle buttons
-        wallBtn_.onClick  = [this] { params_.wallMat   = (params_.wallMat + 1) % 6; syncState(); };
-        floorBtn_.onClick = [this] { params_.floorMat  = (params_.floorMat + 1) % 6; syncState(); };
-        ceilBtn_.onClick  = [this] { params_.ceilMat   = (params_.ceilMat + 1) % 6; syncState(); };
-        shapeBtn_.onClick = [this] { params_.ceilShape = (params_.ceilShape + 1) % 4; syncState(); };
+        // Material & ceiling cycle buttons (7 canonical materials, 3 ceiling shapes)
+        wallBtn_.onClick  = [this] {
+            params_.wallMat = (params_.wallMat + 1) % 7;
+            for (int i = 0; i < 16; ++i) params_.wallMats[i] = static_cast<uint8_t>(params_.wallMat);
+            syncState();
+        };
+        floorBtn_.onClick = [this] { params_.floorMat  = (params_.floorMat + 1) % 7; syncState(); };
+        ceilBtn_.onClick  = [this] { params_.ceilMat   = (params_.ceilMat + 1) % 7; syncState(); };
+        shapeBtn_.onClick = [this] { params_.ceilShape = (params_.ceilShape + 1) % 3; syncState(); };
         addAndMakeVisible(wallBtn_);
         addAndMakeVisible(floorBtn_);
         addAndMakeVisible(ceilBtn_);
         addAndMakeVisible(shapeBtn_);
+
+        // ECO / Ultra quality mode toggle
+        qualityBtn_.onClick = [this] {
+            params_.qualityMode = (params_.qualityMode == 0) ? 1 : 0;
+            syncState();
+        };
+        addAndMakeVisible(qualityBtn_);
+
+        // Bottom CAD toolbar: per-wall material, openings, scene-aware furniture
+        selWallMatBtn_.onClick = [this] {
+            const int w = juce::jlimit(0, juce::jmax(0, static_cast<int>(polyPts_.size()) - 1), selectedWall_);
+            params_.wallMats[w] = static_cast<uint8_t>((params_.wallMats[w] + 1) % 7);
+            syncState();
+        };
+        addWinBtn_.onClick = [this] { addOpeningOnSelectedWall(0); };
+        addGlassDoorBtn_.onClick = [this] { addOpeningOnSelectedWall(1); };
+        addDoorwayBtn_.onClick = [this] { addOpeningOnSelectedWall(2); };
+        curtainBtn_.onClick = [this] { cycleSelectedOpeningCurtain(); };
+        openRatioBtn_.onClick = [this] { stepSelectedOpeningRatio(); };
+        delOpeningBtn_.onClick = [this] { deleteOpeningOnSelectedWall(); };
+        delObsBtn_.onClick = [this] { deleteSelectedObstacle(); };
+        for (auto* b : { &selWallMatBtn_, &addWinBtn_, &addGlassDoorBtn_, &addDoorwayBtn_, &curtainBtn_, &openRatioBtn_, &delOpeningBtn_, &delObsBtn_ }) {
+            addAndMakeVisible(*b);
+        }
+        for (int i = 0; i < kCatalogCount; ++i) {
+            auto b = std::make_unique<juce::TextButton>(juce::String::fromUTF8(kItemCatalog[i].name));
+            b->onClick = [this, i] { addCatalogItem(i); };
+            addAndMakeVisible(*b);
+            itemBtns_.push_back(std::move(b));
+        }
 
         // Clutter slider
         clutterLabel_.setText(juce::String::fromUTF8(u8"\u7269\u54C1\u590D\u6742\u5EA6"), juce::dontSendNotification);
@@ -178,14 +291,34 @@ public:
         auto area = getLocalBounds();
         const int sideW = juce::jlimit(250, 320, static_cast<int>(area.getWidth() * 0.34f));
         sidePanelBounds_ = area.removeFromRight(sideW);
+        auto cadBar = area.removeFromBottom(58).reduced(6, 4);
         canvas_->setBounds(area);
 
-        auto p = sidePanelBounds_.reduced(10, 8);
-        metricsLabel_.setBounds(p.removeFromTop(28));
-        p.removeFromTop(6);
+        auto r1 = cadBar.removeFromTop(24);
+        selWallMatBtn_.setBounds(r1.removeFromLeft(96)); r1.removeFromLeft(4);
+        addWinBtn_.setBounds(r1.removeFromLeft(48)); r1.removeFromLeft(3);
+        addGlassDoorBtn_.setBounds(r1.removeFromLeft(66)); r1.removeFromLeft(3);
+        addDoorwayBtn_.setBounds(r1.removeFromLeft(52)); r1.removeFromLeft(3);
+        curtainBtn_.setBounds(r1.removeFromLeft(68)); r1.removeFromLeft(3);
+        openRatioBtn_.setBounds(r1.removeFromLeft(68)); r1.removeFromLeft(3);
+        delOpeningBtn_.setBounds(r1.removeFromLeft(56)); r1.removeFromLeft(6);
+        delObsBtn_.setBounds(r1.removeFromLeft(58));
+        cadBar.removeFromTop(3);
+        const int nItems = static_cast<int>(itemBtns_.size());
+        if (nItems > 0) {
+            const int iw = juce::jmax(34, (cadBar.getWidth() - (nItems - 1) * 2) / nItems);
+            for (int i = 0; i < nItems; ++i) {
+                itemBtns_[static_cast<size_t>(i)]->setBounds(cadBar.removeFromLeft(iw));
+                cadBar.removeFromLeft(2);
+            }
+        }
 
-        presetSecLabel_.setBounds(p.removeFromTop(16));
-        for (int r = 0; r < 2; ++r)
+        auto p = sidePanelBounds_.reduced(10, 6);
+        metricsLabel_.setBounds(p.removeFromTop(26));
+        p.removeFromTop(4);
+
+        presetSecLabel_.setBounds(p.removeFromTop(15));
+        for (int r = 0; r < 3; ++r)
         {
             auto row = p.removeFromTop(26);
             int bw = (row.getWidth() - 8) / 3;
@@ -258,26 +391,231 @@ public:
             wetSlider_.setBounds(row);
         }
 
-        p.removeFromTop(8);
-        hintLabel_.setBounds(p.removeFromBottom(36));
+        p.removeFromTop(6);
+        qualityBtn_.setBounds(p.removeFromTop(26));
+        hintLabel_.setBounds(p.removeFromBottom(34));
     }
 
 private:
     static juce::String matName(int idx)
     {
-        static const char* kNames[6] = {
-            u8"\u74F7\u7816", u8"\u6DF7\u51DD\u571F", u8"\u77F3\u818F\u677F",
-            u8"\u6728\u677F", u8"\u5438\u97F3\u68C9", u8"\u5730\u6BEF\u5E18"
+        static const char* kNames[7] = {
+            u8"\u6DF7\u51DD\u571F", u8"\u74F7\u7816", u8"\u77F3\u818F\u677F",
+            u8"\u6728\u677F", u8"\u73BB\u7483", u8"\u5438\u97F3\u68C9", u8"\u539A\u7A97\u5E18"
         };
-        return juce::String::fromUTF8(kNames[juce::jlimit(0, 5, idx)]);
+        return juce::String::fromUTF8(kNames[juce::jlimit(0, 6, idx)]);
+    }
+
+    static juce::Colour matColour(int idx)
+    {
+        static const uint32_t kCols[7] = {
+            0xff64748b, 0xff22d3ee, 0xffcbd5e1, 0xffd97706, 0xff38bdf8, 0xff34d399, 0xffc084fc
+        };
+        return juce::Colour(kCols[juce::jlimit(0, 6, idx)]);
     }
 
     static juce::String ceilName(int idx)
     {
-        static const char* kNames[4] = {
-            u8"\u5E73\u9876", u8"\u4EBA\u5B57\u9876", u8"\u5355\u5761\u9876", u8"\u5706\u62F1\u9876"
+        static const char* kNames[3] = {
+            u8"\u5E73\u9876", u8"\u4EBA\u5B57\u9876", u8"\u5706\u62F1\u9876"
         };
-        return juce::String::fromUTF8(kNames[juce::jlimit(0, 3, idx)]);
+        return juce::String::fromUTF8(kNames[juce::jlimit(0, 2, idx)]);
+    }
+
+    struct ItemDef {
+        const char* name;
+        uint8_t shape; // 0=circle, 1=rect, 2=triangle
+        uint8_t mat;   // 0..6
+        bool isCeil;
+        bool hasClutter;
+        bool wallMount;
+        bool wallSnap;
+        float defRx, defRz;
+        float minRx, maxRx, minRz, maxRz;
+        uint16_t sceneMask;
+    };
+    static constexpr int kCatalogCount = 12;
+    // Presets: 0=小浴室, 1=卧室, 2=客厅, 3=走廊, 4=楼梯井, 5=大厅, 6=车库, 7=地下停车场, 8=空厂房
+    static inline const ItemDef kItemCatalog[kCatalogCount] = {
+        { u8"\u9A6C\u6876",     1, 1, false, false, true,  false, 0.21f, 0.34f, 0.18f, 0.24f, 0.30f, 0.39f, 0x0001 },
+        { u8"\u6D17\u6F31\u53F0", 1, 1, false, false, true,  false, 0.45f, 0.27f, 0.30f, 0.75f, 0.22f, 0.32f, 0x0001 },
+        { u8"\u6D74\u7F38",     1, 1, false, false, false, true,  0.85f, 0.40f, 0.65f, 0.95f, 0.35f, 0.45f, 0x0001 },
+        { u8"\u73BB\u7483\u9694", 1, 4, false, false, false, true,  0.55f, 0.04f, 0.35f, 1.20f, 0.03f, 0.06f, 0x0029 },
+        { u8"\u7535\u89C6",     1, 4, false, false, true,  false, 0.68f, 0.05f, 0.42f, 1.45f, 0.04f, 0.08f, 0x0026 },
+        { u8"\u6C99\u53D1",     1, 6, false, false, false, true,  1.05f, 0.45f, 0.65f, 1.65f, 0.38f, 0.55f, 0x002E },
+        { u8"\u5E8A",           1, 6, false, false, false, true,  0.90f, 1.00f, 0.60f, 1.10f, 0.95f, 1.10f, 0x0002 },
+        { u8"\u8336\u51E0",     1, 3, false, true,  false, false, 0.60f, 0.35f, 0.35f, 0.95f, 0.25f, 0.55f, 0x0026 },
+        { u8"\u67DC\u5B50",     1, 3, false, false, false, true,  0.75f, 0.28f, 0.40f, 1.40f, 0.20f, 0.38f, 0x01EE },
+        { u8"\u540A\u706F",     0, 4, true,  false, false, false, 0.38f, 0.38f, 0.15f, 0.80f, 0.15f, 0.80f, 0x01FF },
+        { u8"\u67F1\u5B50",     0, 0, false, false, false, false, 0.32f, 0.32f, 0.18f, 0.85f, 0.18f, 0.85f, 0x01E8 },
+        { u8"\u6C7D\u8F66",     1, 0, false, false, false, false, 0.92f, 2.30f, 0.85f, 1.05f, 2.00f, 2.65f, 0x00C0 }
+    };
+
+    void snapObsToWallIfNeeded(int idx, bool forceWallMount, bool allowWallSnap)
+    {
+        if (idx < 0 || idx >= params_.obsCount || polyPts_.size() < 3) return;
+        float ox = params_.obsX[idx], oz = params_.obsZ[idx];
+        float bestD = 1e9f, bestTx = ox, bestTz = oz, bestNx = 0.0f, bestNz = 1.0f, bestAng = 0.0f;
+        const int n = static_cast<int>(polyPts_.size());
+        for (int i = 0; i < n; ++i) {
+            const int j = (i + 1) % n;
+            const float ax = polyPts_[static_cast<size_t>(i)].x * params_.width;
+            const float az = polyPts_[static_cast<size_t>(i)].y * params_.depth;
+            const float bx = polyPts_[static_cast<size_t>(j)].x * params_.width;
+            const float bz = polyPts_[static_cast<size_t>(j)].y * params_.depth;
+            const float ex = bx - ax, ez = bz - az;
+            const float l2 = ex * ex + ez * ez;
+            if (l2 < 1e-4f) continue;
+            const float t = juce::jlimit(0.0f, 1.0f, ((ox - ax) * ex + (oz - az) * ez) / l2);
+            const float px = ax + ex * t, pz = az + ez * t;
+            const float d = std::hypot(ox - px, oz - pz);
+            if (d < bestD) {
+                bestD = d;
+                bestTx = px; bestTz = pz;
+                const float el = std::sqrt(l2);
+                float nx = -(bz - az) / el, nz = (bx - ax) / el;
+                const float cx = params_.width * 0.5f, cz = params_.depth * 0.5f;
+                if ((cx - px) * nx + (cz - pz) * nz < 0.0f) { nx = -nx; nz = -nz; }
+                bestNx = nx; bestNz = nz;
+                bestAng = std::atan2(ez, ex);
+            }
+        }
+        if (forceWallMount || (allowWallSnap && bestD < 0.55f)) {
+            const float pad = params_.obsRz[idx] + 0.02f;
+            params_.obsX[idx] = bestTx + bestNx * pad;
+            params_.obsZ[idx] = bestTz + bestNz * pad;
+            params_.obsAngle[idx] = bestAng;
+        }
+    }
+
+    void separateSolidObstacle(int idx)
+    {
+        if (idx < 0 || idx >= params_.obsCount) return;
+        if ((params_.obsMat[idx] & 0x80) != 0) return;
+        const float r1 = juce::jmax(params_.obsRx[idx], params_.obsRz[idx]) * 0.72f;
+        for (int it = 0; it < 4; ++it) {
+            for (int j = 0; j < params_.obsCount; ++j) {
+                if (j == idx || (params_.obsMat[j] & 0x80) != 0) continue;
+                const float r2 = juce::jmax(params_.obsRx[j], params_.obsRz[j]) * 0.72f;
+                const float dx = params_.obsX[idx] - params_.obsX[j];
+                const float dz = params_.obsZ[idx] - params_.obsZ[j];
+                const float d = std::hypot(dx, dz);
+                const float minD = r1 + r2 + 0.06f;
+                if (d < minD) {
+                    const float nx = (d > 1e-4f) ? (dx / d) : 1.0f;
+                    const float nz = (d > 1e-4f) ? (dz / d) : 0.0f;
+                    params_.obsX[idx] += nx * (minD - d + 0.02f);
+                    params_.obsZ[idx] += nz * (minD - d + 0.02f);
+                }
+            }
+        }
+        params_.obsX[idx] = juce::jlimit(0.2f, params_.width - 0.2f, params_.obsX[idx]);
+        params_.obsZ[idx] = juce::jlimit(0.2f, params_.depth - 0.2f, params_.obsZ[idx]);
+    }
+
+    void addCatalogItem(int catIdx)
+    {
+        if (catIdx < 0 || catIdx >= kCatalogCount || params_.obsCount >= 12) return;
+        const auto& def = kItemCatalog[catIdx];
+        if ((def.sceneMask & (1u << juce::jlimit(0, 8, activePreset_))) == 0) return;
+        const float roomArea = juce::jmax(1.0f, params_.width * params_.depth);
+        float rx = juce::jlimit(def.minRx, def.maxRx, def.defRx);
+        float rz = juce::jlimit(def.minRz, def.maxRz, def.defRz);
+        const float itemArea = (def.shape == 0) ? (3.14159f * rx * rx) : (4.0f * rx * rz);
+        if (!def.isCeil && itemArea > roomArea * 0.30f) {
+            const float s = std::sqrt((roomArea * 0.28f) / juce::jmax(0.01f, itemArea));
+            rx = juce::jmax(def.minRx, rx * s);
+            rz = juce::jmax(def.minRz, rz * s);
+        }
+        const int idx = params_.obsCount++;
+        params_.obsShape[idx] = def.shape;
+        params_.obsMat[idx] = static_cast<uint8_t>((def.mat & 0x0F) | (def.hasClutter ? 0x40 : 0) | (def.isCeil ? 0x80 : 0));
+        params_.obsX[idx] = juce::jlimit(0.3f, params_.width - 0.3f, params_.width * 0.5f + (idx % 3 - 1) * 0.65f);
+        params_.obsZ[idx] = def.wallMount ? 0.35f : juce::jlimit(0.3f, params_.depth - 0.3f, params_.depth * 0.5f + ((idx / 3) % 3 - 1) * 0.65f);
+        params_.obsRx[idx] = rx;
+        params_.obsRz[idx] = rz;
+        params_.obsAngle[idx] = 0.0f;
+        obsCat_[idx] = catIdx;
+        if (def.wallMount || def.wallSnap) snapObsToWallIfNeeded(idx, def.wallMount, def.wallSnap);
+        separateSolidObstacle(idx);
+        selectedObs_ = idx;
+        syncState();
+    }
+
+    void deleteSelectedObstacle()
+    {
+        if (selectedObs_ < 0 || selectedObs_ >= params_.obsCount) return;
+        for (int i = selectedObs_; i < params_.obsCount - 1; ++i) {
+            params_.obsShape[i] = params_.obsShape[i + 1];
+            params_.obsMat[i] = params_.obsMat[i + 1];
+            params_.obsX[i] = params_.obsX[i + 1];
+            params_.obsZ[i] = params_.obsZ[i + 1];
+            params_.obsRx[i] = params_.obsRx[i + 1];
+            params_.obsRz[i] = params_.obsRz[i + 1];
+            params_.obsAngle[i] = params_.obsAngle[i + 1];
+            obsCat_[i] = obsCat_[i + 1];
+        }
+        --params_.obsCount;
+        selectedObs_ = (params_.obsCount > 0) ? juce::jmin(selectedObs_, params_.obsCount - 1) : -1;
+        syncState();
+    }
+
+    int findOpeningOnWall(int wallIdx) const
+    {
+        for (int i = 0; i < params_.openingCount; ++i)
+            if (params_.openingWall[i] == wallIdx) return i;
+        return -1;
+    }
+
+    void addOpeningOnSelectedWall(uint8_t type)
+    {
+        const int w = juce::jlimit(0, juce::jmax(0, static_cast<int>(polyPts_.size()) - 1), selectedWall_);
+        int idx = findOpeningOnWall(w);
+        if (idx < 0) {
+            if (params_.openingCount >= 8) return;
+            idx = params_.openingCount++;
+        }
+        params_.openingWall[idx] = static_cast<uint8_t>(w);
+        params_.openingType[idx] = type;
+        params_.openingCurtain[idx] = 0;
+        params_.openingT0[idx] = 0.30f;
+        params_.openingT1[idx] = (type == 0) ? 0.68f : 0.72f;
+        params_.openingOpen[idx] = (type == 2) ? 1.0f : 0.0f;
+        syncState();
+    }
+
+    void cycleSelectedOpeningCurtain()
+    {
+        const int idx = findOpeningOnWall(selectedWall_);
+        if (idx < 0) return;
+        params_.openingCurtain[idx] = static_cast<uint8_t>((params_.openingCurtain[idx] + 1) % 3);
+        syncState();
+    }
+
+    void stepSelectedOpeningRatio()
+    {
+        const int idx = findOpeningOnWall(selectedWall_);
+        if (idx < 0) return;
+        float r = params_.openingOpen[idx] + 0.25f;
+        if (r > 1.01f) r = 0.0f;
+        params_.openingOpen[idx] = r;
+        syncState();
+    }
+
+    void deleteOpeningOnSelectedWall()
+    {
+        const int idx = findOpeningOnWall(selectedWall_);
+        if (idx < 0) return;
+        for (int i = idx; i < params_.openingCount - 1; ++i) {
+            params_.openingWall[i] = params_.openingWall[i + 1];
+            params_.openingType[i] = params_.openingType[i + 1];
+            params_.openingCurtain[i] = params_.openingCurtain[i + 1];
+            params_.openingT0[i] = params_.openingT0[i + 1];
+            params_.openingT1[i] = params_.openingT1[i + 1];
+            params_.openingOpen[i] = params_.openingOpen[i + 1];
+        }
+        --params_.openingCount;
+        syncState();
     }
 
     static juce::String micName(int idx)
@@ -288,13 +626,16 @@ private:
 
     void applyPreset(int idx)
     {
-        static const Preset kPresets[6] = {
-            { "bath",   2.4f,  2.8f, 2.5f, 0, 0, 0, 0, 0.08f, 0.65f },
-            { "bed",    4.0f,  4.8f, 2.8f, 2, 3, 2, 0, 0.38f, 0.45f },
-            { "living", 6.0f,  8.2f, 3.0f, 2, 3, 2, 0, 0.32f, 0.50f },
-            { "hall",   2.2f, 18.0f, 2.9f, 1, 0, 2, 0, 0.05f, 0.62f },
-            { "stair",  3.2f,  5.2f, 9.5f, 1, 1, 1, 2, 0.12f, 0.72f },
-            { "fact",  18.0f, 24.0f, 9.0f, 1, 1, 1, 1, 0.06f, 0.78f }
+        static const Preset kPresets[9] = {
+            { "bath",    2.6f,  3.0f,  2.5f, 1, 1, 1, 0, 0.00f, 0.65f },
+            { "bed",     4.0f,  4.8f,  2.8f, 2, 3, 2, 0, 0.00f, 0.45f },
+            { "living",  6.0f,  8.2f,  3.0f, 2, 3, 2, 0, 0.00f, 0.50f },
+            { "hall",    2.4f, 16.0f,  2.9f, 2, 1, 2, 0, 0.00f, 0.62f },
+            { "stair",   3.4f,  5.4f,  9.2f, 0, 0, 0, 2, 0.00f, 0.72f },
+            { "lobby",  18.0f, 28.0f, 10.5f, 3, 1, 2, 1, 0.00f, 0.74f },
+            { "garage",  6.5f,  7.5f,  2.8f, 0, 0, 0, 0, 0.00f, 0.68f },
+            { "park",   26.0f, 36.0f,  3.0f, 0, 0, 0, 0, 0.00f, 0.76f },
+            { "fact",   18.0f, 24.0f,  9.0f, 0, 0, 0, 1, 0.00f, 0.78f }
         };
         const auto& pr = kPresets[juce::jlimit(0, 5, idx)];
         activePreset_ = idx;
@@ -309,9 +650,14 @@ private:
         params_.micY = std::min(1.5f, pr.h - 0.5f);
         params_.srcWidth = juce::jlimit(0.4f, 6.0f, pr.w * 0.42f);
         params_.wallMat = pr.wallMat;
+        for (int i = 0; i < 16; ++i) params_.wallMats[i] = static_cast<uint8_t>(pr.wallMat);
         params_.floorMat = pr.floorMat;
         params_.ceilMat = pr.ceilMat;
         params_.ceilShape = pr.ceilShape;
+        params_.openingCount = 0;
+        params_.obsCount = 0;
+        selectedObs_ = -1;
+        selectedWall_ = 0;
         params_.clutter = pr.clutter;
         params_.wet = pr.wet;
 
@@ -364,6 +710,29 @@ private:
         floorBtn_.setButtonText(juce::String::fromUTF8(u8"\u5730: ") + matName(params_.floorMat));
         ceilBtn_.setButtonText(juce::String::fromUTF8(u8"\u9876: ") + matName(params_.ceilMat));
         shapeBtn_.setButtonText(juce::String::fromUTF8(u8"\u5F62: ") + ceilName(params_.ceilShape));
+        qualityBtn_.setButtonText(params_.qualityMode == 1
+            ? juce::String::fromUTF8(u8"\u97F3\u8D28: \u6EE1\u8840 Ultra (16ch+\u6A21\u6001)")
+            : juce::String::fromUTF8(u8"\u97F3\u8D28: ECO \u7701\u7535 (<20%/\u8F68)"));
+        qualityBtn_.setColour(juce::TextButton::buttonColourId,
+            params_.qualityMode == 1 ? juce::Colour(0xff0284c7) : juce::Colour(0xff1e293b));
+        const int sw = juce::jlimit(0, juce::jmax(0, static_cast<int>(polyPts_.size()) - 1), selectedWall_);
+        selWallMatBtn_.setButtonText(juce::String::fromUTF8(u8"\u5899#") + juce::String(sw + 1) + ":" + matName(params_.wallMats[sw]));
+        const int opIdx = findOpeningOnWall(sw);
+        static const char* kCurtNames[3] = { u8"\u65E0", u8"\u534A", u8"\u5168" };
+        curtainBtn_.setButtonText(opIdx >= 0
+            ? (juce::String::fromUTF8(u8"\u5E18:") + juce::String::fromUTF8(kCurtNames[params_.openingCurtain[opIdx] % 3]))
+            : juce::String::fromUTF8(u8"\u5E18:-"));
+        openRatioBtn_.setButtonText(opIdx >= 0
+            ? (juce::String::fromUTF8(u8"\u5F00:") + juce::String(static_cast<int>(params_.openingOpen[opIdx] * 100.0f)) + "%")
+            : juce::String::fromUTF8(u8"\u5F00:-"));
+        curtainBtn_.setEnabled(opIdx >= 0);
+        openRatioBtn_.setEnabled(opIdx >= 0);
+        delOpeningBtn_.setEnabled(opIdx >= 0);
+        delObsBtn_.setEnabled(selectedObs_ >= 0 && selectedObs_ < params_.obsCount);
+        for (int i = 0; i < static_cast<int>(itemBtns_.size()); ++i) {
+            const bool ok = (kItemCatalog[i].sceneMask & (1u << juce::jlimit(0, 8, activePreset_))) != 0;
+            itemBtns_[static_cast<size_t>(i)]->setEnabled(ok && params_.obsCount < 12);
+        }
 
         const juce::Colour activeBg(0xff0284c7);
         const juce::Colour idleBg(0xff1e293b);
@@ -379,7 +748,7 @@ private:
         for (int i = 0; i < static_cast<int>(micBtns_.size()); ++i)
             micBtns_[static_cast<size_t>(i)]->setColour(juce::TextButton::buttonColourId, i == params_.micMode ? activeBg : idleBg);
 
-        if (onSendParams) onSendParams(params_);
+        if (!suppressSend_ && onSendParams) onSendParams(params_);
         if (canvas_) canvas_->repaint();
     }
 
@@ -407,15 +776,15 @@ private:
             const float iL = (p.sourceMode == 1) ? toIntensity(envL) : toIntensity(juce::jmax(envL, envR));
             const float iR = (p.sourceMode == 1) ? toIntensity(envR) : 0.0f;
 
-            if (iL > 0.0f && ((iL > prevIL_ * 1.25f + 0.08f) || coolL_ <= 0))
+            if (iL > 0.0f && ((iL > prevIL_ * 1.45f + 0.14f) || coolL_ <= 0))
             {
-                if (pulses_.size() < 28) pulses_.push_back({ 0.0f, iL, false, maxDist });
-                coolL_ = (iL > 0.65f) ? 3 : 5;
+                if (pulses_.size() < 7) pulses_.push_back({ 0.0f, iL, false, maxDist });
+                coolL_ = (iL > 0.65f) ? 9 : 13;
             }
-            if (iR > 0.0f && ((iR > prevIR_ * 1.25f + 0.08f) || coolR_ <= 0))
+            if (iR > 0.0f && ((iR > prevIR_ * 1.45f + 0.14f) || coolR_ <= 0))
             {
-                if (pulses_.size() < 28) pulses_.push_back({ 0.0f, iR, true, maxDist });
-                coolR_ = (iR > 0.65f) ? 3 : 5;
+                if (pulses_.size() < 7) pulses_.push_back({ 0.0f, iR, true, maxDist });
+                coolR_ = (iR > 0.65f) ? 9 : 13;
             }
             prevIL_ = iL;
             prevIR_ = iR;
@@ -448,6 +817,13 @@ private:
             for (float gx = 0.0f; gx < w; gx += step) g.drawVerticalLine(static_cast<int>(gx), 0.0f, h);
             for (float gy = 0.0f; gy < h; gy += step) g.drawHorizontalLine(static_cast<int>(gy), 0.0f, w);
 
+            insetRect_.setBounds(14.0f, h - 84.0f, 178.0f, 70.0f);
+            if (zViewMode_)
+            {
+                drawFullElevation(g, w, h);
+                drawMiniTopDown(g, insetRect_.getX(), insetRect_.getY(), insetRect_.getWidth(), insetRect_.getHeight());
+                return;
+            }
             computeTransform(w, h);
 
             // Room interior tint
@@ -481,7 +857,63 @@ private:
             // Room blueprint border
             g.setColour(juce::Colour(0xff38bdf8));
             if (owner_.polyPts_.size() >= 3) {
-                g.strokePath(roomPoly, juce::PathStrokeType(2.2f));
+                for (size_t i = 0; i < owner_.polyPts_.size(); ++i) {
+                    const size_t j = (i + 1) % owner_.polyPts_.size();
+                    const float ax = roomRect_.getX() + owner_.polyPts_[i].x * roomRect_.getWidth();
+                    const float az = roomRect_.getY() + owner_.polyPts_[i].y * roomRect_.getHeight();
+                    const float bx = roomRect_.getX() + owner_.polyPts_[j].x * roomRect_.getWidth();
+                    const float bz = roomRect_.getY() + owner_.polyPts_[j].y * roomRect_.getHeight();
+                    const bool isSel = (static_cast<int>(i) == owner_.selectedWall_);
+                    g.setColour(isSel ? juce::Colour(0xfffde047) : matColour(p.wallMats[i]));
+                    g.drawLine(ax, az, bx, bz, isSel ? 4.2f : 2.6f);
+                }
+                for (int oi = 0; oi < p.openingCount; ++oi) {
+                    const int wi = p.openingWall[oi];
+                    if (wi < 0 || wi >= static_cast<int>(owner_.polyPts_.size())) continue;
+                    const int wj = (wi + 1) % static_cast<int>(owner_.polyPts_.size());
+                    const float ax = roomRect_.getX() + owner_.polyPts_[static_cast<size_t>(wi)].x * roomRect_.getWidth();
+                    const float az = roomRect_.getY() + owner_.polyPts_[static_cast<size_t>(wi)].y * roomRect_.getHeight();
+                    const float bx = roomRect_.getX() + owner_.polyPts_[static_cast<size_t>(wj)].x * roomRect_.getWidth();
+                    const float bz = roomRect_.getY() + owner_.polyPts_[static_cast<size_t>(wj)].y * roomRect_.getHeight();
+                    const float x0 = ax + (bx - ax) * p.openingT0[oi], z0 = az + (bz - az) * p.openingT0[oi];
+                    const float x1 = ax + (bx - ax) * p.openingT1[oi], z1 = az + (bz - az) * p.openingT1[oi];
+                    const float el = std::hypot(bx - ax, bz - az);
+                    const float nx = (el > 1.0f) ? -(bz - az) / el : 0.0f;
+                    const float nz = (el > 1.0f) ? (bx - ax) / el : 1.0f;
+                    g.setColour(juce::Colour(0xff0b0f14));
+                    g.drawLine(x0, z0, x1, z1, 6.0f);
+                    if (p.openingType[oi] == 0 || p.openingType[oi] == 1) {
+                        const float openT = p.openingOpen[oi];
+                        const float mx = x0 + (x1 - x0) * (1.0f - openT), mz = z0 + (z1 - z0) * (1.0f - openT);
+                        g.setColour(p.openingType[oi] == 0 ? juce::Colour(0xff38bdf8) : juce::Colour(0xff2dd4bf));
+                        g.drawLine(x0 + nx * 2.0f, z0 + nz * 2.0f, mx + nx * 2.0f, mz + nz * 2.0f, 1.8f);
+                        g.drawLine(x0 - nx * 2.0f, z0 - nz * 2.0f, mx - nx * 2.0f, mz - nz * 2.0f, 1.8f);
+                    }
+                    if (p.openingCurtain[oi] > 0) {
+                        const float cFrac = (p.openingCurtain[oi] == 1) ? 0.5f : 1.0f;
+                        g.setColour(juce::Colour(0xffc084fc));
+                        g.drawLine(x0 + nx * 5.0f, z0 + nz * 5.0f,
+                                   x0 + (x1 - x0) * cFrac + nx * 5.0f, z0 + (z1 - z0) * cFrac + nz * 5.0f, 2.2f);
+                    }
+                }
+                for (int oi = 0; oi < p.obsCount; ++oi) {
+                    const bool isCeil = (p.obsMat[oi] & 0x80) != 0;
+                    const bool isSel = (oi == owner_.selectedObs_);
+                    const float cx = roomRect_.getX() + p.obsX[oi] * scale_;
+                    const float cz = roomRect_.getY() + p.obsZ[oi] * scale_;
+                    const float rw = p.obsRx[oi] * scale_ * 2.0f;
+                    const float rd = p.obsRz[oi] * scale_ * 2.0f;
+                    juce::Graphics::ScopedSaveState ss(g);
+                    g.addTransform(juce::AffineTransform::rotation(p.obsAngle[oi], cx, cz));
+                    const juce::Colour mc = matColour(p.obsMat[oi] & 0x0F);
+                    g.setColour(isCeil ? mc.withAlpha(0.18f) : mc.withAlpha(0.45f));
+                    if (p.obsShape[oi] == 0) g.fillEllipse(cx - rw * 0.5f, cz - rd * 0.5f, rw, rd);
+                    else g.fillRect(cx - rw * 0.5f, cz - rd * 0.5f, rw, rd);
+                    g.setColour(isSel ? juce::Colour(0xfffde047) : mc);
+                    if (p.obsShape[oi] == 0) g.drawEllipse(cx - rw * 0.5f, cz - rd * 0.5f, rw, rd, isSel ? 2.6f : 1.5f);
+                    else g.drawRect(cx - rw * 0.5f, cz - rd * 0.5f, rw, rd, isSel ? 2.6f : 1.5f);
+                }
+                g.setColour(juce::Colour(0xff38bdf8));
                 for (const auto& pt : owner_.polyPts_) {
                     const float px = roomRect_.getX() + pt.x * roomRect_.getWidth();
                     const float pz = roomRect_.getY() + pt.y * roomRect_.getHeight();
@@ -504,6 +936,9 @@ private:
             {
                 ems.push_back({ p.srcX, p.srcZ, "S", false });
             }
+
+            // Draw rays UNDERNEATH source/mic pins so S/L/R/M are always crystal clear on top
+            drawAnimatedRays(g, ems);
 
             for (const auto& em : ems)
             {
@@ -534,9 +969,6 @@ private:
                 g.drawText(em.tag, static_cast<int>(sx - 11), static_cast<int>(sz - 11), 22, 22, juce::Justification::centred);
             }
 
-            // Real-time animated ray dots with fading tails bouncing off polygon walls
-            drawAnimatedRays(g, ems);
-
             // Mic pickup pattern sectors (accurate per micMode) + rotation handle
             drawMicPattern(g, mx, mz, p.micYaw, p.micMode);
 
@@ -555,6 +987,26 @@ private:
                 g.setColour(juce::Colour(0xff0b0f14));
                 g.drawLine(rx - 3.5f, ry + 4.5f, rx + 4.5f, ry - 3.5f, 1.8f);
                 g.drawLine(rx + 0.5f, ry + 4.5f, rx + 4.5f, ry + 0.5f, 1.8f);
+                if (dragMode_ == 9 && dragEdge_ >= 0)
+                {
+                    const int nPoly = static_cast<int>(owner_.polyPts_.size());
+                    const int i0 = dragEdge_, i1 = (dragEdge_ + 1) % nPoly;
+                    const float ax = roomRect_.getX() + owner_.polyPts_[static_cast<size_t>(i0)].x * roomRect_.getWidth();
+                    const float az = roomRect_.getY() + owner_.polyPts_[static_cast<size_t>(i0)].y * roomRect_.getHeight();
+                    const float bx = roomRect_.getX() + owner_.polyPts_[static_cast<size_t>(i1)].x * roomRect_.getWidth();
+                    const float bz = roomRect_.getY() + owner_.polyPts_[static_cast<size_t>(i1)].y * roomRect_.getHeight();
+                    const float mx = 0.5f * (ax + bx), mz = 0.5f * (az + bz);
+                    const float lenM = std::hypot((owner_.polyPts_[static_cast<size_t>(i1)].x - owner_.polyPts_[static_cast<size_t>(i0)].x) * p.width,
+                                                  (owner_.polyPts_[static_cast<size_t>(i1)].y - owner_.polyPts_[static_cast<size_t>(i0)].y) * p.depth);
+                    const juce::String eTxt = (edgeDeltaM_ >= 0.0f ? "+" : "") + juce::String(edgeDeltaM_, 1) + "m | " + juce::String(lenM, 1) + "m";
+                    g.setColour(juce::Colour(0xe60f172a));
+                    g.fillRoundedRectangle(mx - 48.0f, mz - 24.0f, 96.0f, 20.0f, 4.0f);
+                    g.setColour(juce::Colour(0xff38bdf8));
+                    g.drawRoundedRectangle(mx - 48.0f, mz - 24.0f, 96.0f, 20.0f, 4.0f, 1.0f);
+                    g.setColour(juce::Colour(0xffe0f2fe));
+                    g.setFont(juce::Font(juce::FontOptions(10.5f).withStyle("Bold")));
+                    g.drawText(eTxt, static_cast<int>(mx - 48.0f), static_cast<int>(mz - 24.0f), 96, 20, juce::Justification::centred);
+                }
                 if (dragMode_ == 3)
                 {
                     const juce::String szTxt = juce::String(p.width, 1) + " x " + juce::String(p.depth, 1) + " m";
@@ -592,6 +1044,27 @@ private:
             const auto& p = owner_.params_;
             const float tx = e.position.x;
             const float ty = e.position.y;
+            if (insetRect_.contains(tx, ty))
+            {
+                zViewMode_ = !zViewMode_;
+                dragMode_ = 0;
+                repaint();
+                return;
+            }
+            if (zViewMode_)
+            {
+                const float iw = juce::jmax(40.0f, zRect_.getWidth());
+                const float ih = juce::jmax(40.0f, zRect_.getHeight());
+                const float sx = zRect_.getX() + juce::jlimit(0.05f, 0.95f, p.srcZ / p.depth) * iw;
+                const float sy = zRect_.getBottom() - juce::jlimit(0.05f, 0.92f, p.srcY / p.height) * ih;
+                const float mx = zRect_.getX() + juce::jlimit(0.05f, 0.95f, p.micZ / p.depth) * iw;
+                const float my = zRect_.getBottom() - juce::jlimit(0.05f, 0.92f, p.micY / p.height) * ih;
+                if (std::hypot(tx - sx, ty - sy) < 26.0f) { dragMode_ = 10; return; }
+                if (std::hypot(tx - mx, ty - my) < 26.0f) { dragMode_ = 11; return; }
+                if (std::fabs(ty - zRect_.getY()) < 20.0f && tx >= zRect_.getX() && tx <= zRect_.getRight()) { dragMode_ = 12; return; }
+                dragMode_ = 0;
+                return;
+            }
 
             // Hit test polygon vertices
             int hitVert = -1;
@@ -624,14 +1097,37 @@ private:
             const float dMicHandle = std::hypot(tx - mHx, ty - mHz);
             const float dCorner = std::hypot(tx - roomRect_.getRight(), ty - roomRect_.getBottom());
             float dSrcL = 1e9f, dSrcR = 1e9f;
+            float lxM = p.srcX, rxM = p.srcX;
+            float dSrcMid = 1e9f;
             if (p.sourceMode == 1)
             {
                 const float hw = p.srcWidth * 0.5f;
-                dSrcL = std::hypot(tx - wx(juce::jlimit(0.2f, p.width - 0.2f, p.srcX - hw)), ty - wz(p.srcZ));
-                dSrcR = std::hypot(tx - wx(juce::jlimit(0.2f, p.width - 0.2f, p.srcX + hw)), ty - wz(p.srcZ));
+                lxM = juce::jlimit(0.2f, p.width - 0.2f, p.srcX - hw);
+                rxM = juce::jlimit(0.2f, p.width - 0.2f, p.srcX + hw);
+                dSrcL = std::hypot(tx - wx(lxM), ty - wz(p.srcZ));
+                dSrcR = std::hypot(tx - wx(rxM), ty - wz(p.srcZ));
+                dSrcMid = std::hypot(tx - 0.5f * (wx(lxM) + wx(rxM)), ty - wz(p.srcZ));
             }
             const float dSrc = std::hypot(tx - wx(p.srcX), ty - wz(p.srcZ));
             const float dMic = std::hypot(tx - wx(p.micX), ty - wz(p.micZ));
+            // Wall edge hit check (Prison Architect-style push/pull)
+            int hitEdge = -1;
+            float bestEdgeD = 12.0f;
+            const int nPoly = static_cast<int>(owner_.polyPts_.size());
+            for (int i = 0; i < nPoly; ++i)
+            {
+                const int j = (i + 1) % nPoly;
+                const float ax = roomRect_.getX() + owner_.polyPts_[static_cast<size_t>(i)].x * roomRect_.getWidth();
+                const float az = roomRect_.getY() + owner_.polyPts_[static_cast<size_t>(i)].y * roomRect_.getHeight();
+                const float bx = roomRect_.getX() + owner_.polyPts_[static_cast<size_t>(j)].x * roomRect_.getWidth();
+                const float bz = roomRect_.getY() + owner_.polyPts_[static_cast<size_t>(j)].y * roomRect_.getHeight();
+                const float ex = bx - ax, ez = bz - az;
+                const float l2 = ex * ex + ez * ez;
+                const float t = (l2 > 1e-5f) ? juce::jlimit(0.0f, 1.0f, ((tx - ax) * ex + (ty - az) * ez) / l2) : 0.0f;
+                const float ed = std::hypot(tx - (ax + ex * t), ty - (az + ez * t));
+                if (ed < bestEdgeD) { bestEdgeD = ed; hitEdge = i; }
+            }
+
             if (dSrcHandle < 18.0f) dragMode_ = 5;
             else if (dMicHandle < 18.0f) dragMode_ = 6;
             else if (dCorner < 26.0f)
@@ -641,12 +1137,52 @@ private:
                 resizeStartY_ = e.position.y;
                 resizeStartW_ = p.width;
                 resizeStartD_ = p.depth;
-                resizeStartScale_ = juce::jmax(16.0f, scale_);
+                resizeStartScale_ = juce::jmax(8.0f, scale_);
+                resizeOriginX_ = roomRect_.getX();
+                resizeOriginY_ = roomRect_.getY();
+                resizeLocked_ = true;
             }
-            else if (p.sourceMode == 1 && (dSrcL < 24.0f || dSrcR < 24.0f)) dragMode_ = (dSrcL <= dSrcR) ? 7 : 8;
+            else if (p.sourceMode == 1 && dSrcMid < 18.0f) dragMode_ = 1;
+            else if (p.sourceMode == 1 && (dSrcL < 22.0f || dSrcR < 22.0f))
+            {
+                dragMode_ = (dSrcL <= dSrcR) ? 7 : 8;
+                stereoFixedX_ = (dragMode_ == 7) ? rxM : lxM;
+            }
             else if (dSrc < 26.0f) dragMode_ = 1;
             else if (dMic < 26.0f) dragMode_ = 2;
+            else if ([&]() {
+                for (int oi = p.obsCount - 1; oi >= 0; --oi) {
+                    const float ocx = roomRect_.getX() + p.obsX[oi] * scale_;
+                    const float ocz = roomRect_.getY() + p.obsZ[oi] * scale_;
+                    if (std::hypot(e.position.x - ocx, e.position.y - ocz) < juce::jmax(14.0f, juce::jmax(p.obsRx[oi], p.obsRz[oi]) * scale_)) {
+                        owner_.selectedObs_ = oi;
+                        dragMode_ = 13;
+                        owner_.syncState();
+                        return true;
+                    }
+                }
+                return false;
+            }()) {}
             else if (hitVert >= 0) { dragVertex_ = hitVert; dragMode_ = 4; }
+            else if (hitEdge >= 0)
+            {
+                owner_.selectedWall_ = hitEdge;
+                owner_.syncState();
+                dragMode_ = 9;
+                dragEdge_ = hitEdge;
+                edgeOrigPts_ = owner_.polyPts_;
+                edgeStartX_ = (tx - roomRect_.getX()) / scale_;
+                edgeStartZ_ = (ty - roomRect_.getY()) / scale_;
+                const int j = (hitEdge + 1) % nPoly;
+                const float ax = edgeOrigPts_[static_cast<size_t>(hitEdge)].x * p.width;
+                const float az = edgeOrigPts_[static_cast<size_t>(hitEdge)].y * p.depth;
+                const float bx = edgeOrigPts_[static_cast<size_t>(j)].x * p.width;
+                const float bz = edgeOrigPts_[static_cast<size_t>(j)].y * p.depth;
+                const float elen = std::max(1e-4f, std::hypot(bx - ax, bz - az));
+                edgeNx_ = -(bz - az) / elen;
+                edgeNz_ =  (bx - ax) / elen;
+                edgeDeltaM_ = 0.0f;
+            }
             else dragMode_ = 0;
         }
 
@@ -678,19 +1214,83 @@ private:
         void mouseDrag(const juce::MouseEvent& e) override
         {
             auto& p = owner_.params_;
+            if (dragMode_ == 10 && zRect_.getWidth() > 20.0f && zRect_.getHeight() > 20.0f)
+            {
+                p.srcZ = juce::jlimit(0.3f, p.depth - 0.3f, ((e.position.x - zRect_.getX()) / zRect_.getWidth()) * p.depth);
+                p.srcY = juce::jlimit(0.3f, p.height - 0.25f, ((zRect_.getBottom() - e.position.y) / zRect_.getHeight()) * p.height);
+                owner_.syncState();
+                return;
+            }
+            if (dragMode_ == 11 && zRect_.getWidth() > 20.0f && zRect_.getHeight() > 20.0f)
+            {
+                p.micZ = juce::jlimit(0.3f, p.depth - 0.3f, ((e.position.x - zRect_.getX()) / zRect_.getWidth()) * p.depth);
+                p.micY = juce::jlimit(0.3f, p.height - 0.25f, ((zRect_.getBottom() - e.position.y) / zRect_.getHeight()) * p.height);
+                owner_.syncState();
+                return;
+            }
+            if (dragMode_ == 12)
+            {
+                const float availH = juce::jmax(100.0f, static_cast<float>(getHeight()) - 180.0f);
+                const float frac = juce::jlimit(0.18f, 1.0f, (zRect_.getBottom() - e.position.y) / availH);
+                p.height = juce::jlimit(2.0f, 18.0f, frac * 12.0f);
+                p.srcY = juce::jlimit(0.3f, p.height - 0.25f, p.srcY);
+                p.micY = juce::jlimit(0.3f, p.height - 0.25f, p.micY);
+                owner_.syncState();
+                return;
+            }
             if (dragMode_ == 1)
             {
                 p.srcX = juce::jlimit(0.3f, p.width - 0.3f, (e.position.x - roomRect_.getX()) / scale_);
                 p.srcZ = juce::jlimit(0.3f, p.depth - 0.3f, (e.position.y - roomRect_.getY()) / scale_);
                 owner_.syncState();
             }
-            else if (dragMode_ == 7 || dragMode_ == 8)
+            else if (dragMode_ == 7)
             {
-                const float curX = (e.position.x - roomRect_.getX()) / scale_;
-                const float distFromMid = std::fabs(curX - p.srcX);
-                p.srcWidth = juce::jlimit(0.2f, juce::jmin(6.0f, p.width - 0.4f), distFromMid * 2.0f);
+                const float curX = juce::jlimit(0.2f, stereoFixedX_ - 0.2f, (e.position.x - roomRect_.getX()) / scale_);
+                p.srcX = 0.5f * (curX + stereoFixedX_);
+                p.srcWidth = juce::jlimit(0.2f, juce::jmin(6.0f, p.width - 0.4f), stereoFixedX_ - curX);
                 p.srcZ = juce::jlimit(0.3f, p.depth - 0.3f, (e.position.y - roomRect_.getY()) / scale_);
                 owner_.widthSlider_.setValue(p.srcWidth, juce::dontSendNotification);
+                owner_.syncState();
+            }
+            else if (dragMode_ == 8)
+            {
+                const float curX = juce::jlimit(stereoFixedX_ + 0.2f, p.width - 0.2f, (e.position.x - roomRect_.getX()) / scale_);
+                p.srcX = 0.5f * (stereoFixedX_ + curX);
+                p.srcWidth = juce::jlimit(0.2f, juce::jmin(6.0f, p.width - 0.4f), curX - stereoFixedX_);
+                p.srcZ = juce::jlimit(0.3f, p.depth - 0.3f, (e.position.y - roomRect_.getY()) / scale_);
+                owner_.widthSlider_.setValue(p.srcWidth, juce::dontSendNotification);
+                owner_.syncState();
+            }
+            else if (dragMode_ == 13 && owner_.selectedObs_ >= 0 && owner_.selectedObs_ < p.obsCount)
+            {
+                const int oi = owner_.selectedObs_;
+                p.obsX[oi] = juce::jlimit(0.2f, p.width - 0.2f, (e.position.x - roomRect_.getX()) / scale_);
+                p.obsZ[oi] = juce::jlimit(0.2f, p.depth - 0.2f, (e.position.y - roomRect_.getY()) / scale_);
+                const int ci = owner_.obsCat_[oi];
+                if (ci >= 0 && ci < kCatalogCount) {
+                    const auto& def = kItemCatalog[ci];
+                    if (def.wallMount || def.wallSnap) owner_.snapObsToWallIfNeeded(oi, def.wallMount, def.wallSnap);
+                }
+                owner_.separateSolidObstacle(oi);
+                owner_.syncState();
+            }
+            else if (dragMode_ == 9 && dragEdge_ >= 0 && !edgeOrigPts_.empty())
+            {
+                const float curX = (e.position.x - roomRect_.getX()) / scale_;
+                const float curZ = (e.position.y - roomRect_.getY()) / scale_;
+                const float rawDelta = (curX - edgeStartX_) * edgeNx_ + (curZ - edgeStartZ_) * edgeNz_;
+                edgeDeltaM_ = std::round(rawDelta * 10.0f) * 0.1f; // 0.1m magnetic snap
+                const int nPoly = static_cast<int>(owner_.polyPts_.size());
+                const int i0 = dragEdge_;
+                const int i1 = (dragEdge_ + 1) % nPoly;
+                const float offX = edgeNx_ * edgeDeltaM_ / std::max(0.5f, p.width);
+                const float offZ = edgeNz_ * edgeDeltaM_ / std::max(0.5f, p.depth);
+                owner_.polyPts_[static_cast<size_t>(i0)].x = juce::jlimit(-0.45f, 1.45f, edgeOrigPts_[static_cast<size_t>(i0)].x + offX);
+                owner_.polyPts_[static_cast<size_t>(i0)].y = juce::jlimit(-0.45f, 1.45f, edgeOrigPts_[static_cast<size_t>(i0)].y + offZ);
+                owner_.polyPts_[static_cast<size_t>(i1)].x = juce::jlimit(-0.45f, 1.45f, edgeOrigPts_[static_cast<size_t>(i1)].x + offX);
+                owner_.polyPts_[static_cast<size_t>(i1)].y = juce::jlimit(-0.45f, 1.45f, edgeOrigPts_[static_cast<size_t>(i1)].y + offZ);
+                invalidateClutter();
                 owner_.syncState();
             }
             else if (dragMode_ == 2)
@@ -706,8 +1306,8 @@ private:
                 const float oldD = juce::jmax(0.5f, p.depth);
                 const float dxM = (e.position.x - resizeStartX_) / resizeStartScale_;
                 const float dyM = (e.position.y - resizeStartY_) / resizeStartScale_;
-                const float nw = juce::jlimit(2.0f, 30.0f, resizeStartW_ + dxM);
-                const float nd = juce::jlimit(2.0f, 30.0f, resizeStartD_ + dyM);
+                const float nw = juce::jlimit(2.0f, 80.0f, resizeStartW_ + dxM);
+                const float nd = juce::jlimit(2.0f, 80.0f, resizeStartD_ + dyM);
                 const float rx = nw / oldW, rz = nd / oldD;
                 p.width = nw;
                 p.depth = nd;
@@ -737,7 +1337,7 @@ private:
             }
         }
 
-        void mouseUp(const juce::MouseEvent&) override { dragMode_ = 0; dragVertex_ = -1; repaint(); }
+        void mouseUp(const juce::MouseEvent&) override { dragMode_ = 0; dragVertex_ = -1; dragEdge_ = -1; resizeLocked_ = false; repaint(); }
 
     private:
         struct ClutterItem { float x, z, rM; };
@@ -925,7 +1525,7 @@ private:
                 const auto& em = ems[static_cast<size_t>(emIdx)];
 
                 const float inten = pl.intensity; // 0.08..1.0 from real audio volume
-                const int numRays = (inten > 0.65f) ? 12 : ((inten > 0.35f) ? 8 : 5);
+                const int numRays = (inten > 0.65f) ? 6 : ((inten > 0.35f) ? 4 : 3);
                 const float tailLen = baseTail * (0.55f + 0.65f * inten);
                 const float sHead = pl.dist;
                 const float sTail = sHead - tailLen;
@@ -935,7 +1535,9 @@ private:
                 const juce::Colour deepDir = em.isR ? juce::Colour(0xffe11d48) : juce::Colour(0xffd97706);
                 const juce::Colour dirCol = paleDir.interpolatedWith(deepDir, inten);
                 const juce::Colour refCol = juce::Colour(0xffbae6fd).interpolatedWith(juce::Colour(0xff0284c7), inten);
-                const float alphaGain = 0.30f + 0.70f * inten;
+                const float distFade = std::pow(juce::jlimit(0.0f, 1.0f, 1.0f - (sHead / pl.maxDist)), 1.65f);
+                const float alphaGain = (0.18f + 0.34f * inten) * distFade;
+                if (alphaGain < 0.02f) continue;
 
                 for (int r = 0; r < numRays; ++r)
                 {
@@ -1010,7 +1612,7 @@ private:
                         {
                             const float k = (sHead - d1) / (tailLen * 0.45f);
                             const float rad = (2.5f + 2.0f * inten) + k * (7.0f + 7.0f * inten);
-                            g.setColour(refCol.withAlpha((1.0f - k) * 0.72f * alphaGain));
+                            g.setColour(refCol.withAlpha((1.0f - k) * 0.50f * alphaGain));
                             g.drawEllipse(wx(nx) - rad, wz(nz) - rad, rad * 2.0f, rad * 2.0f, 1.0f + 0.9f * inten);
                         }
 
@@ -1027,11 +1629,11 @@ private:
                                 const float fa = (sa - d0) / bestT;
                                 const float fb = (sb - d0) / bestT;
                                 const float life = juce::jlimit(0.0f, 1.0f, (sb - sTail) / tailLen);
-                                const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.78f : 0.50f);
-                                g.setColour(baseCol.withAlpha(life * life * bounceAtt * 0.90f * alphaGain));
+                                const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.52f : 0.24f);
+                                g.setColour(baseCol.withAlpha(life * life * bounceAtt * 0.85f * alphaGain));
                                 g.drawLine(wx(ox + (nx - ox) * fa), wz(oz + (nz - oz) * fa),
                                            wx(ox + (nx - ox) * fb), wz(oz + (nz - oz) * fb),
-                                           (0.8f + 0.9f * inten) + life * (1.2f + 1.4f * inten));
+                                           (0.6f + 0.5f * inten) * (0.5f + 0.5f * distFade) + life * (0.7f + 0.6f * inten));
                             }
                         }
 
@@ -1041,9 +1643,10 @@ private:
                             const float hx = wx(ox + (nx - ox) * fh);
                             const float hz = wz(oz + (nz - oz) * fh);
                             const juce::Colour headCol = (bounce == 0) ? dirCol : refCol;
-                            const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.84f : 0.56f);
-                            const float haloR = 4.0f + 5.5f * inten;
-                            const float coreR = 1.6f + 2.0f * inten;
+                            const float bounceAtt = (bounce == 0) ? 1.0f : (bounce == 1 ? 0.56f : 0.28f);
+                            const float szScale = (0.55f + 0.45f * distFade) * (0.65f + 0.35f * bounceAtt);
+                            const float haloR = (3.2f + 3.2f * inten) * szScale;
+                            const float coreR = (1.3f + 1.2f * inten) * szScale;
                             g.setColour(headCol.withAlpha(0.42f * bounceAtt * alphaGain));
                             g.fillEllipse(hx - haloR, hz - haloR, haloR * 2.0f, haloR * 2.0f);
                             g.setColour(headCol.interpolatedWith(juce::Colours::white, 0.35f + 0.35f * (1.0f - inten)).withAlpha(0.95f * bounceAtt * alphaGain));
@@ -1075,6 +1678,12 @@ private:
         void computeTransform(float w, float h)
         {
             const auto& p = owner_.params_;
+            if (resizeLocked_)
+            {
+                scale_ = resizeStartScale_;
+                roomRect_.setBounds(resizeOriginX_, resizeOriginY_, p.width * scale_, p.depth * scale_);
+                return;
+            }
             const float padL = w * 0.14f, padR = w * 0.14f, padT = 74.0f, padB = 112.0f;
             const float availW = juce::jmax(80.0f, w - padL - padR);
             const float availH = juce::jmax(80.0f, h - padT - padB);
@@ -1096,6 +1705,104 @@ private:
             if (iz < 0.0f && dz > 0.001f) { hx = juce::jlimit(0.0f, p.width, ix + dx * (-iz / dz)); hz = 0.0f; return true; }
             if (iz > p.depth && dz < -0.001f) { hx = juce::jlimit(0.0f, p.width, ix + dx * ((p.depth - iz) / dz)); hz = p.depth; return true; }
             return false;
+        }
+
+        void drawFullElevation(juce::Graphics& g, float w, float h)
+        {
+            const auto& p = owner_.params_;
+            g.setColour(juce::Colour(0xff0b0f14));
+            g.fillAll();
+            const float padL = w * 0.12f, padR = w * 0.12f, padT = 74.0f, padB = 110.0f;
+            const float availW = juce::jmax(120.0f, w - padL - padR);
+            const float availH = juce::jmax(100.0f, h - padT - padB);
+            const float sc = juce::jmin(availW / p.depth, availH / juce::jmax(3.5f, p.height * 1.15f));
+            const float rw = p.depth * sc;
+            const float rh = p.height * sc;
+            zRect_.setBounds(padL + (availW - rw) * 0.5f, padT + (availH - rh) * 0.55f, rw, rh);
+
+            g.setColour(juce::Colour(0x1694a3b8));
+            const float step = juce::jmax(18.0f, sc);
+            for (float gx = std::fmod(zRect_.getX(), step); gx < w; gx += step)
+                g.drawVerticalLine(static_cast<int>(gx), 0.0f, h);
+            for (float gy = std::fmod(zRect_.getY(), step); gy < h; gy += step)
+                g.drawHorizontalLine(static_cast<int>(gy), 0.0f, w);
+
+            const float lx = zRect_.getX(), rx = zRect_.getRight();
+            const float by = zRect_.getBottom(), ty = zRect_.getY();
+            const float peakY = ty - juce::jmin(26.0f, rh * 0.16f);
+            juce::Path path;
+            path.startNewSubPath(lx, by);
+            path.lineTo(lx, ty);
+            if (p.ceilShape == 1) { path.lineTo(0.5f * (lx + rx), peakY); path.lineTo(rx, ty); }
+            else if (p.ceilShape == 2) { path.quadraticTo(0.5f * (lx + rx), peakY - 10.0f, rx, ty); }
+            else { path.lineTo(rx, ty); }
+            path.lineTo(rx, by);
+            path.closeSubPath();
+            g.setColour(juce::Colour(0x660f172a));
+            g.fillPath(path);
+            g.setColour(juce::Colour(0xff38bdf8));
+            g.strokePath(path, juce::PathStrokeType(2.2f));
+
+            const float sx = lx + juce::jlimit(0.05f, 0.95f, p.srcZ / p.depth) * rw;
+            const float sy = by - juce::jlimit(0.05f, 0.92f, p.srcY / p.height) * rh;
+            const float mx = lx + juce::jlimit(0.05f, 0.95f, p.micZ / p.depth) * rw;
+            const float my = by - juce::jlimit(0.05f, 0.92f, p.micY / p.height) * rh;
+
+            const float fyHitX = sx + (mx - sx) * (p.srcY / juce::jmax(0.1f, p.srcY + p.micY));
+            g.setColour(juce::Colour(0x55f59e0b));
+            g.drawLine(sx, sy, fyHitX, by, 1.6f);
+            g.setColour(juce::Colour(0x3838bdf8));
+            g.drawLine(fyHitX, by, mx, my, 1.4f);
+
+            const float cY = (p.ceilShape == 0) ? ty : (0.5f * (ty + peakY));
+            const float cyHitX = sx + (mx - sx) * ((p.height - p.srcY) / juce::jmax(0.1f, (p.height - p.srcY) + (p.height - p.micY)));
+            g.setColour(juce::Colour(0x55f59e0b));
+            g.drawLine(sx, sy, cyHitX, cY, 1.6f);
+            g.setColour(juce::Colour(0x3838bdf8));
+            g.drawLine(cyHitX, cY, mx, my, 1.4f);
+
+            g.setColour(juce::Colour(0x80e2e8f0));
+            g.drawLine(sx, sy, mx, my, 1.3f);
+
+            g.setColour(juce::Colour(0xfff59e0b));
+            g.fillEllipse(sx - 10.0f, sy - 10.0f, 20.0f, 20.0f);
+            g.setColour(juce::Colour(0xff10b981));
+            g.fillEllipse(mx - 10.0f, my - 10.0f, 20.0f, 20.0f);
+            g.setColour(juce::Colour(0xff0b0f14));
+            g.setFont(juce::Font(juce::FontOptions(10.5f).withStyle("Bold")));
+            g.drawText("S", static_cast<int>(sx - 10), static_cast<int>(sy - 10), 20, 20, juce::Justification::centred);
+            g.drawText("M", static_cast<int>(mx - 10), static_cast<int>(my - 10), 20, 20, juce::Justification::centred);
+
+            g.setColour(juce::Colour(0xff38bdf8));
+            g.setFont(juce::Font(juce::FontOptions(13.0f).withStyle("Bold")));
+            g.drawText(juce::String::fromUTF8(u8"Z \u7EB5\u5411\u5256\u9762  ") + juce::String(p.depth, 1) + "m x " + juce::String(p.height, 1) + "m (" + ceilName(p.ceilShape) + u8" \u00B7 \u62D6 S/M \u8C03\u9AD8\u5EA6\u4E0E\u524D\u540E)",
+                       14, 10, static_cast<int>(w - 28), 20, juce::Justification::centredLeft);
+            g.setColour(juce::Colour(0xff94a3b8));
+            g.setFont(juce::Font(juce::FontOptions(11.0f)));
+            g.drawText("S Y=" + juce::String(p.srcY, 1) + "m  |  M Y=" + juce::String(p.micY, 1) + u8"m  |  \u70B9\u5DE6\u4E0B\u89D2\u56DE\u4FEF\u89C6\u56FE",
+                       14, 30, static_cast<int>(w - 28), 18, juce::Justification::centredLeft);
+        }
+
+        void drawMiniTopDown(juce::Graphics& g, float x, float y, float pw, float ph) const
+        {
+            const auto& p = owner_.params_;
+            g.setColour(juce::Colour(0xdd0f172a));
+            g.fillRect(x, y, pw, ph);
+            g.setColour(juce::Colour(0xff38bdf8));
+            g.drawRect(x, y, pw, ph, 1.2f);
+            const float pad = 10.0f;
+            const float sc = juce::jmin((pw - pad * 2.0f) / p.width, (ph - 26.0f) / p.depth);
+            const float rw = p.width * sc, rd = p.depth * sc;
+            const float ox = x + (pw - rw) * 0.5f, oy = y + 8.0f + ((ph - 26.0f) - rd) * 0.5f;
+            g.setColour(juce::Colour(0xff38bdf8));
+            g.drawRect(ox, oy, rw, rd, 1.2f);
+            g.setColour(juce::Colour(0xfff59e0b));
+            g.fillEllipse(ox + (p.srcX / p.width) * rw - 3.0f, oy + (p.srcZ / p.depth) * rd - 3.0f, 6.0f, 6.0f);
+            g.setColour(juce::Colour(0xff10b981));
+            g.fillEllipse(ox + (p.micX / p.width) * rw - 3.0f, oy + (p.micZ / p.depth) * rd - 3.0f, 6.0f, 6.0f);
+            g.setColour(juce::Colour(0xffcbd5e1));
+            g.setFont(juce::Font(juce::FontOptions(9.5f)));
+            g.drawText(juce::String::fromUTF8(u8"\u4FEF\u89C6\u56FE (\u70B9\u51FB\u5207\u56DE)"), static_cast<int>(x + 6), static_cast<int>(y + ph - 16), static_cast<int>(pw - 12), 14, juce::Justification::centredLeft);
         }
 
         void drawCrossSection(juce::Graphics& g, float x, float y, float pw, float ph) const
@@ -1139,6 +1846,16 @@ private:
         float resizeStartX_ = 0.0f, resizeStartY_ = 0.0f;
         float resizeStartW_ = 5.5f, resizeStartD_ = 7.0f;
         float resizeStartScale_ = 32.0f;
+        float resizeOriginX_ = 0.0f, resizeOriginY_ = 0.0f;
+        bool  resizeLocked_ = false;
+        float stereoFixedX_ = 2.75f;
+        int   dragEdge_ = -1;
+        float edgeStartX_ = 0.0f, edgeStartZ_ = 0.0f;
+        float edgeNx_ = 0.0f, edgeNz_ = 1.0f, edgeDeltaM_ = 0.0f;
+        std::vector<juce::Point<float>> edgeOrigPts_;
+        bool zViewMode_ = false;
+        juce::Rectangle<float> insetRect_;
+        juce::Rectangle<float> zRect_;
         struct RayPulse { float dist; float intensity; bool isR; float maxDist; };
         std::vector<RayPulse> pulses_;
         float prevIL_ = 0.0f, prevIR_ = 0.0f;
@@ -1153,6 +1870,7 @@ private:
     SandboxUiParams params_{};
     std::vector<juce::Point<float>> polyPts_{ {0.f, 0.f}, {1.f, 0.f}, {1.f, 1.f}, {0.f, 1.f} };
     int activePreset_ = 2;
+    bool suppressSend_ = false;
 
     std::unique_ptr<BlueprintCanvas> canvas_;
     juce::Rectangle<int> sidePanelBounds_;
@@ -1167,4 +1885,11 @@ private:
     juce::TextButton wallBtn_, floorBtn_, ceilBtn_, shapeBtn_;
     juce::Label clutterLabel_, wetLabel_, hintLabel_;
     juce::Slider clutterSlider_, wetSlider_;
+    juce::TextButton qualityBtn_;
+    juce::TextButton selWallMatBtn_, addWinBtn_{u8"+\u7A97"}, addGlassDoorBtn_{u8"+\u73BB\u7483\u95E8"}, addDoorwayBtn_{u8"+\u95E8\u6D1E"};
+    juce::TextButton curtainBtn_, openRatioBtn_, delOpeningBtn_{u8"\u5220\u5F00\u53E3"}, delObsBtn_{u8"\u5220\u5BB6\u5177"};
+    std::vector<std::unique_ptr<juce::TextButton>> itemBtns_;
+    int selectedWall_ = 0;
+    int selectedObs_ = -1;
+    int obsCat_[12] = { 0 };
 };

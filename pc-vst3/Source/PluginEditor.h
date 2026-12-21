@@ -75,6 +75,7 @@ private:
 
     GfxCanvas gfxCanvas_{ *this };
     SandboxReverbPanel sandboxPanel_;
+    int64_t lastRemoteSandboxSeq_ = 0;
     bool forceReverbView_{ false };
     juce::Image gfxImage_;
     ysfx_config_u gfxConfig_;
