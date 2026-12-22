@@ -166,6 +166,11 @@ private:
 
     std::array<std::vector<double>, kMaxChannels> localDelayBuf_;
     std::array<std::vector<double>, 2> remoteShadowBuf_;
+    std::array<std::vector<double>, 2> offlineDelayBuf_;
+    int offlineDelayWritePos_ = 0;
+    bool offlineWasActive_ = false;
+    bool prevTransportPlaying_ = false;
+    int64_t lastTransportSample_ = -1;
     int warmupBlocksLeft_ = 0;
     int lateHoldStreak_ = 0;
     int missStreak_ = 0;

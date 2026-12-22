@@ -360,7 +360,8 @@ public:
     // Guarantees zero dropped blocks and 100% uncompressed 64-bit double processing on Android.
     bool processOfflineSync(uint32_t instanceId, uint32_t seqId, int numSamples, int numChannels,
                             bool isHeavy, const double* sampleData, size_t sampleBytes,
-                            std::vector<uint8_t>& outBytes, int timeoutMs = 800)
+                            std::vector<uint8_t>& outBytes, int timeoutMs = 800,
+                            uint16_t extraFlags = 0)
     {
         if (!connected_.load()) return false;
         const uint64_t key = (static_cast<uint64_t>(instanceId) << 32) | seqId;
@@ -370,7 +371,7 @@ public:
             offlineWaiters_[key] = waiter;
         }
 
-        enqueueAudio(instanceId, seqId, numSamples, numChannels, true, isHeavy, false, sampleData, sampleBytes);
+        enqueueAudio(instanceId, seqId, numSamples, numChannels, true, isHeavy, false, sampleData, sampleBytes, extraFlags);
 
         std::unique_lock<std::mutex> lk(waiter->mutex);
         const bool got = waiter->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {

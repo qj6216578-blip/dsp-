@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "DiagnosticLog.h"
@@ -129,6 +130,12 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
         if (static_cast<int>(localOutD_[static_cast<size_t>(ch)].size()) < samplesPerBlock)
             localOutD_[static_cast<size_t>(ch)].resize(static_cast<size_t>(samplesPerBlock), 0.0);
     }
+    for (int ch = 0; ch < 2; ++ch)
+        offlineDelayBuf_[static_cast<size_t>(ch)].assign(static_cast<size_t>(localDelayLen_ + 64), 0.0);
+    offlineDelayWritePos_ = 0;
+    offlineWasActive_ = false;
+    prevTransportPlaying_ = false;
+    lastTransportSample_ = -1;
     localDelayWritePos_ = 0;
     rxFifo_.reset();
     gfxFifo_.reset();
@@ -146,7 +153,28 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     scriptSyncedOnConn_.store(false);
 }
 
-void RemoteJSFXProcessor::releaseResources() {}
+void RemoteJSFXProcessor::releaseResources()
+{
+    for (int ch = 0; ch < kMaxChannels; ++ch)
+        std::fill(localDelayBuf_[static_cast<size_t>(ch)].begin(), localDelayBuf_[static_cast<size_t>(ch)].end(), 0.0);
+    for (int ch = 0; ch < 2; ++ch)
+    {
+        std::fill(remoteShadowBuf_[static_cast<size_t>(ch)].begin(), remoteShadowBuf_[static_cast<size_t>(ch)].end(), 0.0);
+        std::fill(offlineDelayBuf_[static_cast<size_t>(ch)].begin(), offlineDelayBuf_[static_cast<size_t>(ch)].end(), 0.0);
+    }
+    localDelayWritePos_ = 0;
+    offlineDelayWritePos_ = 0;
+    offlineWasActive_ = false;
+    prevTransportPlaying_ = false;
+    lastTransportSample_ = -1;
+    prevShouldSendAndroid_ = false;
+    rxPrimed_.store(false);
+    warmupBlocksLeft_ = 0;
+    lateHoldStreak_ = 0;
+    missStreak_ = 0;
+    reSyncCooldown_ = 0;
+    crossfadeMix_ = 0.0f;
+}
 
 void RemoteJSFXProcessor::reloadLocalFx()
 {
@@ -699,9 +727,68 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         }
     }
 
+    // --- Transport stop / seek detection (online only) ---
+    bool isTransportPlaying = true;
+    bool transportResetNeeded = false;
+    if (!isOffline)
+    {
+        offlineWasActive_ = false;
+        if (auto* ph = getPlayHead())
+        {
+            if (auto pos = ph->getPosition())
+            {
+                isTransportPlaying = pos->getIsPlaying();
+                const auto curPosSample = pos->getTimeInSamples();
+                if (prevTransportPlaying_ && !isTransportPlaying)
+                    transportResetNeeded = true;
+                if (curPosSample.hasValue())
+                {
+                    const int64_t sPos = *curPosSample;
+                    if (lastTransportSample_ >= 0 && isTransportPlaying)
+                    {
+                        const int64_t delta = sPos - lastTransportSample_;
+                        if (delta < 0 || delta > static_cast<int64_t>(numSamples) * 3)
+                            transportResetNeeded = true;
+                    }
+                    lastTransportSample_ = sPos;
+                }
+                prevTransportPlaying_ = isTransportPlaying;
+            }
+        }
+        if (transportResetNeeded)
+        {
+            const int ready = rxFifo_.getNumReady();
+            if (ready > 0)
+            {
+                int rStart1, rSize1, rStart2, rSize2;
+                rxFifo_.prepareToRead(ready, rStart1, rSize1, rStart2, rSize2);
+                rxFifo_.finishedRead(rSize1 + rSize2);
+            }
+            for (int ch = 0; ch < kMaxChannels; ++ch)
+                std::fill(localDelayBuf_[static_cast<size_t>(ch)].begin(), localDelayBuf_[static_cast<size_t>(ch)].end(), 0.0);
+            for (int ch = 0; ch < 2; ++ch)
+                std::fill(remoteShadowBuf_[static_cast<size_t>(ch)].begin(), remoteShadowBuf_[static_cast<size_t>(ch)].end(), 0.0);
+            localDelayWritePos_ = 0;
+            crossfadeMix_ = 0.0f;
+            rxPrimed_.store(false);
+            warmupBlocksLeft_ = isTransportPlaying ? 3 : 0;
+            lateHoldStreak_ = 0;
+            missStreak_ = 0;
+            reSyncCooldown_ = 0;
+        }
+    }
+
     // --- OFFLINE RENDER: Synchronous uncompressed 64-bit double processing on Android ---
+    // Delayed by exact localDelayLen_ samples so host PDC aligns sample-accurately with backing tracks.
     if (isOffline && connReady)
     {
+        if (!offlineWasActive_)
+        {
+            for (int ch = 0; ch < 2; ++ch)
+                std::fill(offlineDelayBuf_[static_cast<size_t>(ch)].begin(), offlineDelayBuf_[static_cast<size_t>(ch)].end(), 0.0);
+            offlineDelayWritePos_ = 0;
+            offlineWasActive_ = true;
+        }
         const size_t cnt = static_cast<size_t>(numSamples * useCh);
         if (txPackD_.size() < cnt) txPackD_.resize(cnt);
         for (int i = 0; i < numSamples; ++i)
@@ -709,21 +796,31 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 txPackD_[static_cast<size_t>(i * useCh + ch)] = localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)];
 
         std::vector<uint8_t> syncOut;
-        if (mux.processOfflineSync(instanceId_, curSeq, numSamples, useCh, isHeavyTrack_.load(),
-                                   txPackD_.data(), cnt * sizeof(double), syncOut, 800))
+        if (mux.processOfflineSync(instanceId_, curSeq, numSamples, useCh,
+                                   isHeavyTrack_.load() || isReverbMode,
+                                   txPackD_.data(), cnt * sizeof(double), syncOut, 800,
+                                   isReverbMode ? remotejsfx::kFlagSandboxReverb : 0))
         {
             const auto* outD = reinterpret_cast<const double*>(syncOut.data());
             const size_t availSamples = syncOut.size() / (sizeof(double) * 2);
             const int copyN = juce::jmin(numSamples, static_cast<int>(availSamples));
-            for (int ch = 0; ch < numOut; ++ch)
+            const int dStride = juce::jmax(1, localDelayLen_) + 1;
+            for (int i = 0; i < numSamples; ++i)
             {
-                double* dst = buffer.getWritePointer(ch);
-                for (int i = 0; i < copyN; ++i)
+                const int readPos = (offlineDelayWritePos_ + 1) % dStride;
+                for (int ch = 0; ch < numOut; ++ch)
                 {
-                    double s = outD[static_cast<size_t>(i * 2 + ch)];
-                    dst[i] = std::isfinite(s) ? juce::jlimit(-2.0, 2.0, s) : 0.0;
+                    double inS = 0.0;
+                    if (i < copyN)
+                    {
+                        double s = outD[static_cast<size_t>(i * 2 + ch)];
+                        inS = std::isfinite(s) ? juce::jlimit(-2.0, 2.0, s) : 0.0;
+                    }
+                    auto& ring = offlineDelayBuf_[static_cast<size_t>(juce::jmin(ch, 1))];
+                    ring[static_cast<size_t>(offlineDelayWritePos_)] = inS;
+                    buffer.getWritePointer(ch)[i] = ring[static_cast<size_t>(readPos)];
                 }
-                for (int i = copyN; i < numSamples; ++i) dst[i] = 0.0;
+                offlineDelayWritePos_ = (offlineDelayWritePos_ + 1) % dStride;
             }
             useDoubleTransport_.store(true);
             activeRouteAndroid_.store(true);
@@ -871,7 +968,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
 
     // Same-timeline micro-hold (up to 2 blocks of gentle fade to absorb brief USB/adbd jitter)
     bool usingMicroHold = false;
-    if (!remoteReady && activeSend && reSyncCooldown_ == 0 && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < 2)
+    if (isTransportPlaying && !remoteReady && activeSend && reSyncCooldown_ == 0 && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < 2)
     {
         usingMicroHold = true;
         ++lateHoldStreak_;
@@ -903,7 +1000,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     const float startMix = crossfadeMix_;
     const float endMix = (std::abs(targetMix - startMix) > 0.001f) ? targetMix : startMix;
     const float step = (endMix - startMix) / static_cast<float>(juce::jmax(1, numSamples));
-    const int dLen = juce::jmax(1, localDelayLen_);
+    const int dStride = juce::jmax(1, localDelayLen_) + 1; // Exact dLen-sample delay
     const bool isCrossfading = (startMix != endMix);
 
     for (int i = 0; i < numSamples; ++i)
@@ -915,13 +1012,13 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             gLocal = std::cos(mix * kPiHalf);
             gRemote = std::sin(mix * kPiHalf);
         }
-        const int readPos = (localDelayWritePos_ + 1) % dLen;
+        const int readPos = (localDelayWritePos_ + 1) % dStride;
         for (int ch = 0; ch < numOut; ++ch)
         {
-            // localDelayBuf_ ONLY stores PC localOutD_ (never remoteSample -> zero double-delay!)
+            // localDelayBuf_ ONLY stores PC localOutD_ (or 0.0 when running on Android so stale slices never pop out)
             double localSample = localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(readPos)];
-            if (needLocal)
-                localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(localDelayWritePos_)] = localOutD_[static_cast<size_t>(ch)][static_cast<size_t>(i)];
+            localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(localDelayWritePos_)] =
+                needLocal ? localOutD_[static_cast<size_t>(ch)][static_cast<size_t>(i)] : 0.0;
 
             double remoteSample = localSample;
             if (remoteReady)
@@ -942,7 +1039,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             if (!std::isfinite(out)) out = 0.0;
             buffer.getWritePointer(ch)[i] = juce::jlimit(-2.0, 2.0, out);
         }
-        localDelayWritePos_ = (localDelayWritePos_ + 1) % dLen;
+        localDelayWritePos_ = (localDelayWritePos_ + 1) % dStride;
     }
     crossfadeMix_ = endMix;
 }
