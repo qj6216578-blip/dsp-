@@ -143,7 +143,8 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     prevShouldSendAndroid_ = false;
     blockCounter_ = 0;
 
-    setLatencySamples(localDelayLen_);
+    reportedLatencySamples_ = -1;
+    updateReportedLatency();
     masterMeter_.reset(sampleRate);
     meterL_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock)), 0.0f);
     meterR_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock)), 0.0f);
@@ -151,6 +152,43 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     pendingLocalReload_.store(true);
     pendingScriptSend_.store(true);
     scriptSyncedOnConn_.store(false);
+}
+
+void RemoteJSFXProcessor::updateReportedLatency()
+{
+    const bool zeroLat = meterOnlyMode_.load(std::memory_order_relaxed)
+                         && (scriptVersion_.load(std::memory_order_relaxed) == 0);
+    const int target = zeroLat ? 0 : juce::jmax(0, localDelayLen_);
+    if (target != reportedLatencySamples_)
+    {
+        reportedLatencySamples_ = target;
+        setLatencySamples(target);
+    }
+}
+
+void RemoteJSFXProcessor::setMeterOnlyMode(bool enabled)
+{
+    meterOnlyMode_.store(enabled, std::memory_order_relaxed);
+    updateReportedLatency();
+}
+
+void RemoteJSFXProcessor::updateTrackProperties(const TrackProperties& properties)
+{
+    if (!properties.name.has_value()) return;
+    const juce::String nm = properties.name->toLowerCase();
+    int role = 0; // Backing
+    if (nm.contains("vocal") || nm.contains("vox") || nm.contains("lead") || nm.contains("voice")
+        || nm.contains("sing") || nm.contains(juce::String::fromUTF8(u8"人声"))
+        || nm.contains(juce::String::fromUTF8(u8"主唱")) || nm.contains(juce::String::fromUTF8(u8"和声")))
+    {
+        role = 1; // Vocal
+    }
+    else if (nm.contains("master") || nm.contains("main") || nm.contains(juce::String::fromUTF8(u8"母带"))
+             || nm.contains(juce::String::fromUTF8(u8"总输出")))
+    {
+        role = 2; // Master
+    }
+    autoTrackRole_.store(role, std::memory_order_relaxed);
 }
 
 void RemoteJSFXProcessor::releaseResources()
@@ -679,8 +717,39 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     const bool connReady = mux.isConnected() && (scriptConfirmedOnPhone_.load() || isReverbMode);
 
 
-    // --- v6.4 Master Meter Only & 1-click Phone Speaker Monitor ---
-    const bool doMeter = meterOnlyMode_.load(std::memory_order_relaxed);
+    // Sync reverse phone-speaker monitor toggle from Android (no need to click SPK on PC!)
+    {
+        const uint32_t rMonSeq = mux.getRemoteMonitorSeq();
+        if (rMonSeq != lastRemoteMonSeq_)
+        {
+            lastRemoteMonSeq_ = rMonSeq;
+            phoneMonitorEnabled_.store(mux.isRemoteMonitorEnabled(), std::memory_order_relaxed);
+        }
+    }
+
+    // --- Master Meter & 1-click Phone Speaker Monitor ---
+    // If a dedicated Meter-only instance is active, it owns telemetry; otherwise Sandbox Reverb also feeds the phone meter.
+    const int64_t meterNowMs = juce::Time::currentTimeMillis();
+    // Ultra-lightweight power report to in-process Vocal/Backing loudness aggregator (<0.01% CPU, 0 bytes network)
+    if (!isOffline && numOut > 0 && numSamples > 0)
+    {
+        double sumSq = 0.0;
+        int cnt = 0;
+        const double* pL = buffer.getReadPointer(0);
+        const double* pR = buffer.getReadPointer(std::min(1, numOut - 1));
+        for (int i = 0; i < numSamples; i += 8)
+        {
+            const double m = 0.5 * (pL[i] + pR[i]);
+            sumSq += m * m;
+            ++cnt;
+        }
+        const float meanPwr = (cnt > 0) ? static_cast<float>(sumSq / cnt) : 0.0f;
+        const int rawRole = meterOnlyMode_.load(std::memory_order_relaxed) ? 2 : autoTrackRole_.load(std::memory_order_relaxed);
+        mux.reportTrackPower(instanceId_, static_cast<remotejsfx::MultiplexedTransport::TrackRole>(rawRole), meanPwr, meterNowMs);
+    }
+    const bool meterOnlyFlag = meterOnlyMode_.load(std::memory_order_relaxed);
+    if (meterOnlyFlag && !isNonRealtime()) mux.markMeterOnlyActive(meterNowMs);
+    const bool doMeter = meterOnlyFlag || (isReverbMode && !mux.isAnyMeterOnlyActive(meterNowMs));
     const bool doMon   = phoneMonitorEnabled_.load(std::memory_order_relaxed);
     if ((doMeter || doMon) && mux.isConnected() && !isNonRealtime())
     {
@@ -710,6 +779,12 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 remotejsfx::MeterFramePayload mf{};
                 if (masterMeter_.consumeFrame(mf))
                 {
+                    bool vValid = false, vActive = false;
+                    float vDelta = 0.0f;
+                    mux.computeVocalBlend(nowMs, vValid, vActive, vDelta);
+                    if (vValid) mf.flags |= 2u;
+                    mf.vocal_delta_db = vDelta;
+                    mf.vocal_active = vActive ? 1u : 0u;
                     lastMeterSendMs_ = nowMs;
                     mux.sendMeterFrame(mf);
                 }
@@ -720,8 +795,10 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             const int sr = static_cast<int>(currentSampleRate_.load());
             mux.sendMonitorAudio(numSamples, 2, sr > 0 ? sr : 48000, monitorInterleaved_.data());
         }
-        if (doMeter && scriptVersion_.load(std::memory_order_relaxed) == 0)
+        if (meterOnlyFlag && scriptVersion_.load(std::memory_order_relaxed) == 0)
         {
+            if (reportedLatencySamples_ != 0)
+                updateReportedLatency();
             activeRouteAndroid_.store(false);
             return;
         }
@@ -777,6 +854,10 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             reSyncCooldown_ = 0;
         }
     }
+
+    // Ensure reported PDC matches active processing mode (0 for meter-only pass-through, localDelayLen_ otherwise)
+    if (reportedLatencySamples_ != juce::jmax(0, localDelayLen_))
+        updateReportedLatency();
 
     // --- OFFLINE RENDER: Synchronous uncompressed 64-bit double processing on Android ---
     // Delayed by exact localDelayLen_ samples so host PDC aligns sample-accurately with backing tracks.

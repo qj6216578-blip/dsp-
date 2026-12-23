@@ -16,6 +16,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <cmath>
 #include <vector>
 
 #if !JUCE_WINDOWS
@@ -89,6 +90,55 @@ public:
     AudioCodecMode getAudioCodecMode() const
     {
         return static_cast<AudioCodecMode>(codecMode_.load(std::memory_order_relaxed));
+    }
+
+    bool isRemoteMonitorEnabled() const { return remoteMonitorEnabled_.load(std::memory_order_relaxed); }
+    uint32_t getRemoteMonitorSeq() const { return remoteMonitorSeq_.load(std::memory_order_acquire); }
+    void markMeterOnlyActive(int64_t nowMs) { lastMeterOnlyMs_.store(nowMs, std::memory_order_relaxed); }
+    bool isAnyMeterOnlyActive(int64_t nowMs) const { return (nowMs - lastMeterOnlyMs_.load(std::memory_order_relaxed)) < 500; }
+
+    enum class TrackRole { Backing = 0, Vocal = 1, Master = 2 };
+
+    void reportTrackPower(uint32_t instanceId, TrackRole role, float meanPower, int64_t nowMs)
+    {
+        std::lock_guard<std::mutex> lk(blendMutex_);
+        auto& e = blendTracks_[instanceId];
+        e.role = role;
+        e.meanPower = (meanPower > 0.0f && std::isfinite(meanPower)) ? meanPower : 0.0f;
+        e.lastMs = nowMs;
+    }
+
+    void computeVocalBlend(int64_t nowMs, bool& outValid, bool& outVocalActive, float& outDeltaDb)
+    {
+        outValid = false;
+        outVocalActive = false;
+        outDeltaDb = 0.0f;
+        double vocalPwr = 0.0, backingPwr = 0.0, masterPwr = 0.0;
+        int vocalCnt = 0, backingCnt = 0, masterCnt = 0;
+        {
+            std::lock_guard<std::mutex> lk(blendMutex_);
+            for (auto it = blendTracks_.begin(); it != blendTracks_.end(); )
+            {
+                if (nowMs - it->second.lastMs > 1200)
+                {
+                    it = blendTracks_.erase(it);
+                    continue;
+                }
+                if (it->second.role == TrackRole::Vocal)        { vocalPwr   += it->second.meanPower; ++vocalCnt; }
+                else if (it->second.role == TrackRole::Master)  { masterPwr  += it->second.meanPower; ++masterCnt; }
+                else                                            { backingPwr += it->second.meanPower; ++backingCnt; }
+                ++it;
+            }
+        }
+        if (vocalCnt <= 0) return;
+        double refBackPwr = backingPwr;
+        if (backingCnt <= 0 && masterCnt > 0)
+            refBackPwr = std::max(1e-12, masterPwr - vocalPwr);
+        const float vDb = static_cast<float>(10.0 * std::log10(std::max(1e-12, vocalPwr)));
+        const float bDb = static_cast<float>(10.0 * std::log10(std::max(1e-12, refBackPwr)));
+        outValid = true;
+        outVocalActive = (vDb > -42.0f);
+        outDeltaDb = vDb - bDb;
     }
 
     void sendMeterFrame(const MeterFramePayload& frame)
@@ -689,6 +739,11 @@ private:
             std::memcpy(&remoteSandboxParams_, rxBuf.data(), sizeof(SandboxParamsPayload));
             remoteSandboxSeq_.fetch_add(1, std::memory_order_release);
         }
+        else if (type == MsgType::MonitorCtrl && hdr.payload_len >= 1)
+        {
+            remoteMonitorEnabled_.store(rxBuf[0] != 0, std::memory_order_relaxed);
+            remoteMonitorSeq_.fetch_add(1, std::memory_order_release);
+        }
     }
 
     void readerLoopAoa(std::shared_ptr<MacUsbAoa> aoa)
@@ -1100,6 +1155,11 @@ private:
                 std::memcpy(&remoteSandboxParams_, rxBuf.data(), sizeof(SandboxParamsPayload));
                 remoteSandboxSeq_.fetch_add(1, std::memory_order_release);
             }
+            else if (type == MsgType::MonitorCtrl && hdr.payload_len >= 1)
+            {
+                remoteMonitorEnabled_.store(rxBuf[0] != 0, std::memory_order_relaxed);
+                remoteMonitorSeq_.fetch_add(1, std::memory_order_release);
+            }
         }
 
         // Wake any pending offline waiters immediately on disconnect
@@ -1321,6 +1381,12 @@ private:
     std::mutex remoteSandboxMutex_;
     SandboxParamsPayload remoteSandboxParams_{};
     std::atomic<int64_t> remoteSandboxSeq_{0};
+    std::atomic<bool> remoteMonitorEnabled_{ false };
+    std::atomic<uint32_t> remoteMonitorSeq_{ 0 };
+    std::atomic<int64_t> lastMeterOnlyMs_{ 0 };
+    struct BlendEntry { TrackRole role = TrackRole::Backing; float meanPower = 0.0f; int64_t lastMs = 0; };
+    std::mutex blendMutex_;
+    std::unordered_map<uint32_t, BlendEntry> blendTracks_;
     std::mutex offlineMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<OfflineWaiter>> offlineWaiters_;
 

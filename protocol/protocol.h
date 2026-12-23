@@ -47,7 +47,8 @@ enum class MsgType : uint16_t {
     AudioBatchRes = 0x89,
     MeterFrame    = 0x0A, // One-way Master Loudness / Spectrum / Phase telemetry (PC -> Android)
     MonitorAudio  = 0x0B, // One-way phone speaker monitor audio tee (PC -> Android)
-    SandboxParams = 0x0C  // Per-instance SandboxReverbEngine parameters (PC <-> Android)
+    SandboxParams = 0x0C, // Per-instance SandboxReverbEngine parameters (PC <-> Android)
+    MonitorCtrl   = 0x0D  // Reverse phone-speaker monitor toggle (Android -> PC, 1 byte)
 };
 
 #pragma pack(push, 1)
@@ -119,10 +120,12 @@ struct MeterFramePayload {
     float    phase_corr;       // -1.0 (anti-phase) .. +1.0 (in-phase)
     float    stereo_width;     // 0.0 (mono) .. 1.0 (wide)
     float    sample_rate;
-    uint32_t flags;            // bit 0: monitor_enabled
+    uint32_t flags;            // bit 0: monitor_enabled, bit 1: vocal_blend_valid
     float    spectrum_avg[kMeterSpectrumBands]; // 20Hz..20kHz log-spaced dBFS (-90..+6)
     float    spectrum_max[kMeterSpectrumBands]; // Peak hold / max L+R per band
     float    phase_bins[kMeterPhaseBins];       // Real sample-level polar histogram -90..+90 deg (dBFS)
+    float    vocal_delta_db;   // Auto-aggregated Vocal - Backing dB difference
+    uint32_t vocal_active;     // 1 when auto-detected vocal track(s) actively singing above gate
 };
 
 struct SandboxParamsPayload {

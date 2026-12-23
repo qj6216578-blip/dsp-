@@ -42,6 +42,7 @@ public:
 
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override;
+    void updateTrackProperties(const TrackProperties& properties) override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     bool supportsDoublePrecisionProcessing() const override { return true; }
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
@@ -77,7 +78,8 @@ public:
     juce::String getExportWarning() const;
     void clearExportWarning();
 
-    void setMeterOnlyMode(bool enabled) { meterOnlyMode_.store(enabled, std::memory_order_relaxed); }
+    void setMeterOnlyMode(bool enabled);
+    void updateReportedLatency();
     bool isMeterOnlyMode() const { return meterOnlyMode_.load(std::memory_order_relaxed); }
     uint32_t getInstanceId() const { return instanceId_; }
     float takeInputEnvL() { return inputEnvPeakL_.exchange(0.0f, std::memory_order_acq_rel); }
@@ -142,6 +144,8 @@ private:
     std::atomic<bool> inputSilent_{ false };
     std::atomic<bool> meterOnlyMode_{ false };
     std::atomic<bool> phoneMonitorEnabled_{ false };
+    uint32_t lastRemoteMonSeq_ = 0;
+    std::atomic<int> autoTrackRole_{ 0 }; // 0=Backing, 1=Vocal, 2=Master
     remotejsfx::MasterMeterAnalyzer masterMeter_;
     std::vector<float> meterL_, meterR_, monitorInterleaved_;
     int64_t lastMeterSendMs_ = 0;
@@ -177,6 +181,7 @@ private:
     int reSyncCooldown_ = 0;
     int localDelayWritePos_ = 0;
     int localDelayLen_ = 0;
+    int reportedLatencySamples_ = -1;
 
     std::mutex localFxMutex_;
     ysfx_config_u localConfig_;

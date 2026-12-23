@@ -16,7 +16,7 @@ namespace remotejsfx {
 class MasterMeterAnalyzer
 {
 public:
-    static constexpr int kFftOrder = 11; // 2048-point FFT
+    static constexpr int kFftOrder = 13; // 8192-point FFT (~5.86 Hz/bin at 48 kHz)
     static constexpr int kFftSize  = 1 << kFftOrder;
 
     // 0.1 LU resolution histogram from -70.0 to +10.0 LUFS (800 bins) for global BS.1770-4 / EBU Tech 3342 gating.
@@ -347,18 +347,32 @@ private:
             {
                 const float f0 = std::exp(logMin + logSpan * (static_cast<float>(b) / kMeterSpectrumBands));
                 const float f1 = std::exp(logMin + logSpan * (static_cast<float>(b + 1) / kMeterSpectrumBands));
-                int k0 = std::clamp(static_cast<int>(f0 * kFftSize / sampleRate_), 1, kFftSize / 2 - 1);
-                int k1 = std::clamp(static_cast<int>(f1 * kFftSize / sampleRate_), k0 + 1, kFftSize / 2);
-                // Total perceptual band energy sum with Hann ENBW correction (1.5):
-                // - Pure sine wave at 0 dBFS reads 0.0 dBFS (0.25 + 1.0 + 0.25 = 1.5 -> sqrt(1.5/1.5) = 1.0)
-                // - Broadband music sums all bins in each constant-Q band, matching Waves PAZ HF levels!
-                double pwrSum = 0.0;
-                for (int k = k0; k < k1; ++k)
+                const double fk0 = static_cast<double>(f0) * kFftSize / sampleRate_;
+                const double fk1 = static_cast<double>(f1) * kFftSize / sampleRate_;
+                const double fkMid = 0.5 * (fk0 + fk1);
+                float bandAmp = 0.0f;
+                if (fk1 - fk0 < 1.5)
                 {
-                    const double m = static_cast<double>(fftBuf_[static_cast<size_t>(k)] * scale);
-                    pwrSum += m * m;
+                    // Sub-bin linear interpolation for smooth, accurate low-end (16-125 Hz) curves
+                    const int i0 = std::clamp(static_cast<int>(std::floor(fkMid)), 1, kFftSize / 2 - 2);
+                    const double frac = std::clamp(fkMid - static_cast<double>(i0), 0.0, 1.0);
+                    const double m0 = static_cast<double>(fftBuf_[static_cast<size_t>(i0)] * scale);
+                    const double m1 = static_cast<double>(fftBuf_[static_cast<size_t>(i0 + 1)] * scale);
+                    bandAmp = static_cast<float>(m0 * (1.0 - frac) + m1 * frac);
                 }
-                const float bandAmp = static_cast<float>(std::sqrt(pwrSum / 1.5));
+                else
+                {
+                    int k0 = std::clamp(static_cast<int>(fk0), 1, kFftSize / 2 - 1);
+                    int k1 = std::clamp(static_cast<int>(fk1), k0 + 1, kFftSize / 2);
+                    // Total perceptual band energy sum with Hann ENBW correction (1.5)
+                    double pwrSum = 0.0;
+                    for (int k = k0; k < k1; ++k)
+                    {
+                        const double m = static_cast<double>(fftBuf_[static_cast<size_t>(k)] * scale);
+                        pwrSum += m * m;
+                    }
+                    bandAmp = static_cast<float>(std::sqrt(pwrSum / 1.5));
+                }
                 bands[static_cast<size_t>(b)] = ampToDb(bandAmp);
             }
         };

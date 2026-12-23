@@ -7,22 +7,19 @@ import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.SweepGradient
 import android.graphics.Typeface
-import android.view.GestureDetector
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.View
 import java.util.Locale
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.ln
-import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.pow
 import kotlin.math.sin
 
 data class MeterSnapshot(
@@ -39,801 +36,1273 @@ data class MeterSnapshot(
     val stereoWidth: Float = 0f,
     val spectrumAvg: FloatArray = FloatArray(64) { -90f },
     val spectrumMax: FloatArray = FloatArray(64) { -90f },
-    val phaseBins: FloatArray = FloatArray(64) { -90f }
+    val phaseBins: FloatArray = FloatArray(64) { -90f },
+    val vocalDeltaDb: Float = 0f,
+    val vocalState: Int = 0 // 0=none, 1=idle/gate, 2=active singing
 )
 
 /**
- * View 1: TC Clarity M-style Loudness Radar (GPU hardware-accelerated Canvas).
+ * Built-in offline annual commercial-release loudness benchmarks.
+ * Add a new entry each year (2027, 2028, ...) to track how top real-world releases evolve
+ * without requiring runtime internet access.
+ */
+data class DensityRange(
+    val mLo: Float, val mHi: Float,
+    val sLo: Float, val sHi: Float,
+    val iLo: Float, val iHi: Float,
+    val lraLo: Float, val lraHi: Float
+)
+
+data class YearlyLoudnessBenchmark(
+    val year: Int,
+    val label: String,
+    val sampleNote: String,
+    val tpCeilingDb: Float,
+    val sparse: DensityRange,
+    val balanced: DensityRange,
+    val dense: DensityRange
+)
+
+val YEARLY_LOUDNESS_BENCHMARKS: List<YearlyLoudnessBenchmark> = listOf(
+    YearlyLoudnessBenchmark(
+        year = 2026,
+        label = "2026",
+        sampleNote = "314,876 tracks median -9.5 LUFS; Pop median -10.1 LUFS; competitive masters -6/-3 LUFS",
+        tpCeilingDb = -1.0f,
+        sparse = DensityRange(
+            mLo = -14.5f, mHi = -5.5f,
+            sLo = -13.5f, sHi = -6.5f,
+            iLo = -13.0f, iHi = -6.5f,
+            lraLo = 4.0f, lraHi = 12.5f
+        ),
+        balanced = DensityRange(
+            mLo = -12.5f, mHi = -4.0f,
+            sLo = -11.5f, sHi = -5.5f,
+            iLo = -11.0f, iHi = -6.0f,
+            lraLo = 3.5f, lraHi = 9.5f
+        ),
+        dense = DensityRange(
+            mLo = -11.5f, mHi = -3.0f,
+            sLo = -10.5f, sHi = -5.0f,
+            iLo = -10.5f, iHi = -5.5f,
+            lraLo = 3.0f, lraHi = 8.5f
+        )
+    )
+    // Future annual updates: append YearlyLoudnessBenchmark(year = 2027, ...) here.
+)
+
+private fun buildSmoothPath(xs: FloatArray, ys: FloatArray, count: Int, outPath: Path, fillPath: Path? = null, baseBottom: Float = 0f) {
+    outPath.reset()
+    fillPath?.reset()
+    if (count <= 0) return
+    outPath.moveTo(xs[0], ys[0])
+    if (fillPath != null) {
+        fillPath.moveTo(xs[0], baseBottom)
+        fillPath.lineTo(xs[0], ys[0])
+    }
+    if (count == 1) {
+        if (fillPath != null) {
+            fillPath.lineTo(xs[0], baseBottom)
+            fillPath.close()
+        }
+        return
+    }
+    for (i in 0 until count - 1) {
+        val x0 = xs[max(0, i - 1)]
+        val y0 = ys[max(0, i - 1)]
+        val x1 = xs[i]
+        val y1 = ys[i]
+        val x2 = xs[i + 1]
+        val y2 = ys[i + 1]
+        val x3 = xs[min(count - 1, i + 2)]
+        val y3 = ys[min(count - 1, i + 2)]
+        val c1x = x1 + (x2 - x0) / 6f
+        val c1y = y1 + (y2 - y0) / 6f
+        val c2x = x2 - (x3 - x1) / 6f
+        val c2y = y2 - (y3 - y1) / 6f
+        outPath.cubicTo(c1x, c1y, c2x, c2y, x2, y2)
+        fillPath?.cubicTo(c1x, c1y, c2x, c2y, x2, y2)
+    }
+    if (fillPath != null) {
+        fillPath.lineTo(xs[count - 1], baseBottom)
+        fillPath.close()
+    }
+}
+
+
+private data class MeterPalette(
+    val isDark: Boolean,
+    val bgTop: Int,
+    val bgMid: Int,
+    val bgBot: Int,
+    val cardFill: Int,
+    val cardRimLight: Int,
+    val cardRimDark: Int,
+    val grid: Int,
+    val zeroLine: Int,
+    val textPrimary: Int,
+    val textMuted: Int,
+    val teal: Int,
+    val tealGlow: Int,
+    val emerald: Int,
+    val amber: Int,
+    val amberBand: Int,
+    val red: Int,
+    val blue: Int,
+    val blueGlow: Int,
+    val meterOff: Int,
+    val pillBg: Int,
+    val pillSelBg: Int
+)
+
+private fun meterPalette(isDark: Boolean): MeterPalette = if (isDark) {
+    MeterPalette(
+        isDark = true,
+        bgTop = Color.parseColor("#090D14"),
+        bgMid = Color.parseColor("#111926"),
+        bgBot = Color.parseColor("#0B1018"),
+        cardFill = Color.parseColor("#D4141C28"),
+        cardRimLight = Color.parseColor("#3894A3B8"),
+        cardRimDark = Color.parseColor("#9904070B"),
+        grid = Color.parseColor("#2A334155"),
+        zeroLine = Color.parseColor("#66475569"),
+        textPrimary = Color.parseColor("#F1F5F9"),
+        textMuted = Color.parseColor("#94A3B8"),
+        teal = Color.parseColor("#3CE6B8"),
+        tealGlow = Color.parseColor("#383CE6B8"),
+        emerald = Color.parseColor("#34D399"),
+        amber = Color.parseColor("#F59E0B"),
+        amberBand = Color.parseColor("#1EF59E0B"),
+        red = Color.parseColor("#F87171"),
+        blue = Color.parseColor("#38BDF8"),
+        blueGlow = Color.parseColor("#3838BDF8"),
+        meterOff = Color.parseColor("#202A3A"),
+        pillBg = Color.parseColor("#1A2332"),
+        pillSelBg = Color.parseColor("#14532D")
+    )
+} else {
+    // Locked-in muted slate-blue frosted glass daylight theme (zero harsh white glare)
+    MeterPalette(
+        isDark = false,
+        bgTop = Color.parseColor("#6E7F93"),
+        bgMid = Color.parseColor("#8394A6"),
+        bgBot = Color.parseColor("#768899"),
+        cardFill = Color.parseColor("#9EAAB8C8"),
+        cardRimLight = Color.parseColor("#88E2E8F0"),
+        cardRimDark = Color.parseColor("#381E293B"),
+        grid = Color.parseColor("#38334155"),
+        zeroLine = Color.parseColor("#88334155"),
+        textPrimary = Color.parseColor("#111827"),
+        textMuted = Color.parseColor("#334155"),
+        teal = Color.parseColor("#0F766E"),
+        tealGlow = Color.parseColor("#380F766E"),
+        emerald = Color.parseColor("#059669"),
+        amber = Color.parseColor("#D97706"),
+        amberBand = Color.parseColor("#28D97706"),
+        red = Color.parseColor("#DC2626"),
+        blue = Color.parseColor("#2563EB"),
+        blueGlow = Color.parseColor("#332563EB"),
+        meterOff = Color.parseColor("#55475569"),
+        pillBg = Color.parseColor("#6694A3B8"),
+        pillSelBg = Color.parseColor("#33059669")
+    )
+}
+
+private fun zeroLineOrGrid(pal: MeterPalette): Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = if (pal.isDark) Color.parseColor("#88CBD5E1") else Color.parseColor("#88111827")
+    strokeWidth = 1.4f
+    pathEffect = DashPathEffect(floatArrayOf(6f, 5f), 0f)
+}
+
+private fun drawAmbientBg(canvas: Canvas, w: Float, h: Float, pal: MeterPalette, p: Paint) {
+    p.shader = LinearGradient(0f, 0f, w, h, intArrayOf(pal.bgTop, pal.bgMid, pal.bgBot), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+    canvas.drawRect(0f, 0f, w, h, p)
+    p.shader = null
+}
+
+private fun drawFrostedCard(
+    canvas: Canvas,
+    rect: RectF,
+    radius: Float,
+    pal: MeterPalette,
+    fillP: Paint,
+    rimP: Paint,
+    overrideFill: Int? = null
+) {
+    // Subtle outer depth shadow
+    fillP.color = if (pal.isDark) Color.parseColor("#44000000") else Color.parseColor("#241E293B")
+    canvas.drawRoundRect(rect.left + 1.5f, rect.top + 3f, rect.right + 1.5f, rect.bottom + 3f, radius, radius, fillP)
+
+    // Translucent frosted glass body
+    fillP.color = overrideFill ?: pal.cardFill
+    canvas.drawRoundRect(rect, radius, radius, fillP)
+
+    // Subtle 3D top specular highlight + darker bottom rim
+    rimP.style = Paint.Style.STROKE
+    rimP.strokeWidth = 1.6f
+    rimP.shader = LinearGradient(
+        rect.left, rect.top, rect.left, rect.bottom,
+        intArrayOf(pal.cardRimLight, pal.cardRimDark),
+        floatArrayOf(0f, 1f),
+        Shader.TileMode.CLAMP
+    )
+    canvas.drawRoundRect(rect, radius, radius, rimP)
+    rimP.shader = null
+}
+
+/**
+ * View 1: Modern Studio Loudness Radar + Landscape Global Song Loudness Timeline.
+ * Zero extra bandwidth: records history locally from incoming MeterSnapshot frames.
  */
 class LoudnessRadarView(context: Context) : View(context) {
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2f
-        color = Color.parseColor("#2A3240")
-    }
-    private val spokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 1.4f
-        color = Color.parseColor("#1D2532")
-    }
-    private val needlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-        strokeWidth = 4f
-        color = Color.parseColor("#E6EDF3")
-    }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E6EDF3")
-        typeface = Typeface.MONOSPACE
-    }
-    private val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#8B949E")
-        typeface = Typeface.MONOSPACE
-    }
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#0D1117")
-    }
-    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#CC0D1117")
-    }
-    private val cardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#161B22")
-    }
-
-    // Time-stamped history buffer: supports switching 30s / 1m / 3m / 4m / 6m / 10m without losing data.
-    private val maxHistorySec = 600 // 10 min
-    private val sampleHz = 5        // 5 samples/sec = 200ms resolution (3000 floats = 12 KB)
-    private val maxSamples = maxHistorySec * sampleHz
-    private val histLufs = FloatArray(maxSamples) { -70f }
-    private val histTimeMs = LongArray(maxSamples) { 0L }
-    private var histCount = 0
-    private var histWriteIdx = 0
-    private var lastSampleMs = 0L
-    private var sessionStartMs = 0L
-
-    private val windowPresetsSec = intArrayOf(30, 60, 180, 240, 360, 600)
-    private val windowLabels = arrayOf("30s", "1m", "3m", "4m", "6m", "10m")
-    private var windowIdx = 1 // Default: 1m (60s)
-    private val windowBtnRects = Array(windowPresetsSec.size) { RectF() }
-
-    private var snap = MeterSnapshot()
-    private var targetLufs = -14f
-
-    // Readable True Peak ballistic display: instant attack, 2s peak hold, 6 dB/s smooth fall
-    private var tpDisplayL = -90f
-    private var tpDisplayR = -90f
-    private var tpHoldUntilMsL = 0L
-    private var tpHoldUntilMsR = 0L
-    private var tpLastUpdateMs = 0L
-    private val tpHoldMs = 2000L
-    private val tpFallDbPerSec = 6.0f
-
-    init {
-        setLayerType(LAYER_TYPE_HARDWARE, null)
-    }
-
-    fun setTargetLufs(target: Float) {
-        targetLufs = target
+    private var isDarkMode = true
+    private var pal = meterPalette(true)
+    fun setDarkMode(dark: Boolean) {
+        if (isDarkMode == dark) return
+        isDarkMode = dark
+        pal = meterPalette(dark)
+        applyPalette()
         invalidate()
     }
+    private fun applyPalette() {
+        tracePaint.color = pal.teal
+        traceGlowPaint.color = pal.tealGlow
+        sweepLinePaint.color = pal.teal
+        dashedGreenPaint.color = pal.emerald
+        dashedOrangePaint.color = pal.amber
+        lraBandPaint.color = pal.amberBand
+        gridPaint.color = pal.grid
+        ringPaint.color = pal.grid
+        textPaint.color = pal.textMuted
+        valuePaint.color = pal.textPrimary
+    }
+    private var snap = MeterSnapshot()
+    private val periodsSec = intArrayOf(30, 60, 180, 240, 360, 600)
+    private val periodLabels = arrayOf("30s", "1m", "3m", "4m", "6m", "10m")
+    private var selectedPeriodIdx = 2 // 3m default
+
+    private val radarCap = 360
+    private val radarShortHist = FloatArray(radarCap) { -70f }
+    private var radarWriteIdx = 0
+    private var radarFilled = 0
+    private var lastRadarSampleMs = 0L
+
+    // Full-song global loudness timeline (landscape only)
+    private val timelineMax = 1200
+    private val timelineShort = FloatArray(timelineMax) { -70f }
+    private val timelineMom = FloatArray(timelineMax) { -70f }
+    private val timelineInt = FloatArray(timelineMax) { -70f }
+    private val timelineVocalWarn = ByteArray(timelineMax) // 0=ok, 1=buried(red glow), 2=loud(amber)
+    private var timelineCount = 0
+    private var lastTimelineMs = 0L
+    private var timelineStrideMs = 150L // Auto-compresses when song grows longer
+
+    private val periodRects = Array(6) { RectF() }
+    private val lastTimelineRect = RectF()
+    private var inspectTimelineFrac = -1f // 0..1 when user taps/drags timeline
+    private val scratchRect = RectF()
+    private val radarPath = Path()
+    private val radarFillPath = Path()
+    private val tlShortPath = Path()
+    private val tlFillPath = Path()
+    private val tlMomPath = Path()
+    private val tlXs = FloatArray(timelineMax)
+    private val tlYs = FloatArray(timelineMax)
+    private val tlMomYs = FloatArray(timelineMax)
+
+    private val bgPaint = Paint().apply { color = Color.parseColor("#0D1117") }
+    private val cardBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#131922") }
+    private val cardStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f
+        color = Color.parseColor("#242E3D")
+    }
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f
+        color = Color.parseColor("#253042")
+    }
+    private val accentRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3.0f
+    }
+    private val traceGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 7.5f
+        color = Color.parseColor("#333CE6B8")
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val tracePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.6f
+        color = Color.parseColor("#3CE6B8")
+        strokeJoin = Paint.Join.ROUND
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val sweepBeamPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val sweepLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f
+        color = Color.parseColor("#CC5EEAD4")
+    }
+    private val lraBandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#14F59E0B")
+    }
+    private val traceFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#2A3CE6B8")
+    }
+    private val dashedGreenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f
+        color = Color.parseColor("#38D989")
+        pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
+    }
+    private val dashedOrangePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.8f
+        color = Color.parseColor("#F59E0B")
+        pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
+    }
+    private val momFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#1F38BDF8")
+    }
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = 1f
+        color = Color.parseColor("#1E293B")
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.MONOSPACE
+        color = Color.parseColor("#94A3B8")
+    }
+    private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        color = Color.WHITE
+    }
+    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
 
     fun resetHistory() {
-        histLufs.fill(-70f)
-        histTimeMs.fill(0L)
-        histCount = 0
-        histWriteIdx = 0
-        lastSampleMs = 0L
-        sessionStartMs = 0L
-        tpDisplayL = -90f
-        tpDisplayR = -90f
-        tpHoldUntilMsL = 0L
-        tpHoldUntilMsR = 0L
-        tpLastUpdateMs = 0L
+        radarShortHist.fill(-70f)
+        radarWriteIdx = 0
+        radarFilled = 0
+        timelineShort.fill(-70f)
+        timelineMom.fill(-70f)
+        timelineInt.fill(-70f)
+        timelineVocalWarn.fill(0)
+        inspectTimelineFrac = -1f
+        timelineCount = 0
+        timelineStrideMs = 150L
+        lastRadarSampleMs = 0L
+        lastTimelineMs = 0L
         invalidate()
     }
 
     fun update(m: MeterSnapshot, redraw: Boolean = true) {
         snap = m
         val now = System.currentTimeMillis()
-        val dtSec = if (tpLastUpdateMs > 0L) ((now - tpLastUpdateMs).coerceIn(0L, 500L) / 1000f) else 0f
-        tpLastUpdateMs = now
-        if (m.truePeakL >= tpDisplayL) {
-            tpDisplayL = m.truePeakL
-            tpHoldUntilMsL = now + tpHoldMs
-        } else if (now >= tpHoldUntilMsL) {
-            tpDisplayL = max(m.truePeakL, tpDisplayL - tpFallDbPerSec * dtSec)
+        val hasSignal = m.shortTermLufs > -69f || m.momentaryLufs > -69f
+
+        // 1. Polar radar sample
+        val stepMs = max(80L, (periodsSec[selectedPeriodIdx] * 1000L) / radarCap)
+        if (hasSignal && (now - lastRadarSampleMs >= stepMs)) {
+            lastRadarSampleMs = now
+            radarShortHist[radarWriteIdx] = m.shortTermLufs.coerceIn(-48f, 0f)
+            radarWriteIdx = (radarWriteIdx + 1) % radarCap
+            if (radarFilled < radarCap) radarFilled++
         }
-        if (m.truePeakR >= tpDisplayR) {
-            tpDisplayR = m.truePeakR
-            tpHoldUntilMsR = now + tpHoldMs
-        } else if (now >= tpHoldUntilMsR) {
-            tpDisplayR = max(m.truePeakR, tpDisplayR - tpFallDbPerSec * dtSec)
+
+        // 2. Full-song global loudness timeline (auto-downsamples as song grows)
+        if (hasSignal && (now - lastTimelineMs >= timelineStrideMs)) {
+            lastTimelineMs = now
+            if (timelineCount >= timelineMax) {
+                val half = timelineMax / 2
+                for (i in 0 until half) {
+                    timelineShort[i] = max(timelineShort[i * 2], timelineShort[i * 2 + 1])
+                    timelineMom[i] = max(timelineMom[i * 2], timelineMom[i * 2 + 1])
+                    timelineInt[i] = timelineInt[i * 2 + 1]
+                    timelineVocalWarn[i] = if (timelineVocalWarn[i * 2] == 1.toByte() || timelineVocalWarn[i * 2 + 1] == 1.toByte()) 1 else 0
+                }
+                timelineCount = half
+                timelineStrideMs *= 2L
+            }
+            timelineShort[timelineCount] = m.shortTermLufs.coerceIn(-38f, 0f)
+            timelineMom[timelineCount] = m.momentaryLufs.coerceIn(-38f, 0f)
+            timelineInt[timelineCount] = m.integratedLufs.coerceIn(-38f, 0f)
+            timelineVocalWarn[timelineCount] = when {
+                m.vocalState == 2 && m.vocalDeltaDb < -6.0f -> 1 // Vocal buried under backing -> red glow!
+                m.vocalState == 2 && m.vocalDeltaDb > 5.5f -> 2  // Vocal noticeably loud
+                else -> 0
+            }
+            timelineCount++
         }
-        if (sessionStartMs == 0L && m.momentaryLufs > -69f) {
-            sessionStartMs = now
-        }
-        val minIntervalMs = 1000L / sampleHz
-        if (m.momentaryLufs > -69f && (lastSampleMs == 0L || now - lastSampleMs >= minIntervalMs)) {
-            histLufs[histWriteIdx] = m.momentaryLufs
-            histTimeMs[histWriteIdx] = now
-            histWriteIdx = (histWriteIdx + 1) % maxSamples
-            if (histCount < maxSamples) histCount++
-            lastSampleMs = now
-        }
+
         if (redraw) invalidate()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.action == MotionEvent.ACTION_UP) {
-            val x = event.x
-            val y = event.y
-            for (i in windowBtnRects.indices) {
-                if (windowBtnRects[i].contains(x, y)) {
-                    windowIdx = i
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                for (i in periodRects.indices) {
+                    if (periodRects[i].contains(event.x, event.y)) {
+                        selectedPeriodIdx = i
+                        invalidate()
+                        return true
+                    }
+                }
+                if (lastTimelineRect.contains(event.x, event.y) && timelineCount > 1) {
+                    inspectTimelineFrac = ((event.x - lastTimelineRect.left) / max(1f, lastTimelineRect.width())).coerceIn(0f, 1f)
+                    invalidate()
+                    return true
+                } else if (inspectTimelineFrac >= 0f) {
+                    inspectTimelineFrac = -1f
+                    invalidate()
+                    return true
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (inspectTimelineFrac >= 0f && lastTimelineRect.width() > 1f) {
+                    inspectTimelineFrac = ((event.x - lastTimelineRect.left) / max(1f, lastTimelineRect.width())).coerceIn(0f, 1f)
                     invalidate()
                     return true
                 }
             }
         }
-        return true
+        return super.onTouchEvent(event)
     }
 
-    private fun lufsToRadius(lufs: Float, innerR: Float, outerR: Float): Float {
-        val norm = ((lufs - (-42f)) / (0f - (-42f))).coerceIn(0f, 1f)
-        return innerR + norm * (outerR - innerR)
+    private fun lufsToRadiusFrac(lufs: Float): Float {
+        // Maps -36 -> 0.22, -23 -> 0.45, -18 -> 0.58, -14 -> 0.69, -6 -> 0.85, 0 -> 1.0
+        val v = lufs.coerceIn(-36f, 0f)
+        return 0.22f + ((v + 36f) / 36f) * 0.78f
     }
 
-    private fun colorForLufs(lufs: Float): Int = when {
-        lufs >= -3f -> Color.parseColor("#FF5252")
-        lufs >= targetLufs + 2f -> Color.parseColor("#FFB300")
-        lufs >= targetLufs - 8f -> Color.parseColor("#00E676")
-        else -> Color.parseColor("#29B6F6")
-    }
-
-    private fun formatTime(sec: Int): String {
-        val m = sec / 60
-        val s = sec % 60
-        return String.format(Locale.US, "%02d:%02d", m, s)
+    private fun lufsToY(lufs: Float, top: Float, h: Float): Float {
+        val v = lufs.coerceIn(-36f, 0f)
+        return top + ((0f - v) / 36f) * h
     }
 
     override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        canvas.drawRect(0f, 0f, w, h, bgPaint)
+        if (w <= 0f || h <= 0f) return
+        drawAmbientBg(canvas, w, h, pal, bgPaint)
 
-        val isLandscape = w > h * 1.15f
-        val windowSec = windowPresetsSec[windowIdx]
-        val windowMs = windowSec * 1000L
-
-        val curColor = colorForLufs(snap.momentaryLufs)
-        val momStr = if (snap.momentaryLufs <= -69f) "--.-" else String.format(Locale.US, "%.1f", snap.momentaryLufs)
-        var topCardBottom = 10f
-        if (!isLandscape) {
-            // Portrait: clean Momentary readout strip above radar
-            val topBarH = min(86f, h * 0.105f)
-            val topCard = RectF(w * 0.06f, 14f, w * 0.94f, topBarH + 6f)
-            canvas.drawRoundRect(topCard, 14f, 14f, cardPaint)
-            subPaint.textAlign = Paint.Align.LEFT
-            subPaint.textSize = min(28f, topCard.height() * 0.34f)
-            canvas.drawText("MOMENTARY", topCard.left + 20f, topCard.centerY() + subPaint.textSize * 0.34f, subPaint)
-            textPaint.textAlign = Paint.Align.RIGHT
-            textPaint.color = curColor
-            textPaint.textSize = min(46f, topCard.height() * 0.58f)
-            canvas.drawText("$momStr LUFS", topCard.right - 20f, topCard.centerY() + textPaint.textSize * 0.34f, textPaint)
-            topCardBottom = topCard.bottom + 14f
-        }
-
-        // Radar geometry: in landscape, use FULL left-column height so the circle is large and labels never crowd
-        val winBarH = if (isLandscape) 66f else 70f
-        val radarR = if (isLandscape) {
-            min((h - topCardBottom - winBarH - 12f) * 0.485f, w * 0.245f)
-        } else {
-            min(w * 0.41f, h * 0.275f)
-        }
-        val innerR = radarR * 0.18f
-        val cx = if (isLandscape) w * 0.27f else w * 0.50f
-        val cy = topCardBottom + radarR + (if (isLandscape) (h - topCardBottom - winBarH - 12f - radarR * 2f) * 0.5f else 10f)
-
-        // Subtle radar disc backdrop
-        val discBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#11161F")
-        }
-        canvas.drawCircle(cx, cy, radarR, discBg)
-
-        // Crosshairs & 12-o'clock / 30-deg radial guidelines (UNDER sweep wedges)
-        for (k in 0 until 12) {
-            val ang = k * (PI / 6.0) - PI / 2.0
-            val x1 = cx + cos(ang).toFloat() * innerR
-            val y1 = cy + sin(ang).toFloat() * innerR
-            val x2 = cx + cos(ang).toFloat() * radarR
-            val y2 = cy + sin(ang).toFloat() * radarR
-            spokePaint.color = if (k % 3 == 0) Color.parseColor("#2A3444") else Color.parseColor("#1B2230")
-            canvas.drawLine(x1, y1, x2, y2, spokePaint)
-        }
-
-        // Concentric reference rings drawn UNDER the filled loudness sweep wedges
-        val refs = floatArrayOf(-36f, -23f, -18f, -14f, -6f, 0f)
-        for (db in refs) {
-            val r = lufsToRadius(db, innerR, radarR)
-            ringPaint.color = when (db) {
-                targetLufs -> Color.parseColor("#00E676")
-                -6f -> Color.parseColor("#88FFB300")
-                0f -> Color.parseColor("#AAFF5252")
-                else -> Color.parseColor("#44526A88")
-            }
-            ringPaint.strokeWidth = if (db == targetLufs) 2.6f else 1.5f
-            canvas.drawCircle(cx, cy, r, ringPaint)
-        }
-
-        // Smooth continuous filled radar slices (TC Clarity M phosphor sweep style, NO spiky spoke gaps!)
-        val bins = 180
-        val binLufs = FloatArray(bins) { -70f }
-        val binAge = FloatArray(bins) { 0f } // 0..1, newest = 1
-        val nowMs = if (lastSampleMs > 0L) lastSampleMs else System.currentTimeMillis()
-        val elapsedSec = if (sessionStartMs > 0L) ((nowMs - sessionStartMs) / 1000L).toInt().coerceAtLeast(0) else 0
-        var latestBin = -1
-
-        if (histCount > 0) {
-            for (k in 0 until histCount) {
-                val idx = (histWriteIdx - 1 - k + maxSamples) % maxSamples
-                val t = histTimeMs[idx]
-                val v = histLufs[idx]
-                if (t == 0L || v <= -69f) continue
-                val ageMs = nowMs - t
-                if (ageMs < 0L || ageMs > windowMs) continue
-                val frac = (((t - sessionStartMs).coerceAtLeast(0L) % windowMs).toFloat() / windowMs.toFloat())
-                val b = (frac * bins).toInt().coerceIn(0, bins - 1)
-                if (latestBin == -1) latestBin = b
-                if (v > binLufs[b]) binLufs[b] = v
-                val ageNorm = (1f - ageMs.toFloat() / windowMs.toFloat()).coerceIn(0.18f, 1f)
-                if (ageNorm > binAge[b]) binAge[b] = ageNorm
-            }
-        }
-
-        val wedgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-        val sweepDeg = 360f / bins
-        val padDeg = 0.25f // slight overlap so adjacent wedges fuse seamlessly with zero cracks
-        for (b in 0 until bins) {
-            val lufs = binLufs[b]
-            if (lufs <= -69f) continue
-            val rOut = lufsToRadius(lufs, innerR, radarR)
-            val startDeg = -90f + b * sweepDeg - padDeg * 0.5f
-            val baseColor = colorForLufs(lufs)
-            val alpha = (binAge[b] * 215f).toInt().coerceIn(45, 225)
-            wedgePaint.color = Color.argb(alpha, Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor))
-            val outerRect = RectF(cx - rOut, cy - rOut, cx + rOut, cy + rOut)
-            canvas.drawArc(outerRect, startDeg, sweepDeg + padDeg, true, wedgePaint)
-        }
-
-        // Clean dark center hub (anchors the radar cleanly like Clarity M)
-        val hubFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0D1117") }
-        canvas.drawCircle(cx, cy, innerR, hubFill)
-        ringPaint.color = Color.parseColor("#2E3A4D")
-        ringPaint.strokeWidth = 2f
-        canvas.drawCircle(cx, cy, innerR, ringPaint)
-
-        // Transparent scale labels aligned straight along 12-o'clock axis (NO black pill boxes, NO white needle)
-        // Use a dedicated paint with shadow for clean contrast and identical right-aligned numeric column so 0 aligns with -6/-14/-18/-23/-36.
-        val scaleLblPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = (radarR * 0.072f).coerceIn(13f, 22f)
-            typeface = Typeface.MONOSPACE
-            textAlign = Paint.Align.CENTER
-            setShadowLayer(4f, 0f, 1f, Color.BLACK)
-        }
-        val fm = scaleLblPaint.fontMetrics
-        var lastLblY = Float.MAX_VALUE
-        val minGap = scaleLblPaint.textSize * 1.05f
-        for (db in refs) {
-            val r = lufsToRadius(db, innerR, radarR)
-            val ly = cy - r
-            if (db != 0f && db != targetLufs && (lastLblY - ly) < minGap) continue
-            lastLblY = ly
-            scaleLblPaint.color = when (db) {
-                targetLufs -> Color.parseColor("#00E676")
-                -6f -> Color.parseColor("#FFB300")
-                0f -> Color.parseColor("#FF5252")
-                else -> Color.parseColor("#E6EDF3")
-            }
-            canvas.drawText("${db.toInt()}", cx, ly - (fm.ascent + fm.descent) * 0.5f, scaleLblPaint)
-        }
-
-        // Sweep window selector bar (30s / 1m / 3m / 4m / 6m / 10m) to fit full songs
-        val winTop = cy + radarR + 14f
-        val barLeft = if (isLandscape) w * 0.03f else w * 0.06f
-        val barRight = if (isLandscape) w * 0.51f else w * 0.94f
-        val gap = 6f
-        val btnW = ((barRight - barLeft) - gap * (windowLabels.size - 1)) / windowLabels.size
-        val btnH = if (isLandscape) 38f else 42f
-        val btnPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        val btnTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = 20f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
-        for (i in windowLabels.indices) {
-            val l = barLeft + i * (btnW + gap)
-            val r = RectF(l, winTop, l + btnW, winTop + btnH)
-            windowBtnRects[i].set(r)
-            val active = (i == windowIdx)
-            btnPaint.color = if (active) Color.parseColor("#1F6FEB") else Color.parseColor("#21262D")
-            canvas.drawRoundRect(r, 10f, 10f, btnPaint)
-            btnTxt.color = if (active) Color.WHITE else Color.parseColor("#9DA7B3")
-            val bfm = btnTxt.fontMetrics
-            canvas.drawText(windowLabels[i], r.centerX(), r.centerY() - (bfm.ascent + bfm.descent) * 0.5f, btnTxt)
-        }
-
-        // Elapsed / Cycle time caption
-        subPaint.color = Color.parseColor("#8B949E")
-        subPaint.textSize = 18f
-        subPaint.textAlign = Paint.Align.CENTER
-        val cycleElapsed = if (sessionStartMs > 0L) (elapsedSec % windowSec) else 0
-        canvas.drawText(
-            "扫描周期 ${formatTime(cycleElapsed)} / ${formatTime(windowSec)} (整圈)",
-            (barLeft + barRight) * 0.5f,
-            winTop + btnH + 22f,
-            subPaint
-        )
-
-        // Numeric readout cards: 5 full-height cards in landscape (incl. MOMENTARY), 4 in portrait
-        val tpMax = max(tpDisplayL, tpDisplayR)
-        val tpColor = if (tpMax > -0.3f) Color.parseColor("#FF5252") else Color.parseColor("#E6EDF3")
+        val isLandscape = w > h
         if (isLandscape) {
-            val panelLeft = w * 0.54f
-            val panelTop = 10f
-            val panelW = w * 0.43f
-            val panelAvailH = (h - panelTop - 10f).coerceAtLeast(180f)
-            val rowH = panelAvailH / 5f
-            drawMetricRow(canvas, panelLeft, panelTop, panelW, rowH, "MOMENTARY", momStr, "LUFS", curColor)
-            drawMetricRow(canvas, panelLeft, panelTop + rowH, panelW, rowH, "SHORT-TERM", fmtLufs(snap.shortTermLufs), "LUFS", Color.parseColor("#4FC3F7"))
-            drawMetricRow(canvas, panelLeft, panelTop + rowH * 2f, panelW, rowH, "INTEGRATED", fmtLufs(snap.integratedLufs), "LUFS", Color.parseColor("#00E676"))
-            drawMetricRow(canvas, panelLeft, panelTop + rowH * 3f, panelW, rowH, "RANGE (LRA)", String.format(Locale.US, "%.1f", snap.lraLu), "LU", Color.parseColor("#FFB300"))
-            drawMetricRow(canvas, panelLeft, panelTop + rowH * 4f, panelW, rowH, "TRUE PEAK L/R",
-                "${fmtDb(tpDisplayL)} / ${fmtDb(tpDisplayR)}", "dBTP", tpColor)
+            val pad = max(12f, h * 0.03f)
+            val leftW = w * 0.38f
+            val pillsH = max(34f, h * 0.11f)
+            val radarCx = leftW * 0.5f
+            val radarCy = (h - pillsH - pad) * 0.5f + pad * 0.3f
+            val radarR = min(leftW * 0.43f, (h - pillsH - pad * 2f) * 0.46f)
+            scratchRect.set(pad, pad, leftW, h - pad)
+            drawFrostedCard(canvas, scratchRect, 16f, pal, cardBgPaint, cardStrokePaint)
+            drawRadar(canvas, radarCx + pad * 0.35f, radarCy, radarR * 0.94f)
+            drawPeriodPills(canvas, pad + 10f, h - pillsH - pad * 0.75f, leftW - pad - 20f, pillsH * 0.72f)
+
+            // Right side: compact 5-card strip + large Global Loudness Timeline
+            val rightLeft = leftW + pad * 0.6f
+            val rightW = w - rightLeft - pad
+            val cardH = max(62f, min(86f, h * 0.20f))
+            drawCompactMetricRow(canvas, rightLeft, pad, rightW, cardH)
+
+            val tlTop = pad + cardH + pad * 0.8f
+            val tlH = h - tlTop - pad
+            drawGlobalTimeline(canvas, rightLeft, tlTop, rightW, tlH)
         } else {
-            val panelLeft = w * 0.06f
-            val panelTop = winTop + btnH + 38f
-            val panelW = w * 0.88f
-            val panelAvailH = (h - panelTop - 16f).coerceAtLeast(160f)
-            val rowH = panelAvailH / 4f
-            drawMetricRow(canvas, panelLeft, panelTop, panelW, rowH, "SHORT-TERM", fmtLufs(snap.shortTermLufs), "LUFS", Color.parseColor("#4FC3F7"))
-            drawMetricRow(canvas, panelLeft, panelTop + rowH, panelW, rowH, "INTEGRATED", fmtLufs(snap.integratedLufs), "LUFS", Color.parseColor("#00E676"))
-            drawMetricRow(canvas, panelLeft, panelTop + rowH * 2f, panelW, rowH, "RANGE (LRA)", String.format(Locale.US, "%.1f", snap.lraLu), "LU", Color.parseColor("#FFB300"))
-            drawMetricRow(canvas, panelLeft, panelTop + rowH * 3f, panelW, rowH, "TRUE PEAK L/R",
-                "${fmtDb(tpDisplayL)} / ${fmtDb(tpDisplayR)}", "dBTP", tpColor)
+            val pad = 16f
+            val pillsH = 44f
+            val radarH = h * 0.52f
+            val radarR = min(w * 0.41f, (radarH - pillsH) * 0.46f)
+            drawRadar(canvas, w * 0.5f, radarH * 0.47f, radarR)
+            drawPeriodPills(canvas, pad, radarH - pillsH, w - pad * 2f, 34f)
+            drawPortraitMetricStack(canvas, pad, radarH + 8f, w - pad * 2f, h - radarH - pad - 8f)
         }
     }
 
-    private fun drawMetricRow(canvas: Canvas, x: Float, y: Float, w: Float, h: Float, label: String, value: String, unit: String, valColor: Int) {
-        val card = RectF(x, y + 5f, x + w, y + h - 5f)
-        canvas.drawRoundRect(card, 14f, 14f, cardPaint)
+    private fun drawRadar(canvas: Canvas, cx: Float, cy: Float, maxR: Float) {
+        // Subtle radial glow inside radar
+        val bgGrad = RadialGradient(
+            cx, cy, maxR,
+            intArrayOf(if (pal.isDark) Color.parseColor("#1B2738") else Color.parseColor("#55DCE4ED"), if (pal.isDark) Color.parseColor("#0B1018") else Color.parseColor("#3390A1B4")),
+            floatArrayOf(0f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        pillPaint.shader = bgGrad
+        canvas.drawCircle(cx, cy, maxR, pillPaint)
+        pillPaint.shader = null
 
-        subPaint.color = Color.parseColor("#8B949E")
-        subPaint.textAlign = Paint.Align.LEFT
-        subPaint.textSize = min(30f, h * 0.27f)
-        val sfm = subPaint.fontMetrics
-        canvas.drawText(label, card.left + 20f, card.centerY() - (sfm.ascent + sfm.descent) * 0.5f, subPaint)
+        // Radial spoke lines
+        for (k in 0 until 8) {
+            val ang = k * PI / 4.0
+            canvas.drawLine(
+                cx, cy,
+                cx + (cos(ang) * maxR).toFloat(),
+                cy + (sin(ang) * maxR).toFloat(),
+                ringPaint
+            )
+        }
 
-        textPaint.textAlign = Paint.Align.RIGHT
-        textPaint.color = valColor
-        textPaint.textSize = min(42f, h * 0.40f)
-        val tfm = textPaint.fontMetrics
-        canvas.drawText("$value $unit", card.right - 20f, card.centerY() - (tfm.ascent + tfm.descent) * 0.5f, textPaint)
+        // Hardware-style silky radiating radar sweep & history wedges
+        if (radarFilled > 1) {
+            val startIdx = if (radarFilled < radarCap) 0 else radarWriteIdx
+            val stepDeg = 360f / radarCap
+            val headFrac = (radarFilled - 1).toFloat() / max(1, radarCap - 1)
+            val headAngDeg = -90f + headFrac * 360f
+            val arcRect = RectF()
+            radarPath.reset()
+            for (i in 0 until radarFilled) {
+                val idx = (startIdx + i) % radarCap
+                val lv = radarShortHist[idx]
+                val r = lufsToRadiusFrac(lv) * maxR
+                val angDeg = -90f + (i.toFloat() / max(1, radarCap - 1)) * 360f
+                val age = (radarFilled - 1 - i).toFloat() / max(1, radarCap - 1)
+                val alpha = (155f * (1f - age * 0.78f)).toInt().coerceIn(22, 165)
+                val wedgeColor = when {
+                    lv > -6f -> Color.argb(alpha, 239, 68, 68)
+                    lv > -14f -> Color.argb(alpha, 245, 158, 11)
+                    else -> Color.argb(alpha, 52, 211, 153)
+                }
+                sweepBeamPaint.shader = null
+                sweepBeamPaint.color = wedgeColor
+                arcRect.set(cx - r, cy - r, cx + r, cy + r)
+                canvas.drawArc(arcRect, angDeg - stepDeg * 0.6f, stepDeg * 1.2f, true, sweepBeamPaint)
+
+                val rad = Math.toRadians(angDeg.toDouble())
+                val px = cx + (cos(rad) * r).toFloat()
+                val py = cy + (sin(rad) * r).toFloat()
+                if (i == 0) radarPath.moveTo(px, py) else radarPath.lineTo(px, py)
+            }
+            // Soft outer glow + crisp live trace
+            canvas.drawPath(radarPath, traceGlowPaint)
+            canvas.drawPath(radarPath, tracePaint)
+
+            // Smooth hardware-style radiating sweep beam behind current angle
+            sweepBeamPaint.shader = SweepGradient(
+                cx, cy,
+                intArrayOf(Color.TRANSPARENT, Color.parseColor("#003CE6B8"), Color.parseColor("#3D3CE6B8")),
+                floatArrayOf(0f, 0.80f, 1f)
+            )
+            canvas.save()
+            canvas.rotate(headAngDeg, cx, cy)
+            canvas.drawCircle(cx, cy, maxR, sweepBeamPaint)
+            canvas.restore()
+            sweepBeamPaint.shader = null
+
+            val headRad = Math.toRadians(headAngDeg.toDouble())
+            canvas.drawLine(cx, cy, cx + (cos(headRad) * maxR).toFloat(), cy + (sin(headRad) * maxR).toFloat(), sweepLinePaint)
+        }
+
+        // Concentric rings
+        val levels = arrayOf(
+            -36f to "#334155",
+            -23f to "#334155",
+            -18f to "#475569",
+            -14f to "#34D399",
+            -6f to "#F59E0B",
+            0f to "#EF4444"
+        )
+        textPaint.textSize = max(13f, maxR * 0.085f)
+        textPaint.textAlign = Paint.Align.CENTER
+        for ((lv, col) in levels) {
+            val r = lufsToRadiusFrac(lv) * maxR
+            accentRingPaint.color = Color.parseColor(col)
+            accentRingPaint.strokeWidth = when (lv) {
+                -14f -> 3.0f
+                -6f, 0f -> 2.1f
+                else -> 1.1f
+            }
+            canvas.drawCircle(cx, cy, r, accentRingPaint)
+            val label = if (lv == 0f) "0" else "${lv.toInt()}"
+            textPaint.color = if (lv == -14f || lv == -6f || lv == 0f) Color.parseColor(col) else Color.parseColor("#94A3B8")
+            canvas.drawText(label, cx, cy - r + textPaint.textSize * 0.42f, textPaint)
+        }
+    }
+
+    private fun drawPeriodPills(canvas: Canvas, left: Float, top: Float, width: Float, h: Float) {
+        val gap = 6f
+        val pillW = (width - gap * (periodLabels.size - 1)) / periodLabels.size
+        textPaint.textSize = max(12f, h * 0.40f)
+        textPaint.textAlign = Paint.Align.CENTER
+        val fm = textPaint.fontMetrics
+        val baseline = top + h * 0.5f - (fm.ascent + fm.descent) * 0.5f
+        for (i in periodLabels.indices) {
+            val x = left + i * (pillW + gap)
+            periodRects[i].set(x, top, x + pillW, top + h)
+            val sel = (i == selectedPeriodIdx)
+            pillPaint.color = if (sel) pal.pillSelBg else pal.pillBg
+            canvas.drawRoundRect(periodRects[i], h * 0.5f, h * 0.5f, pillPaint)
+            cardStrokePaint.color = Color.parseColor(if (sel) "#34D399" else "#263142")
+            canvas.drawRoundRect(periodRects[i], h * 0.5f, h * 0.5f, cardStrokePaint)
+            textPaint.color = if (sel) pal.emerald else pal.textMuted
+            canvas.drawText(periodLabels[i], x + pillW * 0.5f, baseline, textPaint)
+        }
     }
 
     private fun fmtLufs(v: Float): String = if (v <= -69f) "--.-" else String.format(Locale.US, "%.1f", v)
-    private fun fmtDb(v: Float): String = if (v <= -89f) "-∞" else String.format(Locale.US, "%.1f", v)
+    private fun fmtTp(v: Float): String = if (v <= -85f) "-∞" else String.format(Locale.US, "%.1f", v)
+
+    private var smoothDensity = 0.5f
+    private var activeBenchmark: YearlyLoudnessBenchmark = YEARLY_LOUDNESS_BENCHMARKS.last()
+
+    fun setBenchmarkYear(year: Int) {
+        val found = YEARLY_LOUDNESS_BENCHMARKS.firstOrNull { it.year == year } ?: return
+        if (activeBenchmark.year != found.year) {
+            activeBenchmark = found
+            invalidate()
+        }
+    }
+
+    // Real-song spectral fullness / arrangement density (0 = sparse/minimal, 1 = dense/full wall of sound)
+    private fun updateArrangementDensity(): Float {
+        var maxBand = -90f
+        for (b in snap.spectrumAvg) {
+            if (b > maxBand) maxBand = b
+        }
+        if (maxBand <= -70f) return smoothDensity
+        var active = 0
+        val floorDb = maxBand - 22f
+        for (b in snap.spectrumAvg) {
+            if (b >= floorDb) active++
+        }
+        val inst = (active.toFloat() / snap.spectrumAvg.size.coerceAtLeast(1)).coerceIn(0f, 1f)
+        smoothDensity += (inst - smoothDensity) * 0.08f
+        return smoothDensity
+    }
+
+    // Real-song adaptive loudness evaluation:
+    // Shifts sweet-spot windows based on actual arrangement density (sparse / balanced / dense)
+    // so competitive -6 / -3 LUFS masters & open acoustic/R&B tracks are judged in context instead of one frozen rule.
+    // Returns Pair(state, arrow): 0=silent/neutral, 1=in-range (green), -1=too low (red ↑), 2=too high (red ↓)
+    private fun evalPopTarget(index: Int, value: Float): Pair<Int, String> {
+        val active = when (index) {
+            4 -> value > -85f
+            3 -> snap.integratedLufs > -69f
+            else -> value > -69f
+        }
+        if (!active) return 0 to ""
+        val d = smoothDensity
+        val r = when {
+            d > 0.62f -> activeBenchmark.dense
+            d < 0.34f -> activeBenchmark.sparse
+            else -> activeBenchmark.balanced
+        }
+        val (lo, hi) = when (index) {
+            0 -> r.mLo to r.mHi
+            1 -> r.sLo to r.sHi
+            2 -> r.iLo to r.iHi
+            3 -> r.lraLo to r.lraHi
+            else -> return if (value > activeBenchmark.tpCeilingDb) 2 to "↓" else 1 to ""
+        }
+        return when {
+            value < lo -> -1 to "↑"
+            value > hi -> 2 to "↓"
+            else -> 1 to ""
+        }
+    }
+
+    private fun drawCompactMetricRow(canvas: Canvas, left: Float, top: Float, totalW: Float, h: Float) {
+        updateArrangementDensity()
+        val tpMax = max(snap.truePeakL, snap.truePeakR)
+        val rawVals = floatArrayOf(snap.momentaryLufs, snap.shortTermLufs, snap.integratedLufs, snap.lraLu, tpMax)
+        val labels = arrayOf("M", "S", "I", "LRA", "TP")
+        val valStrs = arrayOf(
+            fmtLufs(snap.momentaryLufs),
+            fmtLufs(snap.shortTermLufs),
+            fmtLufs(snap.integratedLufs),
+            String.format(Locale.US, "%.1f", snap.lraLu),
+            fmtTp(tpMax)
+        )
+        val units = arrayOf("LUFS", "LUFS", "LUFS", "LU", "dBTP")
+        val gap = 8f
+        val cardW = (totalW - gap * (labels.size - 1)) / labels.size
+        for (i in labels.indices) {
+            val (state, arrow) = evalPopTarget(i, rawVals[i])
+            val x = left + i * (cardW + gap)
+            scratchRect.set(x, top, x + cardW, top + h)
+            val cardOverride = when (state) {
+                1 -> if (pal.isDark) Color.parseColor("#D40F2622") else Color.parseColor("#A499C9BC")
+                -1, 2 -> if (pal.isDark) Color.parseColor("#D42A1517") else Color.parseColor("#A4C9A1A1")
+                else -> null
+            }
+            drawFrostedCard(canvas, scratchRect, 16f, pal, cardBgPaint, cardStrokePaint, cardOverride)
+
+            // Top accent line reflecting real-world pop target status
+            if (state != 0) {
+                pillPaint.color = if (state == 1) pal.emerald else pal.red
+                canvas.drawRoundRect(x + 12f, top, x + cardW - 12f, top + 4f, 2f, 2f, pillPaint)
+            }
+
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.textSize = max(12f, h * 0.20f)
+            textPaint.color = pal.textMuted
+            canvas.drawText(labels[i], x + 12f, top + h * 0.34f, textPaint)
+
+            val valueColor = when (state) {
+                1 -> pal.emerald
+                -1, 2 -> pal.red
+                else -> pal.textPrimary
+            }
+            valuePaint.textAlign = Paint.Align.LEFT
+            valuePaint.textSize = max(18f, min(28f, cardW * 0.21f))
+            valuePaint.color = valueColor
+            val valStr = valStrs[i]
+            canvas.drawText(valStr, x + 12f, top + h * 0.78f, valuePaint)
+
+            val vw = valuePaint.measureText(valStr)
+            textPaint.textSize = max(10.5f, h * 0.15f)
+            textPaint.color = pal.textMuted
+            canvas.drawText(units[i], x + 15f + vw, top + h * 0.77f, textPaint)
+
+            // Red directional arrow on the right when out of range (↑ too low, ↓ too high)
+            if (arrow.isNotEmpty()) {
+                valuePaint.textAlign = Paint.Align.RIGHT
+                valuePaint.textSize = max(16f, min(26f, h * 0.36f))
+                valuePaint.color = pal.red
+                canvas.drawText(arrow, x + cardW - 10f, top + h * 0.56f, valuePaint)
+            }
+        }
+    }
+
+    private fun drawGlobalTimeline(canvas: Canvas, left: Float, top: Float, totalW: Float, totalH: Float) {
+        scratchRect.set(left, top, left + totalW, top + totalH)
+        drawFrostedCard(canvas, scratchRect, 16f, pal, cardBgPaint, cardStrokePaint)
+
+        val innerL = left + 46f
+        val innerR = left + totalW - 16f
+        val innerT = top + 18f
+        val innerB = top + totalH - 18f
+        val innerW = max(1f, innerR - innerL)
+        val innerH = max(1f, innerB - innerT)
+        lastTimelineRect.set(innerL, innerT, innerR, innerB)
+
+        val ticks = floatArrayOf(0f, -3f, -6f, -14f, -18f, -23f, -36f)
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = 14f
+        val fm = textPaint.fontMetrics
+        for (lv in ticks) {
+            val y = lufsToY(lv, innerT, innerH)
+            if (lv == -14f) {
+                canvas.drawLine(innerL, y, innerR, y, dashedGreenPaint)
+                textPaint.color = Color.parseColor("#34D399")
+            } else {
+                canvas.drawLine(innerL, y, innerR, y, gridPaint)
+                textPaint.color = Color.parseColor("#64748B")
+            }
+            val label = if (lv == 0f) "0" else "${lv.toInt()}"
+            canvas.drawText(label, innerL - 10f, y - (fm.ascent + fm.descent) * 0.5f, textPaint)
+        }
+
+        // Subtle vertical time guide lines
+        for (k in 1..4) {
+            val gx = innerL + (k / 5f) * innerW
+            canvas.drawLine(gx, innerT, gx, innerB, gridPaint)
+        }
+
+        // Two dashed LRA range lines expressing the song's dynamic range (Integrated +/- LRA/2)
+        if (snap.integratedLufs > -69f) {
+            val halfLra = max(0.5f, snap.lraLu * 0.5f)
+            val lraTop = lufsToY(snap.integratedLufs + halfLra, innerT, innerH)
+            val lraBot = lufsToY(snap.integratedLufs - halfLra, innerT, innerH)
+            canvas.drawRect(innerL, min(lraTop, lraBot), innerR, max(lraTop, lraBot), lraBandPaint)
+            canvas.drawLine(innerL, lraTop, innerR, lraTop, dashedOrangePaint)
+            canvas.drawLine(innerL, lraBot, innerR, lraBot, dashedOrangePaint)
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.textSize = 11f
+            textPaint.color = Color.parseColor("#FBBF24")
+            canvas.drawText(String.format(Locale.US, "LRA %.1f LU", snap.lraLu), innerR - 4f, min(lraTop, lraBot) - 5f, textPaint)
+        }
+        // Compact Vocal Blend badge when auto-detected vocal track(s) report loudness
+        if (snap.vocalState > 0) {
+            val (badge, col) = when {
+                snap.vocalState == 2 && snap.vocalDeltaDb < -6.0f -> String.format(Locale.US, "人声偏弱 %+.1f dB", snap.vocalDeltaDb) to pal.red
+                snap.vocalState == 2 && snap.vocalDeltaDb > 5.5f -> String.format(Locale.US, "人声偏大 %+.1f dB", snap.vocalDeltaDb) to pal.amber
+                snap.vocalState == 2 -> String.format(Locale.US, "人声均衡 %+.1f dB", snap.vocalDeltaDb) to pal.emerald
+                else -> "人声待机" to pal.textMuted
+            }
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.textSize = 12f
+            textPaint.color = col
+            canvas.drawText(badge, innerL + 6f, innerT + 14f, textPaint)
+        }
+        // Live real-song context audit: spectral arrangement density + PLR (Peak-to-Loudness Ratio)
+        if (snap.integratedLufs > -69f) {
+            val tpMax = max(snap.truePeakL, snap.truePeakR)
+            val plr = (tpMax - snap.integratedLufs).coerceAtLeast(0f)
+            val densityLabel = when {
+                smoothDensity > 0.62f -> "满编"
+                smoothDensity < 0.34f -> "稀疏"
+                else -> "均衡"
+            }
+            val pct = (smoothDensity * 100f).toInt().coerceIn(0, 100)
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.textSize = 11.5f
+            textPaint.color = if (plr < 4.5f) pal.red else pal.textMuted
+            canvas.drawText(String.format(Locale.US, "%s · %s %d%% · PLR %.1f dB", activeBenchmark.label, densityLabel, pct, plr), innerR - 4f, innerT + 14f, textPaint)
+        }
+
+        // Full-song left-to-right curves
+        if (timelineCount > 1) {
+            val denom = max(60, timelineCount - 1).toFloat()
+            for (i in 0 until timelineCount) {
+                tlXs[i] = innerL + (i / denom) * innerW
+                tlYs[i] = lufsToY(timelineShort[i], innerT, innerH)
+                tlMomYs[i] = lufsToY(timelineMom[i], innerT, innerH)
+            }
+            canvas.save()
+            canvas.clipRect(innerL, innerT, innerR, innerB)
+            buildSmoothPath(tlXs, tlMomYs, timelineCount, tlMomPath, tlFillPath, innerB)
+            canvas.drawPath(tlFillPath, momFillPaint)
+
+            buildSmoothPath(tlXs, tlYs, timelineCount, tlShortPath, tlFillPath, innerB)
+            traceFillPaint.shader = LinearGradient(
+                0f, innerT, 0f, innerB,
+                intArrayOf(Color.parseColor("#443CE6B8"), Color.parseColor("#040D1117")),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawPath(tlFillPath, traceFillPaint)
+            traceFillPaint.shader = null
+            canvas.drawPath(tlShortPath, traceGlowPaint)
+            canvas.drawPath(tlShortPath, tracePaint)
+            // Overlay red-glow warning segments wherever vocal is actively singing but buried below backing
+            val prevGlowCol = traceGlowPaint.color
+            val prevLineCol = tracePaint.color
+            for (i in 0 until timelineCount - 1) {
+                val warn = timelineVocalWarn[i] == 1.toByte() || timelineVocalWarn[i + 1] == 1.toByte()
+                if (warn) {
+                    traceGlowPaint.color = Color.argb(110, 248, 113, 113)
+                    tracePaint.color = pal.red
+                    canvas.drawLine(tlXs[i], tlYs[i], tlXs[i + 1], tlYs[i + 1], traceGlowPaint)
+                    canvas.drawLine(tlXs[i], tlYs[i], tlXs[i + 1], tlYs[i + 1], tracePaint)
+                }
+            }
+            traceGlowPaint.color = prevGlowCol
+            tracePaint.color = prevLineCol
+            canvas.restore()
+            // Touch crosshair inspector readout on Global Loudness Timeline
+            if (inspectTimelineFrac >= 0f) {
+                val idx = ((inspectTimelineFrac * max(60, timelineCount - 1)).toInt()).coerceIn(0, timelineCount - 1)
+                val cx = tlXs[idx]
+                val cy = tlYs[idx]
+                canvas.drawLine(cx, innerT, cx, innerB, zeroLineOrGrid(pal))
+                pillPaint.color = pal.tealGlow
+                canvas.drawCircle(cx, cy, 10f, pillPaint)
+                pillPaint.color = pal.teal
+                canvas.drawCircle(cx, cy, 4.5f, pillPaint)
+                val sVal = timelineShort[idx]
+                val mVal = timelineMom[idx]
+                val tip = String.format(Locale.US, "S %.1f  M %.1f LUFS", sVal, mVal)
+                textPaint.textSize = 12f
+                val tw = textPaint.measureText(tip) + 18f
+                val bx = (cx - tw * 0.5f).coerceIn(innerL + 2f, innerR - tw - 2f)
+                val by = max(innerT + 4f, cy - 34f)
+                val tipRect = RectF(bx, by, bx + tw, by + 24f)
+                drawFrostedCard(canvas, tipRect, 8f, pal, cardBgPaint, cardStrokePaint)
+                textPaint.textAlign = Paint.Align.CENTER
+                textPaint.color = pal.textPrimary
+                canvas.drawText(tip, bx + tw * 0.5f, by + 16f, textPaint)
+            }
+        } else {
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.textSize = 15f
+            textPaint.color = pal.textMuted
+            canvas.drawText("播放音频后显示全局响度走向", innerL + innerW * 0.5f, innerT + innerH * 0.5f, textPaint)
+        }
+    }
+
+    private fun drawPortraitMetricStack(canvas: Canvas, left: Float, top: Float, width: Float, totalH: Float) {
+        updateArrangementDensity()
+        val tpMax = max(snap.truePeakL, snap.truePeakR)
+        val rawVals = floatArrayOf(snap.momentaryLufs, snap.shortTermLufs, snap.integratedLufs, snap.lraLu, tpMax)
+        val labels = arrayOf("MOMENTARY", "SHORT-TERM", "INTEGRATED", "RANGE (LRA)", "TRUE PEAK L/R")
+        val valStrs = arrayOf(
+            "${fmtLufs(snap.momentaryLufs)} LUFS",
+            "${fmtLufs(snap.shortTermLufs)} LUFS",
+            "${fmtLufs(snap.integratedLufs)} LUFS",
+            String.format(Locale.US, "%.1f LU", snap.lraLu),
+            "${fmtTp(snap.truePeakL)} / ${fmtTp(snap.truePeakR)} dBTP"
+        )
+        val gap = 8f
+        val rowH = (totalH - gap * (labels.size - 1)) / labels.size
+        for (i in labels.indices) {
+            val (state, arrow) = evalPopTarget(i, rawVals[i])
+            val y = top + i * (rowH + gap)
+            scratchRect.set(left, y, left + width, y + rowH)
+            val cardOverride = when (state) {
+                1 -> if (pal.isDark) Color.parseColor("#D40F2622") else Color.parseColor("#A499C9BC")
+                -1, 2 -> if (pal.isDark) Color.parseColor("#D42A1517") else Color.parseColor("#A4C9A1A1")
+                else -> null
+            }
+            drawFrostedCard(canvas, scratchRect, 12f, pal, cardBgPaint, cardStrokePaint, cardOverride)
+
+            textPaint.textAlign = Paint.Align.LEFT
+            textPaint.textSize = min(16f, rowH * 0.28f)
+            textPaint.color = pal.textMuted
+            val fmL = textPaint.fontMetrics
+            canvas.drawText(labels[i], left + 18f, y + rowH * 0.5f - (fmL.ascent + fmL.descent) * 0.5f, textPaint)
+
+            val valueColor = when (state) {
+                1 -> pal.emerald
+                -1, 2 -> pal.red
+                else -> pal.textPrimary
+            }
+            valuePaint.textAlign = Paint.Align.RIGHT
+            valuePaint.textSize = min(22f, rowH * 0.36f)
+            valuePaint.color = valueColor
+            val fmR = valuePaint.fontMetrics
+            val disp = if (arrow.isNotEmpty()) "${valStrs[i]} $arrow" else valStrs[i]
+            canvas.drawText(disp, left + width - 18f, y + rowH * 0.5f - (fmR.ascent + fmR.descent) * 0.5f, valuePaint)
+        }
+    }
 }
 
 /**
- * View 2: Faithful Waves PAZ Analyzer-style view (dark blue-black graticule, GPU Canvas).
- * - Full-width top Frequency display (8..16k Hz, 0..-80 dB, yellow L+R + orange Max L+R).
- * - Bottom-left PAZ Position 180-deg semicircle (blue in-phase / red Anti-Phase arcs,
- *   ±45° diagonals, bottom 0..-80..0 axis, silver-grey spiky live polygon + orange Max contour).
- * - Bottom-right 3 vertical meters (L yellow-orange, L+R blue-violet, R yellow-orange)
- *   with 0..-39 dB ticks on both sides and per-bar numeric readout boxes.
+ * View 2: Modern Studio Spectrum & Phase Analyzer.
+ * Landscape layout:
+ * - Left (~62%, full height): Tall log spectrum (16 Hz..16k Hz + blank headroom, NO "20k" label), smooth cubic curves.
+ * - Middle-right (~28%): Top = Phase Correlation History (+1/0/-1, red anti-phase warning); Bottom = Phase Fan vectorscope.
+ * - Far-right (~10%, full height): Segmented vertical L / M / R level meter bars.
  */
 class PazAnalyzerView(context: Context) : View(context) {
+    private var isDarkMode = true
+    private var pal = meterPalette(true)
+    fun setDarkMode(dark: Boolean) {
+        if (isDarkMode == dark) return
+        isDarkMode = dark
+        pal = meterPalette(dark)
+        gridPaint.color = pal.grid
+        zeroLinePaint.color = pal.zeroLine
+        avgLinePaint.color = if (dark) Color.parseColor("#FFEE44") else pal.teal
+        peakLinePaint.color = pal.amber
+        textPaint.color = pal.textMuted
+        invalidate()
+    }
+    private var snap = MeterSnapshot()
+    private val localAvg = FloatArray(64) { -90f }
+    private val localPeak = FloatArray(64) { -90f }
+    private val localPhaseAvg = FloatArray(64) { -90f }
+    private val localPhasePeak = FloatArray(64) { -90f }
+
+    // Scrolling Phase Correlation history (+1 .. -1)
+    private val corrCap = 180
+    private val corrHist = FloatArray(corrCap) { 1f }
+    private var corrCount = 0
+    private var lastCorrMs = 0L
+
+    // Menu-driven toggles (no big button grid cluttering the canvas!)
+    private var lfResHigh = true
+    private var weightA = false
+    private var freeze = false
+    private var showMax = true
+    private var peakHold = true
+    private var detectPeak = true
+    private var fastResponse = true
+
+    private var zoomScale = 1f
+    private var inspectSpecFrac = -1f // 0..1 across spectrum width
+    private var lastTapMs = 0L
+    private var prevPinchDist = 0f
+
+    private val avgXs = FloatArray(64)
+    private val avgYs = FloatArray(64)
+    private val peakYs = FloatArray(64)
+    private val corrXs = FloatArray(corrCap)
+    private val corrYs = FloatArray(corrCap)
+
+    private val avgPath = Path()
+    private val avgFillPath = Path()
+    private val maxPath = Path()
+    private val corrPosPath = Path()
+    private val corrNegFillPath = Path()
+    private val cardRect = RectF()
+    private val innerRect = RectF()
+
     private val bgPaint = Paint().apply { color = Color.parseColor("#0D1117") }
-    private val framePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val panelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#111722") }
+    private val panelBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2f
-        color = Color.parseColor("#3B4758")
-    }
-    private val pazGradPaint = Paint().apply { style = Paint.Style.FILL }
-    private val gridBluePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#2A418C")
         strokeWidth = 1.4f
+        color = Color.parseColor("#242E3D")
     }
-    private val gridDashBluePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.parseColor("#3654B8")
-        strokeWidth = 1.4f
-        pathEffect = DashPathEffect(floatArrayOf(5f, 5f), 0f)
+    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeWidth = 1f
+        color = Color.parseColor("#1E293B")
     }
-    private val gridRedArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.parseColor("#B52424")
+    private val zeroLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         strokeWidth = 1.6f
-    }
-    private val gridBlueArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.parseColor("#2D5BFF")
-        strokeWidth = 1.5f
-    }
-    private val peakLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = 2.6f
-        color = Color.parseColor("#FF8811")
+        color = Color.parseColor("#475569")
     }
     private val avgLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 2.6f
-        color = Color.parseColor("#FFEE33")
+        strokeWidth = 2.4f
+        color = Color.parseColor("#FFEE44")
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val peakLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.8f
+        color = Color.parseColor("#FF8822")
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val rainbowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val corrLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.2f
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val corrNegFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#66EF4444")
+    }
+    private val corrPosFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#3322C55E")
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#C9D1D9")
         typeface = Typeface.MONOSPACE
+        color = Color.parseColor("#94A3B8")
+    }
+    private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fanArcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.2f
+        color = Color.parseColor("#25344A")
+    }
+    private val fanTracePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.0f
+        color = Color.parseColor("#38BDF8")
     }
 
-    private var snap = MeterSnapshot()
-    private val localAvg = FloatArray(64) { -85f }
-    private val localPeak = FloatArray(64) { -85f }
-    private val phaseBinsCount = 64
-    private val phaseBins = FloatArray(phaseBinsCount) { 0f }
-    private val phaseMaxBins = FloatArray(phaseBinsCount) { 0f }
-    private val clipLatched = BooleanArray(3) { false }
-    private val meterPeakHold = floatArrayOf(-90f, -90f, -90f)
-    private val meterClipRects = Array(3) { RectF() }
-    private val meterReadoutRects = Array(3) { RectF() }
-    private val meterAreaRect = RectF()
-    private val rainbowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    fun clearMemory() {
+        localPeak.fill(-90f)
+        localPhasePeak.fill(-90f)
+        corrHist.fill(1f)
+        corrCount = 0
+        lastCorrMs = 0L
+        invalidate()
+    }
 
-    // 2x4 control states (Waves PAZ layout)
-    var lfResOn = false
-    var weightA = false
-    var frozen = false
-    var showMax = true
-    var peakHold = true
-    var detectPeak = true
-    var fastResponse = false
+    fun getOptionLabels(): List<Pair<String, Boolean>> = listOf(
+        "高分辨率低频 (LF res)" to lfResHigh,
+        "A 计权 (Weight)" to weightA,
+        "冻结画面 (Freeze)" to freeze,
+        "显示峰值记忆 (Show Max)" to showMax,
+        "峰值保持 (Peak Hold)" to peakHold,
+        "峰值检测 (Detect)" to detectPeak,
+        "快速响应 (Response)" to fastResponse
+    )
 
-    private val btnLabels = arrayOf("LF res", "Weight", "Freeze", "Show Max", "Peak Hold", "Clear", "Detect", "Response")
-    private val btnRects = Array(8) { RectF() }
-
-    // Pinch-to-zoom state
-    private var zoomScale = 1f
-    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
-            zoomScale = (zoomScale * detector.scaleFactor).coerceIn(1f, 3.5f)
-            invalidate()
-            return true
+    fun toggleOption(idx: Int) {
+        when (idx) {
+            0 -> lfResHigh = !lfResHigh
+            1 -> weightA = !weightA
+            2 -> freeze = !freeze
+            3 -> showMax = !showMax
+            4 -> peakHold = !peakHold
+            5 -> detectPeak = !detectPeak
+            6 -> fastResponse = !fastResponse
         }
-    })
-    private val tapDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDoubleTap(e: MotionEvent): Boolean {
-            zoomScale = 1f
-            invalidate()
-            return true
-        }
-    })
-
-    init {
-        setLayerType(LAYER_TYPE_HARDWARE, null)
+        invalidate()
     }
 
     fun update(m: MeterSnapshot, redraw: Boolean = true) {
-        if (frozen) return
+        if (freeze) return
         snap = m
-        val sumPeakMinus6 = sumDbMinus6(m.truePeakL, m.truePeakR)
-        if (m.truePeakL >= -0.05f) clipLatched[0] = true
-        if (sumPeakMinus6 >= -0.05f) clipLatched[1] = true
-        if (m.truePeakR >= -0.05f) clipLatched[2] = true
-        val liveMeters = if (detectPeak) floatArrayOf(m.truePeakL, sumPeakMinus6, m.truePeakR)
-                         else floatArrayOf(m.rmsL, m.rmsM, m.rmsR)
-        for (i in 0 until 3) {
-            meterPeakHold[i] = max(meterPeakHold[i], liveMeters[i])
-        }
-        val alpha = if (fastResponse) 0.65f else 0.28f
+        val decay = if (fastResponse) 0.55f else 0.85f
         for (i in 0 until 64) {
-            val wOffset = if (weightA) aWeightOffset(i) else 0f
-            val vAvg = (m.spectrumAvg[i] + wOffset).coerceIn(-85f, 6f)
-            localAvg[i] = localAvg[i] * (1f - alpha) + vAvg * alpha
-            // Track localPeak from live vAvg so tapping Clear immediately clears Max L+R
-            // without snapping back to PC's un-reset peakHold_.
+            var v = m.spectrumAvg.getOrElse(i) { -90f }
+            if (weightA) {
+                val f = 16f * (2f * i / 63f + 0.01f)
+                v += if (f < 2f) -6f else 0f
+            }
+            localAvg[i] = if (v > localAvg[i]) v else localAvg[i] * decay + v * (1f - decay)
+            val pk = m.spectrumMax.getOrElse(i) { -90f }
             if (peakHold) {
-                localPeak[i] = max(localPeak[i], vAvg)
+                if (pk > localPeak[i]) localPeak[i] = pk
             } else {
-                localPeak[i] = max(vAvg, localPeak[i] - 0.55f)
+                localPeak[i] = max(pk, localPeak[i] - 0.8f)
+            }
+            val ph = m.phaseBins.getOrElse(i) { -90f }
+            localPhaseAvg[i] = if (ph > localPhaseAvg[i]) ph else localPhaseAvg[i] * decay + ph * (1f - decay)
+            if (peakHold) {
+                if (ph > localPhasePeak[i]) localPhasePeak[i] = ph
+            } else {
+                localPhasePeak[i] = max(ph, localPhasePeak[i] - 0.6f)
             }
         }
 
-        // Render REAL 64-bin sample-level polar histogram sent from PC MasterMeter.h (-90..+90 deg)
-        val phaseAlpha = if (fastResponse) 0.75f else 0.42f
-        for (b in 0 until phaseBinsCount) {
-            val target = ((m.phaseBins[b] + 80f) / 80f).coerceIn(0f, 1f)
-            phaseBins[b] = if (target > phaseBins[b]) target else (phaseBins[b] * (1f - phaseAlpha) + target * phaseAlpha)
-            if (peakHold) {
-                phaseMaxBins[b] = max(phaseMaxBins[b], phaseBins[b])
+        val now = System.currentTimeMillis()
+        if (now - lastCorrMs >= 65L) {
+            lastCorrMs = now
+            val c = m.phaseCorr.coerceIn(-1f, 1f)
+            if (corrCount < corrCap) {
+                corrHist[corrCount++] = c
             } else {
-                phaseMaxBins[b] = max(phaseBins[b], phaseMaxBins[b] - 0.01f)
+                System.arraycopy(corrHist, 1, corrHist, 0, corrCap - 1)
+                corrHist[corrCap - 1] = c
             }
         }
         if (redraw) invalidate()
     }
 
-    private fun sumDbMinus6(dbL: Float, dbR: Float): Float {
-        if (dbL <= -89f && dbR <= -89f) return -90f
-        val linL = if (dbL <= -89f) 0.0 else 10.0.pow(dbL / 20.0)
-        val linR = if (dbR <= -89f) 0.0 else 10.0.pow(dbR / 20.0)
-        val sum = (linL + linR) * 0.5 // (L + R) - 6 dB
-        return if (sum <= 1e-5) -90f else (20.0 * log10(sum)).toFloat()
-    }
-
-    private fun aWeightOffset(band: Int): Float {
-        return if (band < 12) -18f * (1f - band / 12f) else if (band > 54) -6f * ((band - 54f) / 10f) else 0f
-    }
-
-    private fun isButtonActive(idx: Int): Boolean = when (idx) {
-        0 -> lfResOn
-        1 -> weightA
-        2 -> frozen
-        3 -> showMax
-        4 -> peakHold
-        6 -> detectPeak
-        7 -> fastResponse
-        else -> false
-    }
-
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        scaleDetector.onTouchEvent(event)
-        tapDetector.onTouchEvent(event)
-        if (event.action == MotionEvent.ACTION_UP) {
-            val x = event.x
-            val y = event.y
-            for (i in 0 until 3) {
-                if (meterClipRects[i].contains(x, y)) {
-                    clipLatched[i] = false
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val now = System.currentTimeMillis()
+                if (now - lastTapMs < 280L) {
+                    zoomScale = 1f
+                    inspectSpecFrac = -1f
                     invalidate()
                     return true
                 }
-                if (meterReadoutRects[i].contains(x, y)) {
-                    meterPeakHold[i] = -90f
+                lastTapMs = now
+                if (innerRect.contains(event.x, event.y)) {
+                    inspectSpecFrac = ((event.x - innerRect.left) / max(1f, innerRect.width())).coerceIn(0f, 1f)
+                    invalidate()
+                    return true
+                } else if (inspectSpecFrac >= 0f) {
+                    inspectSpecFrac = -1f
                     invalidate()
                     return true
                 }
             }
-            if (meterAreaRect.contains(x, y)) {
-                clipLatched.fill(false)
-                invalidate()
-                return true
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 2) {
+                    val dx = event.getX(0) - event.getX(1)
+                    val dy = event.getY(0) - event.getY(1)
+                    prevPinchDist = kotlin.math.sqrt(dx * dx + dy * dy)
+                }
             }
-            for (i in 0 until 8) {
-                if (btnRects[i].contains(x, y)) {
-                    when (i) {
-                        0 -> lfResOn = !lfResOn
-                        1 -> weightA = !weightA
-                        2 -> frozen = !frozen
-                        3 -> showMax = !showMax
-                        4 -> peakHold = !peakHold
-                        5 -> { localPeak.fill(-85f); phaseMaxBins.fill(0f); clipLatched.fill(false); meterPeakHold.fill(-90f) }
-                        6 -> detectPeak = !detectPeak
-                        7 -> fastResponse = !fastResponse
-                    }
+            MotionEvent.ACTION_MOVE -> {
+                if (event.pointerCount >= 2 && prevPinchDist > 10f) {
+                    val dx = event.getX(0) - event.getX(1)
+                    val dy = event.getY(0) - event.getY(1)
+                    val dist = kotlin.math.sqrt(dx * dx + dy * dy)
+                    zoomScale = (zoomScale * (dist / prevPinchDist)).coerceIn(1f, 4f)
+                    prevPinchDist = dist
+                    invalidate()
+                    return true
+                } else if (event.pointerCount == 1 && inspectSpecFrac >= 0f && innerRect.width() > 1f) {
+                    inspectSpecFrac = ((event.x - innerRect.left) / max(1f, innerRect.width())).coerceIn(0f, 1f)
                     invalidate()
                     return true
                 }
             }
         }
-        return true
-    }
-
-    private fun drawPazBackdrop(canvas: Canvas, rect: RectF) {
-        pazGradPaint.shader = LinearGradient(
-            0f, rect.top, 0f, rect.bottom,
-            intArrayOf(Color.parseColor("#000E4A"), Color.parseColor("#000626"), Color.parseColor("#000010")),
-            floatArrayOf(0f, 0.55f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawRect(rect, pazGradPaint)
-        canvas.drawRect(rect, framePaint)
+        return super.onTouchEvent(event)
     }
 
     override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        canvas.drawRect(0f, 0f, w, h, bgPaint)
+        if (w <= 0f || h <= 0f) return
+        drawAmbientBg(canvas, w, h, pal, bgPaint)
 
-        val isLandscape = w > h * 1.15f
-        val pad = if (isLandscape) 8f else 12f
-        val mBg = Paint().apply { color = Color.parseColor("#181C22") }
+        val pad = 10f
+        if (w > h) {
+            // Modern Landscape: Spectrum (62%) | Correlation + Phase Fan (28%) | L/M/R (10%)
+            val meterW = max(72f, min(110f, w * 0.095f))
+            val midW = (w - meterW - pad * 4f) * 0.31f
+            val specW = w - meterW - midW - pad * 4f
 
-        val gridCols: Int
-        val gridRows: Int
-        val gridRect: RectF
+            val specRect = RectF(pad, pad, pad + specW, h - pad)
+            val midLeft = specRect.right + pad
+            val halfH = (h - pad * 3f) * 0.5f
+            val corrRect = RectF(midLeft, pad, midLeft + midW, pad + halfH)
+            val fanRect = RectF(midLeft, corrRect.bottom + pad, midLeft + midW, h - pad)
+            val meterRect = RectF(corrRect.right + pad, pad, w - pad, h - pad)
 
-        if (isLandscape) {
-            // Classic Waves PAZ pro landscape layout:
-            // - Right full-height column: tall slim 3 vertical meters
-            // - Left top: rainbow frequency spectrum
-            // - Left bottom: large SPD semicircle + roomy 2x4 (4 rows x 2 cols) control buttons
-            val meterW = (w * 0.165f).coerceIn(180f, 300f)
-            val leftW = w - meterW - pad * 3
-
-            val meterRect = RectF(w - pad - meterW, pad, w - pad, h - pad)
-            meterAreaRect.set(meterRect)
-            canvas.drawRect(meterRect, mBg)
-            canvas.drawRect(meterRect, framePaint)
-            drawThreeMeters(canvas, meterRect)
-
-            val specH = (h - pad * 3) * 0.54f
-            val specRect = RectF(pad, pad, pad + leftW, pad + specH)
-            drawPazBackdrop(canvas, specRect)
             drawSpectrum(canvas, specRect)
-
-            val bottomTop = specRect.bottom + pad
-            val bottomBottom = h - pad
-            val fanW = (leftW - pad) * 0.62f
-            val fanRect = RectF(pad, bottomTop, pad + fanW, bottomBottom)
-            drawPazBackdrop(canvas, fanRect)
+            drawCorrelationTimeline(canvas, corrRect)
             drawPhaseFan(canvas, fanRect)
-
-            gridRect = RectF(fanRect.right + pad, bottomTop, pad + leftW, bottomBottom)
-            gridCols = 2
-            gridRows = 4
+            drawLevelMeters(canvas, meterRect)
         } else {
-            val ctrlH = min(116f, h * 0.145f)
-            val bodyH = h - ctrlH - pad * 3
-
-            val specH = bodyH * 0.60f
-            val specRect = RectF(pad, pad, w - pad, pad + specH)
-            drawPazBackdrop(canvas, specRect)
+            // Portrait stack
+            val specH = h * 0.48f
+            val corrH = h * 0.17f
+            val specRect = RectF(pad, pad, w - pad, specH)
+            val corrRect = RectF(pad, specRect.bottom + pad, w - pad, specRect.bottom + pad + corrH)
+            val fanRect = RectF(pad, corrRect.bottom + pad, w - pad - 88f, h - pad)
+            val meterRect = RectF(fanRect.right + pad, corrRect.bottom + pad, w - pad, h - pad)
             drawSpectrum(canvas, specRect)
-
-            val bottomTop = specRect.bottom + pad
-            val bottomBottom = pad + bodyH
-            val fanW = (w - pad * 3) * 0.71f
-            val fanRect = RectF(pad, bottomTop, pad + fanW, bottomBottom)
-            drawPazBackdrop(canvas, fanRect)
+            drawCorrelationTimeline(canvas, corrRect)
             drawPhaseFan(canvas, fanRect)
-
-            val meterRect = RectF(fanRect.right + pad, bottomTop, w - pad, bottomBottom)
-            meterAreaRect.set(meterRect)
-            canvas.drawRect(meterRect, mBg)
-            canvas.drawRect(meterRect, framePaint)
-            drawThreeMeters(canvas, meterRect)
-
-            gridRect = RectF(pad, pad * 2 + bodyH, w - pad, h - pad)
-            gridCols = 4
-            gridRows = 2
-        }
-
-        // Control button grid (4x2 portrait, 2x4 landscape)
-        val btnGap = 6f
-        val bw = (gridRect.width() - btnGap * (gridCols - 1)) / gridCols
-        val bh = (gridRect.height() - btnGap * (gridRows - 1)) / gridRows
-        val btnTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = (bh * 0.42f).coerceIn(14f, 26f)
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
-        val bfm = btnTextPaint.fontMetrics
-        for (i in 0 until 8) {
-            val row = i / gridCols
-            val col = i % gridCols
-            val l = gridRect.left + col * (bw + btnGap)
-            val t = gridRect.top + row * (bh + btnGap)
-            val r = RectF(l, t, l + bw, t + bh)
-            btnRects[i].set(r)
-            val active = isButtonActive(i)
-            val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = if (active) Color.parseColor("#0E4A66") else Color.parseColor("#21262D")
-            }
-            canvas.drawRoundRect(r, 8f, 8f, bp)
-            val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 1.6f
-                color = if (active) Color.parseColor("#38BDF8") else Color.parseColor("#3B4758")
-            }
-            canvas.drawRoundRect(r, 8f, 8f, border)
-            btnTextPaint.color = if (active) Color.parseColor("#E0F7FA") else Color.parseColor("#C9D1D9")
-            canvas.drawText(btnLabels[i], r.centerX(), r.centerY() - (bfm.ascent + bfm.descent) * 0.5f, btnTextPaint)
+            drawLevelMeters(canvas, meterRect)
         }
     }
 
     private fun drawSpectrum(canvas: Canvas, rect: RectF) {
-        val inner = RectF(rect.left + 40f, rect.top + 14f, rect.right - 14f, rect.bottom - 28f)
-        textPaint.color = Color.parseColor("#B8C4D8")
-        textPaint.textSize = 18f
-        textPaint.textAlign = Paint.Align.RIGHT
+        drawFrostedCard(canvas, rect, 16f, pal, panelBgPaint, panelBorderPaint)
+
+        innerRect.set(rect.left + 44f, rect.top + 16f, rect.right - 38f, rect.bottom - 28f)
+        if (innerRect.width() <= 10f || innerRect.height() <= 10f) return
+
+        // dB grid lines + left/right ticks (0 .. -80)
+        textPaint.textSize = 13f
         val fm = textPaint.fontMetrics
-        val dbLevels = floatArrayOf(0f, -20f, -40f, -60f, -80f)
-        for (db in dbLevels) {
-            val y = inner.top + ((0f - db) / 80f) * inner.height()
-            canvas.drawLine(inner.left, y, inner.right, y, gridBluePaint)
-            canvas.drawText("${db.toInt()}", inner.left - 6f, y - (fm.ascent + fm.descent) * 0.5f, textPaint)
+        val dbStep = 10f
+        var db = 0f
+        while (db >= -80f) {
+            val y = innerRect.top + ((0f - db) / 80f) * innerRect.height()
+            canvas.drawLine(innerRect.left, y, innerRect.right, y, gridPaint)
+            val label = "${db.toInt()}"
+            textPaint.color = Color.parseColor("#64748B")
+            textPaint.textAlign = Paint.Align.RIGHT
+            canvas.drawText(label, innerRect.left - 6f, y - (fm.ascent + fm.descent) * 0.5f, textPaint)
+            textPaint.textAlign = Paint.Align.LEFT
+            canvas.drawText(label, innerRect.right + 6f, y - (fm.ascent + fm.descent) * 0.5f, textPaint)
+            db -= dbStep
         }
 
-        // True log frequency axis aligned with MasterMeter.h (16 Hz .. 20 kHz)
-        // Leaves real 16k-20k headroom to the right of the 16k grid line and keeps labels aligned with FFT bands.
+        // True log frequency axis: 16 Hz .. 20 kHz headroom, NO "20k" label!
         val minF = 16f
         val maxF = 20000f
         val logSpan = ln(maxF / minF)
         val freqTicks = arrayOf(
             16f to "16", 31.25f to "31", 62.5f to "62", 125f to "125",
             250f to "250", 500f to "500", 1000f to "1k", 2000f to "2k",
-            4000f to "4k", 8000f to "8k", 16000f to "16k", 20000f to "20k"
+            4000f to "4k", 8000f to "8k", 16000f to "16k"
         )
         textPaint.textAlign = Paint.Align.CENTER
-        textPaint.textSize = 16f
+        textPaint.textSize = 13f
         for ((f, label) in freqTicks) {
             val frac = (ln(f / minF) / logSpan).coerceIn(0f, 1f)
-            val x = inner.left + frac * inner.width()
-            canvas.drawLine(x, inner.top, x, inner.bottom, gridBluePaint)
-            // Shift 20k slightly right/smaller or skip label overlap if 16k and 20k are close
-            if (f == 20000f) {
-                textPaint.textAlign = Paint.Align.RIGHT
-                textPaint.textSize = 13f
-                canvas.drawText(label, inner.right + 10f, inner.bottom + 20f, textPaint)
-                textPaint.textAlign = Paint.Align.CENTER
-                textPaint.textSize = 16f
-            } else {
-                canvas.drawText(label, x, inner.bottom + 20f, textPaint)
-            }
+            val x = innerRect.left + frac * innerRect.width()
+            canvas.drawLine(x, innerRect.top, x, innerRect.bottom, gridPaint)
+            canvas.drawText(label, x, innerRect.bottom + 18f, textPaint)
         }
 
-        // Legend (upper-left, matching PAZ)
-        val legPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = 18f
-            textAlign = Paint.Align.LEFT
-            typeface = Typeface.MONOSPACE
-        }
-        legPaint.color = Color.parseColor("#FFEE33")
-        canvas.drawText("• L+R", inner.left + 12f, inner.top + 18f, legPaint)
-        if (showMax) {
-            legPaint.color = Color.parseColor("#FF8811")
-            canvas.drawText("• Max L+R", inner.left + 88f, inner.top + 18f, legPaint)
+        // Smooth cubic Bezier spectrum curves
+        val visibleBands = max(16, (64f / zoomScale).toInt())
+        for (i in 0 until visibleBands) {
+            avgXs[i] = innerRect.left + (i.toFloat() / (visibleBands - 1)) * innerRect.width()
+            avgYs[i] = innerRect.top + ((0f - localAvg[i].coerceIn(-80f, 0f)) / 80f) * innerRect.height()
+            peakYs[i] = innerRect.top + ((0f - localPeak[i].coerceIn(-80f, 0f)) / 80f) * innerRect.height()
         }
 
         canvas.save()
-        canvas.clipRect(inner)
-        val visibleBands = max(16, (64f / zoomScale).toInt())
-        val avgPath = Path()
-        val avgFillPath = Path()
-        val maxPath = Path()
-        var lastX = inner.left
-        for (i in 0 until visibleBands) {
-            val x = inner.left + (i.toFloat() / (visibleBands - 1)) * inner.width()
-            val yAvg = inner.top + ((0f - localAvg[i].coerceIn(-80f, 0f)) / 80f) * inner.height()
-            val yMax = inner.top + ((0f - localPeak[i].coerceIn(-80f, 0f)) / 80f) * inner.height()
-            if (i == 0) {
-                avgPath.moveTo(x, yAvg)
-                avgFillPath.moveTo(x, inner.bottom)
-                avgFillPath.lineTo(x, yAvg)
-                maxPath.moveTo(x, yMax)
-            } else {
-                avgPath.lineTo(x, yAvg)
-                avgFillPath.lineTo(x, yAvg)
-                maxPath.lineTo(x, yMax)
-            }
-            lastX = x
-        }
-        avgFillPath.lineTo(lastX, inner.bottom)
-        avgFillPath.close()
+        canvas.clipRect(innerRect)
+        buildSmoothPath(avgXs, avgYs, visibleBands, avgPath, avgFillPath, innerRect.bottom)
+        buildSmoothPath(avgXs, peakYs, visibleBands, maxPath)
 
-        // Horizontal frequency-band rainbow gradient fill (Sub/Magenta -> Red -> Orange -> Yellow -> Green -> Cyan -> Blue)
         rainbowFillPaint.shader = LinearGradient(
-            inner.left, 0f, inner.right, 0f,
+            innerRect.left, 0f, innerRect.right, 0f,
             intArrayOf(
-                Color.parseColor("#B5A817B8"),
-                Color.parseColor("#B5C81E2E"),
-                Color.parseColor("#B5D86000"),
-                Color.parseColor("#B5B5A800"),
-                Color.parseColor("#B5009E1E"),
-                Color.parseColor("#B50098A8"),
-                Color.parseColor("#B51464D0"),
-                Color.parseColor("#B50D1C9E")
+                Color.parseColor("#A8A817B8"),
+                Color.parseColor("#A8C81E2E"),
+                Color.parseColor("#A8D86000"),
+                Color.parseColor("#A8B5A800"),
+                Color.parseColor("#A8009E1E"),
+                Color.parseColor("#A80098A8"),
+                Color.parseColor("#A81464D0"),
+                Color.parseColor("#A80D1C9E")
             ),
             floatArrayOf(0f, 0.17f, 0.30f, 0.43f, 0.56f, 0.72f, 0.87f, 1f),
             Shader.TileMode.CLAMP
@@ -843,221 +1312,231 @@ class PazAnalyzerView(context: Context) : View(context) {
         canvas.drawPath(avgPath, avgLinePaint)
         canvas.restore()
 
-        if (zoomScale > 1.05f) {
-            textPaint.textAlign = Paint.Align.RIGHT
-            textPaint.color = Color.parseColor("#FFEE33")
-            canvas.drawText(String.format(Locale.US, "ZOOM %.1fx (双击重置)", zoomScale), inner.right - 8f, inner.top + 22f, textPaint)
+        // Minimal legend
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 13f
+        textPaint.color = Color.parseColor("#FFEE44")
+        canvas.drawText("• L+R", innerRect.left + 8f, innerRect.top + 16f, textPaint)
+        if (showMax) {
+            textPaint.color = Color.parseColor("#FF8822")
+            canvas.drawText("• Max", innerRect.left + 64f, innerRect.top + 16f, textPaint)
+        }
+        // Touch crosshair inspector: exact Hz + Live dB + Max dB
+        if (inspectSpecFrac >= 0f) {
+            val ix = innerRect.left + inspectSpecFrac * innerRect.width()
+            val freqHz = minF * kotlin.math.exp(inspectSpecFrac * logSpan)
+            val bandIdx = ((inspectSpecFrac * (visibleBands - 1)).toInt()).coerceIn(0, visibleBands - 1)
+            val liveDb = localAvg[bandIdx].coerceIn(-80f, 0f)
+            val maxDb = localPeak[bandIdx].coerceIn(-80f, 0f)
+            val iy = innerRect.top + ((0f - liveDb) / 80f) * innerRect.height()
+
+            canvas.drawLine(ix, innerRect.top, ix, innerRect.bottom, zeroLineOrGrid(pal))
+            canvas.drawLine(innerRect.left, iy, innerRect.right, iy, zeroLineOrGrid(pal))
+            barPaint.color = Color.parseColor("#55FFEE44")
+            canvas.drawCircle(ix, iy, 10f, barPaint)
+            barPaint.color = if (pal.isDark) Color.parseColor("#FFEE44") else pal.teal
+            canvas.drawCircle(ix, iy, 4.5f, barPaint)
+
+            val fStr = if (freqHz >= 1000f) String.format(Locale.US, "%.2f kHz", freqHz / 1000f)
+                       else String.format(Locale.US, "%.0f Hz", freqHz)
+            val tip = String.format(Locale.US, "%s  |  %.1f dB  (Max %.1f)", fStr, liveDb, maxDb)
+            textPaint.textSize = 12f
+            val tw = textPaint.measureText(tip) + 20f
+            val bx = (ix - tw * 0.5f).coerceIn(innerRect.left + 4f, innerRect.right - tw - 4f)
+            val by = (iy - 36f).coerceIn(innerRect.top + 4f, innerRect.bottom - 30f)
+            val tipRect = RectF(bx, by, bx + tw, by + 26f)
+            drawFrostedCard(canvas, tipRect, 8f, pal, panelBgPaint, panelBorderPaint)
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.color = pal.textPrimary
+            canvas.drawText(tip, bx + tw * 0.5f, by + 17f, textPaint)
+        }
+    }
+
+    private fun drawCorrelationTimeline(canvas: Canvas, rect: RectF) {
+        drawFrostedCard(canvas, rect, 16f, pal, panelBgPaint, panelBorderPaint)
+
+        val l = rect.left + 30f
+        val r = rect.right - 12f
+        val t = rect.top + 16f
+        val b = rect.bottom - 14f
+        val midY = t + (b - t) * 0.5f
+
+        // Subtle green safe zone tint (+1..0) & red warning tint (0..-1)
+        canvas.drawRect(l, t, r, midY, corrPosFillPaint.apply { color = Color.parseColor("#1422C55E") })
+        canvas.drawRect(l, midY, r, b, corrNegFillPaint.apply { color = Color.parseColor("#14EF4444") })
+        canvas.drawLine(l, midY, r, midY, zeroLinePaint)
+
+        textPaint.textSize = 12f
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.color = Color.parseColor("#34D399")
+        canvas.drawText("+1", l - 5f, t + 10f, textPaint)
+        textPaint.color = Color.parseColor("#94A3B8")
+        canvas.drawText("0", l - 5f, midY + 4f, textPaint)
+        textPaint.color = Color.parseColor("#F87171")
+        canvas.drawText("-1", l - 5f, b, textPaint)
+
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.color = Color.parseColor("#34D399")
+        canvas.drawText("CORRELATION", r - 4f, t + 12f, textPaint)
+
+        if (corrCount > 1) {
+            val w = max(1f, r - l)
+            val halfH = (b - t) * 0.5f
+            for (i in 0 until corrCount) {
+                corrXs[i] = l + (i.toFloat() / max(1, corrCap - 1)) * w
+                corrYs[i] = midY - corrHist[i] * halfH
+            }
+            // Draw segment-by-segment: green when >= 0, glowing red + fill when < 0 (anti-phase!)
+            canvas.save()
+            canvas.clipRect(l, t, r, b)
+            corrNegFillPaint.color = Color.parseColor("#55EF4444")
+            for (i in 0 until corrCount - 1) {
+                val c0 = corrHist[i]
+                val c1 = corrHist[i + 1]
+                val isNeg = (c0 < 0f || c1 < 0f)
+                corrLinePaint.color = Color.parseColor(if (isNeg) "#F87171" else "#34D399")
+                canvas.drawLine(corrXs[i], corrYs[i], corrXs[i + 1], corrYs[i + 1], corrLinePaint)
+                if (isNeg) {
+                    corrNegFillPath.reset()
+                    corrNegFillPath.moveTo(corrXs[i], midY)
+                    corrNegFillPath.lineTo(corrXs[i], max(midY, corrYs[i]))
+                    corrNegFillPath.lineTo(corrXs[i + 1], max(midY, corrYs[i + 1]))
+                    corrNegFillPath.lineTo(corrXs[i + 1], midY)
+                    corrNegFillPath.close()
+                    canvas.drawPath(corrNegFillPath, corrNegFillPaint)
+                }
+            }
+            canvas.restore()
         }
     }
 
     private fun drawPhaseFan(canvas: Canvas, rect: RectF) {
+        drawFrostedCard(canvas, rect, 16f, pal, panelBgPaint, panelBorderPaint)
+
         val cx = rect.centerX()
-        val baseY = rect.bottom - 30f
-        val availH = (baseY - (rect.top + 22f)).coerceAtLeast(40f)
-        val availW = (rect.width() * 0.46f).coerceAtLeast(40f)
-        val fanR = min(availW, availH)
+        val baseY = rect.bottom - 24f
+        val maxR = min(rect.width() * 0.44f, (rect.height() - 36f) * 0.92f)
+        if (maxR <= 10f) return
 
-        // Concentric semicircles: blue inside -60..+60 deg, red only beyond ±60 deg (Waves PAZ Manual p.6)
-        val ringFracs = floatArrayOf(0.25f, 0.50f, 0.75f, 1.0f)
-        for (i in ringFracs.indices) {
-            val r = fanR * ringFracs[i]
-            val rr = RectF(cx - r, baseY - r, cx + r, baseY + r)
-            // Left Anti-Phase danger zone (>60°: 180..210)
-            canvas.drawArc(rr, 180f, 30f, false, gridRedArcPaint)
-            // Main zone (-60..+60: 210..330)
-            canvas.drawArc(rr, 210f, 120f, false, gridBlueArcPaint)
-            // Right Anti-Phase danger zone (>60°: 330..360)
-            canvas.drawArc(rr, 330f, 30f, false, gridRedArcPaint)
+        // Semicircle grid
+        val arcRect = RectF()
+        for (k in 1..4) {
+            val r = maxR * (k / 4f)
+            arcRect.set(cx - r, baseY - r, cx + r, baseY + r)
+            fanArcPaint.color = Color.parseColor("#25344A")
+            canvas.drawArc(arcRect, 180f, 180f, false, fanArcPaint)
         }
-        // Bottom baseline
-        canvas.drawLine(cx - fanR, baseY, cx + fanR, baseY, gridBluePaint)
+        // Baseline red Anti-Phase guide
+        fanArcPaint.color = Color.parseColor("#99EF4444")
+        canvas.drawLine(cx - maxR, baseY, cx + maxR, baseY, fanArcPaint)
 
-        // Radial guide lines: ±45° dashed blue (Left/Right boundary) + 0° center dashed blue
-        for (deg in floatArrayOf(-45f, 0f, 45f)) {
-            val rad = (270f + deg) * (PI / 180.0)
-            canvas.drawLine(cx, baseY, cx + cos(rad).toFloat() * fanR, baseY + sin(rad).toFloat() * fanR, gridDashBluePaint)
+        // Stereo angle guide lines
+        fanArcPaint.color = Color.parseColor("#25344A")
+        for (angDeg in intArrayOf(45, 90, 135)) {
+            val rad = Math.toRadians(angDeg.toDouble())
+            canvas.drawLine(cx, baseY, cx + (cos(rad) * maxR).toFloat(), baseY - (sin(rad) * maxR).toFloat(), fanArcPaint)
         }
 
-        // Real-time PAZ Position spiky silver-grey translucent polygon
-        val livePath = Path()
-        livePath.moveTo(cx, baseY)
-        for (b in 0 until phaseBinsCount) {
-            val t = b.toFloat() / (phaseBinsCount - 1)
-            val deg = -90f + t * 180f
-            val rad = (270f + deg) * (PI / 180.0)
-            val r = phaseBins[b].coerceIn(0f, 1f) * fanR
-            livePath.lineTo(cx + cos(rad).toFloat() * r, baseY + sin(rad).toFloat() * r)
-        }
-        livePath.lineTo(cx, baseY)
-        livePath.close()
-
-        val liveFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.FILL
-            color = Color.parseColor("#8C6F7A94")
-        }
-        canvas.drawPath(livePath, liveFill)
-
-        // Bright orange Max memory contour outline (matching Waves PAZ Position)
-        if (showMax) {
-            val maxPath = Path()
-            var started = false
-            for (b in 0 until phaseBinsCount) {
-                val t = b.toFloat() / (phaseBinsCount - 1)
-                val deg = -90f + t * 180f
-                val rad = (270f + deg) * (PI / 180.0)
-                val r = phaseMaxBins[b].coerceIn(0f, 1f) * fanR
-                val px = cx + cos(rad).toFloat() * r
-                val py = baseY + sin(rad).toFloat() * r
-                if (!started) {
-                    maxPath.moveTo(px, py)
-                    started = true
-                } else {
-                    maxPath.lineTo(px, py)
-                }
+        // Phase memory (peak hold) envelope + live dynamic phase trace in modern palette
+        val n = localPhaseAvg.size
+        if (n > 1) {
+            val antiPhase = snap.phaseCorr < 0f
+            // 1. Phase peak-hold memory fill & outline
+            corrPosPath.reset()
+            corrPosPath.moveTo(cx, baseY)
+            for (i in 0 until n) {
+                val frac = i.toFloat() / (n - 1)
+                val ang = PI * (1.0 - frac)
+                val db = localPhasePeak[i].coerceIn(-80f, 0f)
+                val r = ((db + 80f) / 80f) * maxR
+                corrPosPath.lineTo(cx + (cos(ang) * r).toFloat(), baseY - (sin(ang) * r).toFloat())
             }
-            val maxStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                style = Paint.Style.STROKE
-                strokeWidth = 2.6f
-                strokeJoin = Paint.Join.ROUND
-                color = Color.parseColor("#FF8811")
+            corrPosPath.lineTo(cx, baseY)
+            corrPosPath.close()
+            barPaint.color = if (antiPhase) Color.parseColor("#24F87171") else Color.parseColor("#2238BDF8")
+            canvas.drawPath(corrPosPath, barPaint)
+            fanTracePaint.strokeWidth = 1.4f
+            fanTracePaint.color = if (antiPhase) Color.parseColor("#99F87171") else Color.parseColor("#8860A5FA")
+            canvas.drawPath(corrPosPath, fanTracePaint)
+
+            // 2. Live smooth dynamic phase trace + glow
+            corrPosPath.reset()
+            for (i in 0 until n) {
+                val frac = i.toFloat() / (n - 1)
+                val ang = PI * (1.0 - frac)
+                val db = localPhaseAvg[i].coerceIn(-80f, 0f)
+                val r = ((db + 80f) / 80f) * maxR
+                val px = cx + (cos(ang) * r).toFloat()
+                val py = baseY - (sin(ang) * r).toFloat()
+                if (i == 0) corrPosPath.moveTo(px, py) else corrPosPath.lineTo(px, py)
             }
-            canvas.drawPath(maxPath, maxStroke)
+            fanTracePaint.strokeWidth = 5.0f
+            fanTracePaint.color = if (antiPhase) Color.parseColor("#33F87171") else Color.parseColor("#3338BDF8")
+            canvas.drawPath(corrPosPath, fanTracePaint)
+            fanTracePaint.strokeWidth = 2.2f
+            fanTracePaint.color = if (antiPhase) Color.parseColor("#F87171") else Color.parseColor("#38BDF8")
+            canvas.drawPath(corrPosPath, fanTracePaint)
         }
 
-        // Corner labels: Left / Right / Anti Phase (red)
-        val lblPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#B8C4D8")
-            textSize = 18f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
-        lblPaint.textAlign = Paint.Align.LEFT
-        canvas.drawText("Left", rect.left + 10f, rect.top + 24f, lblPaint)
-        lblPaint.textAlign = Paint.Align.RIGHT
-        canvas.drawText("Right", rect.right - 10f, rect.top + 24f, lblPaint)
-
-        val antiPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#E53935")
-            textSize = 15f
-            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        }
-        antiPaint.textAlign = Paint.Align.LEFT
-        canvas.drawText("Anti Phase", rect.left + 10f, baseY - 8f, antiPaint)
-        antiPaint.textAlign = Paint.Align.RIGHT
-        canvas.drawText("Anti Phase", rect.right - 10f, baseY - 8f, antiPaint)
-
-        // Bottom horizontal axis dB labels: 0 -20 -40 -60 -80 -60 -40 -20 0
-        val axisLbl = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#C9D1D9")
-            textAlign = Paint.Align.CENTER
-            textSize = 14f
-            typeface = Typeface.MONOSPACE
-        }
-        val axisMarks = arrayOf(
-            -1.0f to "0", -0.75f to "-20", -0.50f to "-40", -0.25f to "-60",
-            0.0f to "-80",
-            0.25f to "-60", 0.50f to "-40", 0.75f to "-20", 1.0f to "0"
-        )
-        for ((frac, txt) in axisMarks) {
-            canvas.drawText(txt, cx + frac * fanR, rect.bottom - 8f, axisLbl)
-        }
+        textPaint.textSize = 13f
+        textPaint.color = Color.parseColor("#94A3B8")
+        textPaint.textAlign = Paint.Align.LEFT
+        canvas.drawText("Left", rect.left + 12f, rect.top + 20f, textPaint)
+        textPaint.textAlign = Paint.Align.RIGHT
+        canvas.drawText("Right", rect.right - 12f, rect.top + 20f, textPaint)
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = Color.parseColor("#F87171")
+        canvas.drawText("Anti Phase", cx, rect.bottom - 7f, textPaint)
     }
 
-    private fun drawThreeMeters(canvas: Canvas, rect: RectF) {
-        val peaks = floatArrayOf(snap.truePeakL, sumDbMinus6(snap.truePeakL, snap.truePeakR), snap.truePeakR)
-        val vals = if (detectPeak) peaks else floatArrayOf(snap.rmsL, snap.rmsM, snap.rmsR)
-        val sidePad = 30f
-        val innerLeft = rect.left + sidePad
-        val innerRight = rect.right - sidePad
-        val innerW = (innerRight - innerLeft).coerceAtLeast(36f)
-        val colW = innerW / 3f
-        val clipH = 8f
-        val barTop = rect.top + 18f
-        val readoutH = 26f
-        val barBottom = rect.bottom - readoutH - 12f
-        val barH = (barBottom - barTop).coerceAtLeast(24f)
+    private fun drawLevelMeters(canvas: Canvas, rect: RectF) {
+        drawFrostedCard(canvas, rect, 16f, pal, panelBgPaint, panelBorderPaint)
 
-        // Dual-side 0..-39 dB ticks (matching Waves PAZ Analyzer meters)
-        val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#D8DEE9")
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-        }
-        val tfm = tickPaint.fontMetrics
-        val stepDbs = intArrayOf(0, -6, -12, -18, -24, -30, -36, -39)
-        for (db in stepDbs) {
-            val y = barTop + ((0f - db) / 39f) * barH
-            val ty = y - (tfm.ascent + tfm.descent) * 0.5f
-            tickPaint.textAlign = Paint.Align.RIGHT
-            canvas.drawText("$db", innerLeft - 4f, ty, tickPaint)
-            tickPaint.textAlign = Paint.Align.LEFT
-            canvas.drawText("$db", innerRight + 4f, ty, tickPaint)
-        }
+        val l = rect.left + 10f
+        val r = rect.right - 28f
+        val t = rect.top + 24f
+        val b = rect.bottom - 14f
+        val barH = max(1f, b - t)
+        val gap = 6f
+        val barW = max(6f, (r - l - gap * 2f) / 3f)
+        val labels = arrayOf("L", "M", "R")
+        val vals = floatArrayOf(snap.rmsL, snap.rmsM, snap.rmsR)
 
-        val trackP = Paint().apply { color = Color.parseColor("#4B515C") }
-        val borderP = Paint().apply {
-            style = Paint.Style.STROKE
-            strokeWidth = 1.4f
-            color = Color.parseColor("#111318")
-        }
-        val numBg = Paint().apply { color = Color.parseColor("#0A0C10") }
-        val numTxt = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textAlign = Paint.Align.CENTER
-            textSize = 14f
-            typeface = Typeface.MONOSPACE
-        }
-        val nfm = numTxt.fontMetrics
-
+        textPaint.textSize = 12f
+        textPaint.textAlign = Paint.Align.CENTER
         for (i in 0 until 3) {
-            val cx = innerLeft + colW * (i + 0.5f)
-            val bw = colW * 0.66f
-            val barLeft = cx - bw * 0.5f
-            val barRight = cx + bw * 0.5f
+            val bx = l + i * (barW + gap)
+            textPaint.color = Color.parseColor("#94A3B8")
+            canvas.drawText(labels[i], bx + barW * 0.5f, rect.top + 16f, textPaint)
 
-            // Clip indicator cap above meter
-            val clipRect = RectF(barLeft, barTop - clipH - 3f, barRight, barTop - 3f)
-            meterClipRects[i].set(clipRect.left - 4f, clipRect.top - 4f, clipRect.right + 4f, clipRect.bottom + 4f)
-            val clipP = Paint().apply {
-                color = if (clipLatched[i]) Color.parseColor("#FF1F1F") else Color.parseColor("#2A0A0A")
-            }
-            canvas.drawRect(clipRect, clipP)
-            canvas.drawRect(clipRect, borderP)
-
-            // Meter background
-            val bg = RectF(barLeft, barTop, barRight, barBottom)
-            canvas.drawRect(bg, trackP)
-            canvas.drawRect(bg, borderP)
-
-            // Filled level bar: L/R yellow->orange, L+R blue->violet
-            val norm = ((vals[i] - (-39f)) / 39f).coerceIn(0f, 1f)
-            val fillTop = barBottom - norm * barH
-            val fg = Paint().apply {
-                shader = if (i == 1) {
-                    LinearGradient(
-                        0f, barTop, 0f, barBottom,
-                        Color.parseColor("#4C5CFF"), Color.parseColor("#9AAEFF"),
-                        Shader.TileMode.CLAMP
-                    )
-                } else {
-                    LinearGradient(
-                        0f, barTop, 0f, barBottom,
-                        Color.parseColor("#FF6F00"), Color.parseColor("#FFD600"),
-                        Shader.TileMode.CLAMP
-                    )
+            // Segmented LED meter (0 .. -39 dB)
+            val segs = 28
+            val segGap = 2f
+            val segH = (barH - segGap * (segs - 1)) / segs
+            val norm = ((vals[i].coerceIn(-39f, 0f) + 39f) / 39f)
+            val litCount = (norm * segs).toInt()
+            for (s in 0 until segs) {
+                val sy = b - (s + 1) * segH - s * segGap
+                val lit = s < litCount
+                val frac = s.toFloat() / segs
+                barPaint.color = if (!lit) {
+                    pal.meterOff
+                } else when {
+                    frac > 0.85f -> Color.parseColor("#EF4444")
+                    frac > 0.68f -> Color.parseColor("#F59E0B")
+                    else -> Color.parseColor("#34D399")
                 }
+                canvas.drawRoundRect(bx, sy, bx + barW, sy + segH, 2f, 2f, barPaint)
             }
-            if (norm > 0.005f) {
-                canvas.drawRect(RectF(barLeft + 1f, fillTop, barRight - 1f, barBottom - 1f), fg)
-            }
+        }
 
-            // Peak-hold readout box underneath each bar (tap individual box to reset)
-            val box = RectF(barLeft - 3f, barBottom + 6f, barRight + 3f, barBottom + 6f + readoutH)
-            meterReadoutRects[i].set(box.left - 4f, box.top - 4f, box.right + 4f, box.bottom + 4f)
-            canvas.drawRect(box, numBg)
-            canvas.drawRect(box, borderP)
-            numTxt.color = if (i == 1) Color.parseColor("#40C4FF") else Color.parseColor("#FFAB40")
-            val holdVal = meterPeakHold[i]
-            val valStr = if (holdVal <= -89f) "-∞" else String.format(Locale.US, "%.1f", holdVal)
-            canvas.drawText(valStr, box.centerX(), box.centerY() - (nfm.ascent + nfm.descent) * 0.5f, numTxt)
+        // Right scale ticks
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 10f
+        textPaint.color = Color.parseColor("#64748B")
+        for (db in intArrayOf(0, -6, -12, -18, -24, -30, -39)) {
+            val y = t + ((0f - db) / 39f) * barH + 3f
+            canvas.drawText("$db", r + 4f, y, textPaint)
         }
     }
 }

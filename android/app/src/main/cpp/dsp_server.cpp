@@ -972,7 +972,7 @@ Java_com_remotejsfx_dsp_MainActivity_getMeterFrame(JNIEnv* env, jobject) {
         std::lock_guard<std::mutex> mlock(gMeterMutex);
         mf = gLastMeter;
     }
-    constexpr int kOutLen = 12 + remotejsfx::kMeterSpectrumBands * 2 + remotejsfx::kMeterPhaseBins;
+    constexpr int kOutLen = 12 + remotejsfx::kMeterSpectrumBands * 2 + remotejsfx::kMeterPhaseBins + 2;
     float out[kOutLen];
     out[0]  = mf.momentary_lufs;
     out[1]  = mf.short_term_lufs;
@@ -993,6 +993,8 @@ Java_com_remotejsfx_dsp_MainActivity_getMeterFrame(JNIEnv* env, jobject) {
     for (int i = 0; i < remotejsfx::kMeterPhaseBins; ++i) {
         out[12 + remotejsfx::kMeterSpectrumBands * 2 + i] = mf.phase_bins[i];
     }
+    out[kOutLen - 2] = mf.vocal_delta_db;
+    out[kOutLen - 1] = (mf.flags & 2u) ? (mf.vocal_active ? 2.0f : 1.0f) : 0.0f;
     jfloatArray arr = env->NewFloatArray(kOutLen);
     env->SetFloatArrayRegion(arr, 0, kOutLen, out);
     return arr;
@@ -1354,4 +1356,14 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxTakeAudioLevels(JNIEnv* env, jobject
     jfloatArray arr = env->NewFloatArray(2);
     env->SetFloatArrayRegion(arr, 0, 2, out);
     return arr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_setRemoteMonitorEnabled(JNIEnv*, jobject, jboolean enabled) {
+    uint8_t val = enabled ? 1 : 0;
+    std::lock_guard<std::mutex> flock(gClientFdMutex);
+    int cfd = gActiveClientFd.load();
+    if (cfd >= 0) {
+        sendPacket(cfd, remotejsfx::MsgType::MonitorCtrl, 0, 0, &val, 1);
+    }
 }

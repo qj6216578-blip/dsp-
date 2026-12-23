@@ -22,6 +22,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.PopupMenu
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
@@ -43,6 +44,7 @@ class MainActivity : AppCompatActivity() {
 
     external fun getDspStats(): DoubleArray
     external fun getMeterFrame(): FloatArray?
+    external fun setRemoteMonitorEnabled(enabled: Boolean)
     external fun pullMonitorAudio(dst: FloatArray): Int
     external fun sandboxSetEnabled(enabled: Boolean)
     external fun sandboxSetParams(params: FloatArray)
@@ -95,7 +97,7 @@ class MainActivity : AppCompatActivity() {
 
     // 1-click Phone Speaker Monitor (AudioTrack float32 stereo 48kHz)
     @Volatile private var monitorPlaying = false
-    @Volatile private var monitorVolume = 0.8f
+    @Volatile private var monitorVolume = 1.0f
     private var monitorThread: Thread? = null
     @Volatile private var sandboxAudioPlaying = false
     @Volatile private var sandboxAuditionUntilMs = 0L
@@ -122,7 +124,9 @@ class MainActivity : AppCompatActivity() {
                     stereoWidth = raw[10],
                     spectrumAvg = avg,
                     spectrumMax = mx,
-                    phaseBins = ph
+                    phaseBins = ph,
+                    vocalDeltaDb = if (raw.size >= 206) raw[204] else 0f,
+                    vocalState = if (raw.size >= 206) raw[205].toInt() else 0
                 )
                 // Always feed BOTH views so radar history, peak-hold, clip latches, and PAZ Max keep running in background
                 radarView.update(snap, redraw = (activeTab == 0))
@@ -225,8 +229,11 @@ class MainActivity : AppCompatActivity() {
     private fun startMonitorAudio() {
         if (monitorPlaying) return
         monitorPlaying = true
-        spkToggleBtn.text = "外放: 开"
-        spkToggleBtn.setBackgroundColor(Color.parseColor("#1F6FEB"))
+        try { setRemoteMonitorEnabled(true) } catch (_: Throwable) {}
+        if (::spkToggleBtn.isInitialized) {
+            spkToggleBtn.text = "外放: 开"
+            spkToggleBtn.setBackgroundColor(Color.parseColor("#1F6FEB"))
+        }
         monitorThread = Thread({
             val sr = 48000
             val minBuf = AudioTrack.getMinBufferSize(sr, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_FLOAT)
@@ -285,6 +292,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun stopMonitorAudio() {
         monitorPlaying = false
+        try { setRemoteMonitorEnabled(false) } catch (_: Throwable) {}
         try { monitorThread?.join(300) } catch (_: Throwable) {}
         monitorThread = null
         if (::spkToggleBtn.isInitialized) {
@@ -466,10 +474,76 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Throwable) {}
             }
         }
+        val clearMemBtn = Button(this).apply {
+            text = "清除"
+            textSize = 12f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                when (activeTab) {
+                    0 -> radarView.resetHistory()
+                    1 -> pazView.clearMemory()
+                    else -> sandboxView.invalidate()
+                }
+            }
+        }
+        val menuBtn = Button(this).apply {
+            text = "⋮ 菜单"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#243044"))
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32))
+            setOnClickListener { anchor ->
+                val pm = PopupMenu(this@MainActivity, anchor)
+                val menu = pm.menu
+                menu.add(0, 1, 0, (if (activeTab == 0) "● " else "○ ") + "雷达响度")
+                menu.add(0, 2, 1, (if (activeTab == 1) "● " else "○ ") + "频谱相位")
+                menu.add(0, 3, 2, (if (activeTab == 2) "● " else "○ ") + "空间沙盒")
+                menu.add(1, 10, 3, if (monitorPlaying) "✓ 外放监听 (已开启)" else "   外放监听 (1:1 直通)")
+                menu.add(1, 11, 4, "   重置历史 / 记忆")
+                menu.add(1, 12, 5, "   启动 DSP 服务")
+                menu.add(1, 13, 6, "   停止 DSP 服务")
+                if (activeTab == 1) {
+                    val opts = pazView.getOptionLabels()
+                    for (i in opts.indices) {
+                        val (label, on) = opts[i]
+                        menu.add(2, 100 + i, 10 + i, (if (on) "✓ " else "   ") + label)
+                    }
+                }
+                pm.setOnMenuItemClickListener { item ->
+                    when (item.itemId) {
+                        1 -> switchTab(0)
+                        2 -> switchTab(1)
+                        3 -> switchTab(2)
+                        10 -> if (monitorPlaying) stopMonitorAudio() else startMonitorAudio()
+                        11 -> {
+                            radarView.resetHistory()
+                            pazView.clearMemory()
+                        }
+                        12 -> startDspSvc(null)
+                        13 -> {
+                            stopMonitorAudio()
+                            try {
+                                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
+                                stopService(Intent(this@MainActivity, DspForegroundService::class.java))
+                            } catch (_: Throwable) {}
+                        }
+                        in 100..120 -> pazView.toggleOption(item.itemId - 100)
+                    }
+                    true
+                }
+                pm.show()
+            }
+        }
         topBar.addView(statusDot)
         topBar.addView(compactBarText)
-        topBar.addView(startBtn)
-        topBar.addView(stopBtn)
+        topBar.addView(clearMemBtn)
+        topBar.addView(menuBtn)
+        startBtn.visibility = View.GONE
+        stopBtn.visibility = View.GONE
         topBarView = topBar
         startBtnView = startBtn
         stopBtnView = stopBtn
@@ -592,6 +666,8 @@ class MainActivity : AppCompatActivity() {
         bottomBar.addView(resetBtn)
         bottomBarView = bottomBar
 
+        tabBar.visibility = View.GONE
+        bottomBar.visibility = View.GONE
         root.addView(topBar)
         root.addView(statsDrawer)
         root.addView(tabBar)
@@ -599,6 +675,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(bottomBar)
         setContentView(root)
         applyChromeLayout(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        applySystemTheme(isSystemDarkMode())
 
         handleAccessoryIntent(intent)
     }
@@ -625,14 +702,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isSystemDarkMode(cfg: Configuration = resources.configuration): Boolean {
+        return (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    private fun applySystemTheme(isDark: Boolean) {
+        if (::radarView.isInitialized) radarView.setDarkMode(isDark)
+        if (::pazView.isInitialized) pazView.setDarkMode(isDark)
+        if (::topBarView.isInitialized) {
+            topBarView.setBackgroundColor(Color.parseColor(if (isDark) "#0E141E" else "#7E8FA2"))
+        }
+        if (::compactBarText.isInitialized) {
+            compactBarText.setTextColor(Color.parseColor(if (isDark) "#E2E8F0" else "#111827"))
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applyChromeLayout(newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE)
+        applySystemTheme(isSystemDarkMode(newConfig))
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun applyChromeLayout(isLandscape: Boolean) {
+        tabBarView.visibility = View.GONE
+        bottomBarView.visibility = View.GONE
+        topBarView.setPadding(dp(10), dp(4), dp(10), dp(4))
+        compactBarText.textSize = if (isLandscape) 11f else 12f
+        return
         (tabRadar.parent as? android.view.ViewGroup)?.removeView(tabRadar)
         (tabPaz.parent as? android.view.ViewGroup)?.removeView(tabPaz)
         (tabSandbox.parent as? android.view.ViewGroup)?.removeView(tabSandbox)
