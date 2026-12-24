@@ -726,12 +726,17 @@ void handleMuxConnection(int fd) {
                 gLastSandboxInstanceId.store(hdr.instance_id, std::memory_order_relaxed);
                 gRemoteSandboxSeq.fetch_add(1, std::memory_order_release);
             }
-        } else if (type == remotejsfx::MsgType::MeterFrame && payload.size() >= sizeof(remotejsfx::MeterFramePayload)) {
-            std::lock_guard<std::mutex> mlock(gMeterMutex);
-            std::memcpy(&gLastMeter, payload.data(), sizeof(remotejsfx::MeterFramePayload));
-            gHasMeterFrame.store(true, std::memory_order_release);
-            gLastMeterMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+        } else if (type == remotejsfx::MsgType::MeterFrame) {
+            constexpr size_t kLegacyMeterSize = sizeof(remotejsfx::MeterFramePayload) - 8;
+            if (payload.size() >= kLegacyMeterSize) {
+                std::lock_guard<std::mutex> mlock(gMeterMutex);
+                std::memset(&gLastMeter, 0, sizeof(gLastMeter));
+                const size_t copyLen = std::min(payload.size(), sizeof(remotejsfx::MeterFramePayload));
+                std::memcpy(&gLastMeter, payload.data(), copyLen);
+                gHasMeterFrame.store(true, std::memory_order_release);
+                gLastMeterMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count(), std::memory_order_relaxed);
+            }
         } else if (type == remotejsfx::MsgType::MonitorAudio && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
             auto* ah = reinterpret_cast<const remotejsfx::AudioPayloadHeader*>(payload.data());
             const uint8_t* ptr = payload.data() + sizeof(*ah);

@@ -10,3 +10,8 @@ Offload JSFX audio DSP (`@init`, `@slider`, `@block`, `@sample`) from REAPER (ma
 - **Android DSP (`android/`)**:
   - Multi-client TCP server (`std::thread` per connection) supporting multiple REAPER tracks simultaneously.
   - Smoothed (~1.5s EMA) DSP CPU load and remaining headroom display.
+
+## Latest Downloads (GitHub Releases)
+- [Windows VST3 (`RemoteJSFX-Win64-VST3.zip`)](https://github.com/qj6216578-blip/dsp-/releases/download/latest/RemoteJSFX-Win64-VST3.zip)
+- [macOS Universal VST3 (`RemoteJSFX-macOS-VST3.zip`)](https://github.com/qj6216578-blip/dsp-/releases/download/latest/RemoteJSFX-macOS-VST3.zip)
+- [Android APK (`RemoteJSFX-Android-APK.apk`)](https://github.com/qj6216578-blip/dsp-/releases/download/latest/RemoteJSFX-Android-APK.apk)

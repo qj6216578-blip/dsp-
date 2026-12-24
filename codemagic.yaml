@@ -14,5 +14,22 @@ workflows:
       - name: Build VST3
         script: |
           cmake --build build --target RemoteJSFX_VST3 -j4
+      - name: Zip macOS VST3
+        script: |
+          VST3_PATH=$(find build/RemoteJSFX_artefacts -name "RemoteJSFX.vst3" -type d | head -n 1)
+          ditto -c -k --keepParent "$VST3_PATH" RemoteJSFX-macOS-VST3.zip
+      - name: Publish macOS VST3 to GitHub Latest Release (if GITHUB_TOKEN is set)
+        script: |
+          if [ -z "${GITHUB_TOKEN:-}" ]; then
+            echo "GITHUB_TOKEN not configured in Codemagic Environment variables; skipping GitHub Release upload."
+            exit 0
+          fi
+          REPO="qj6216578-blip/dsp-"
+          TAG="latest"
+          # Create the 'latest' release if it doesn't exist yet
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" --title "RemoteJSFX Latest Build" --latest
+          fi
+          gh release upload "$TAG" RemoteJSFX-macOS-VST3.zip --repo "$REPO" --clobber
     artifacts:
-      - build/RemoteJSFX_artefacts/**/VST3/RemoteJSFX.vst3/**
+      - RemoteJSFX-macOS-VST3.zip

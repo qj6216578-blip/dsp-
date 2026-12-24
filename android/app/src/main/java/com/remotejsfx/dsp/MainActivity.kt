@@ -517,8 +517,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val powerBtn = Button(this).apply {
-            text = "⏻"
-            textSize = 14f
+            text = "关"
+            textSize = 12f
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
@@ -824,6 +824,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateTopBarButtonStyles() {
         val textCol = Color.parseColor(if (isDarkUi) "#F1F5F9" else "#111827")
         if (::powerBtnView.isInitialized) {
+            powerBtnView.text = if (dspIsRunning) "开" else "关"
             powerBtnView.background = makeMacPillDrawable(isDarkUi, activeGreen = dspIsRunning)
             powerBtnView.setTextColor(
                 when {
