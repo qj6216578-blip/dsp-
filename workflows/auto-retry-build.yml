@@ -1,0 +1,86 @@
+name: Auto-Retry Build RemoteJSFX
+
+on:
+  workflow_run:
+    workflows: ["Build RemoteJSFX"]
+    types: [completed]
+  schedule:
+    # Check every 30 minutes until the latest build succeeds
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: auto-retry-build-remotejsfx
+  cancel-in-progress: false
+
+jobs:
+  check-and-retry:
+    runs-on: ubuntu-latest
+    # Skip if triggered by a run that already succeeded
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'success' }}
+    steps:
+      - name: Keep retrying queue-dropped jobs until build succeeds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Wait briefly after workflow_run completion so GitHub finishes updating job statuses
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            sleep 15
+          fi
+
+          RUN_JSON=$(gh run list \
+            --repo "$REPO" \
+            --workflow "Build RemoteJSFX" \
+            --limit 1 \
+            --json databaseId,status,conclusion,attempt,headBranch,workflowDatabaseId)
+
+          COUNT=$(echo "$RUN_JSON" | jq 'length')
+          if [ "$COUNT" -eq 0 ]; then
+            echo "No build.yml runs found. Exiting."
+            exit 0
+          fi
+
+          RUN_ID=$(echo "$RUN_JSON" | jq -r '.[0].databaseId')
+          STATUS=$(echo "$RUN_JSON" | jq -r '.[0].status')
+          CONCLUSION=$(echo "$RUN_JSON" | jq -r '.[0].conclusion')
+          ATTEMPT=$(echo "$RUN_JSON" | jq -r '.[0].attempt // 1')
+          BRANCH=$(echo "$RUN_JSON" | jq -r '.[0].headBranch // "main"')
+
+          echo "Latest run: id=$RUN_ID status=$STATUS conclusion=$CONCLUSION attempt=$ATTEMPT branch=$BRANCH"
+
+          if [ "$STATUS" != "completed" ]; then
+            echo "Run is still in progress or queued. Exiting."
+            exit 0
+          fi
+
+          if [ "$CONCLUSION" = "success" ]; then
+            echo "Latest build succeeded. Nothing to do."
+            exit 0
+          fi
+
+          # Inspect failed/cancelled jobs: retry indefinitely ONLY if runner acquisition timed out,
+          # was cancelled, or failed before any build step actually ran (avoids looping on real compile errors).
+          JOBS_JSON=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs")
+          RETRYABLE=$(echo "$JOBS_JSON" | jq -r '
+            [.jobs[] | select(.conclusion == "cancelled" or .conclusion == "timed_out" or
+              (.conclusion == "failure" and ((.steps | length) == 0 or
+                ([.steps[] | select(.conclusion == "failure")] | length) == 0)))]
+            | length')
+
+          echo "Retryable queue/timeout/cancelled jobs: $RETRYABLE"
+          if [ "$RETRYABLE" -gt 0 ]; then
+            echo "Rerunning failed jobs for run $RUN_ID (attempt $((ATTEMPT + 1)))..."
+            # If GitHub refuses to rerun a very old run ID, start a fresh run on the same branch
+            WF_ID=$(echo "$RUN_JSON" | jq -r '.[0].workflowDatabaseId // empty')
+            gh run rerun "$RUN_ID" --repo "$REPO" --failed || \
+              ( [ -n "$WF_ID" ] && gh workflow run "$WF_ID" --repo "$REPO" --ref "$BRANCH" )
+          else
+            echo "Failure appears to be a real build/code error (not a runner queue drop). Stopping auto-retry."
+          fi
