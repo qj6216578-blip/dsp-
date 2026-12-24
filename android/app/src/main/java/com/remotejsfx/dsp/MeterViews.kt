@@ -874,7 +874,7 @@ class LoudnessRadarView(context: Context) : View(context) {
         val gridLevels = floatArrayOf(0f, -1f, -6f, -12f, -24f, -36f)
         for (gl in gridLevels) {
             val y = tpToY(gl)
-            gridPaint.color = if (gl == -1f) Color.argb(170, 239, 68, 68) else pal.gridLine
+            gridPaint.color = if (gl == -1f) Color.argb(170, 239, 68, 68) else pal.grid
             gridPaint.strokeWidth = if (gl == -1f) 1.5f else 1f
             canvas.drawLine(innerL, y, innerR, y, gridPaint)
             textPaint.textAlign = Paint.Align.RIGHT
