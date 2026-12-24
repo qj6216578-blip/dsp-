@@ -343,7 +343,25 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                 for (uint16_t c = 0; c < ch; ++c) inst.inD[c][i] = inPtr[i * ch + c];
                 for (uint16_t c = ch; c < 4; ++c) inst.inD[c][i] = inst.inD[c % ch][i];
             }
-            if (inst.fx) {
+            if ((job.flags & remotejsfx::kFlagSandboxReverb) != 0) {
+                for (int c = 0; c < 2; ++c) {
+                    inst.inF[c].resize(n);
+                    inst.outF[c].resize(n);
+                    for (uint32_t i = 0; i < n; ++i)
+                        inst.inF[c][i] = static_cast<float>(inst.inD[c][i]);
+                }
+                {
+                    std::lock_guard<std::mutex> slk(gSandboxMapMutex);
+                    auto& eng = getOrCreateSandboxLocked(job.instanceId);
+                    eng.setEnabled(true);
+                    eng.processStereo(inst.inF[0].data(), inst.inF[1].data(),
+                                      inst.outF[0].data(), inst.outF[1].data(), static_cast<int>(n));
+                }
+                for (int c = 0; c < 2; ++c) {
+                    for (uint32_t i = 0; i < n; ++i)
+                        inst.outD[c][i] = static_cast<double>(inst.outF[c][i]);
+                }
+            } else if (inst.fx) {
                 const double* ins[4] = { inst.inD[0].data(), inst.inD[1].data(), inst.inD[2].data(), inst.inD[3].data() };
                 double* outs[2] = { inst.outD[0].data(), inst.outD[1].data() };
                 ysfx_process_double(inst.fx.get(), ins, outs, ch, 2, n);

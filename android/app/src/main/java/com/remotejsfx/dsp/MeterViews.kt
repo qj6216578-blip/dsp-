@@ -1,6 +1,7 @@
 package com.remotejsfx.dsp
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
@@ -8,6 +9,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
@@ -309,6 +311,12 @@ class LoudnessRadarView(context: Context) : View(context) {
     private val periodRects = Array(6) { RectF() }
     private val lastTimelineRect = RectF()
     private var inspectTimelineFrac = -1f // 0..1 when user taps/drags timeline
+    private val hideTimelineProbeRunnable = Runnable {
+        if (inspectTimelineFrac >= 0f) {
+            inspectTimelineFrac = -1f
+            invalidate()
+        }
+    }
     private val scratchRect = RectF()
     private val radarPath = Path()
     private val radarFillPath = Path()
@@ -499,10 +507,12 @@ class LoudnessRadarView(context: Context) : View(context) {
                     }
                 }
                 if (lastTimelineRect.contains(event.x, event.y) && timelineCount > 1) {
+                    removeCallbacks(hideTimelineProbeRunnable)
                     inspectTimelineFrac = ((event.x - lastTimelineRect.left) / max(1f, lastTimelineRect.width())).coerceIn(0f, 1f)
                     invalidate()
                     return true
                 } else if (inspectTimelineFrac >= 0f) {
+                    removeCallbacks(hideTimelineProbeRunnable)
                     inspectTimelineFrac = -1f
                     invalidate()
                     return true
@@ -510,8 +520,16 @@ class LoudnessRadarView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 if (inspectTimelineFrac >= 0f && lastTimelineRect.width() > 1f) {
+                    removeCallbacks(hideTimelineProbeRunnable)
                     inspectTimelineFrac = ((event.x - lastTimelineRect.left) / max(1f, lastTimelineRect.width())).coerceIn(0f, 1f)
                     invalidate()
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (inspectTimelineFrac >= 0f) {
+                    removeCallbacks(hideTimelineProbeRunnable)
+                    postDelayed(hideTimelineProbeRunnable, 2000L)
                     return true
                 }
             }
@@ -603,18 +621,25 @@ class LoudnessRadarView(context: Context) : View(context) {
             val gapSlots = if (isFull) max(10, radarCap / 24) else 0 // ~15 deg erase gap ahead of needle
             val arcRect = RectF()
             radarPath.reset()
-            var pathStarted = false
+            var hasPrev = false
+            var prevPx = 0f
+            var prevPy = 0f
 
-            // Draw oldest -> newest so fresh samples always sit visually on top
+            // Draw oldest -> newest so fresh samples always sit visually on top,
+            // and fade BOTH wedge fill AND trace line brightness with sweep age.
             for (k in 0 until radarFilled) {
                 val ageSlots = radarFilled - 1 - k
-                if (isFull && ageSlots > radarCap - gapSlots) continue // clean erase gap right ahead of needle
+                if (isFull && ageSlots > radarCap - gapSlots) {
+                    hasPrev = false // clean break across the erase gap right ahead of needle
+                    continue
+                }
                 val idx = (headIdx - ageSlots + radarCap) % radarCap
                 val lv = radarShortHist[idx]
                 val r = lufsToRadiusFrac(lv) * maxR
                 val angDeg = -90f + (idx.toFloat() / radarCap) * 360f
                 val age = ageSlots.toFloat() / max(1, radarCap - 1)
-                val alpha = (112f * (1f - age * 0.84f)).toInt().coerceIn(14, 120)
+                val fade = (1f - age * 0.84f).coerceIn(0.14f, 1f)
+                val alpha = (112f * fade).toInt().coerceIn(14, 120)
                 val wedgeColor = when {
                     lv > -6f -> Color.argb(alpha, 239, 68, 68)
                     lv > -14f -> Color.argb(alpha, 245, 158, 11)
@@ -628,16 +653,23 @@ class LoudnessRadarView(context: Context) : View(context) {
                 val rad = Math.toRadians(angDeg.toDouble())
                 val px = cx + (cos(rad) * r).toFloat()
                 val py = cy + (sin(rad) * r).toFloat()
-                if (!pathStarted) {
-                    radarPath.moveTo(px, py)
-                    pathStarted = true
-                } else {
-                    radarPath.lineTo(px, py)
+                if (hasPrev) {
+                    // Fresh head line is bright & glowing; older trail dims smoothly with the fill
+                    val lineAlpha = (245f * (0.14f + 0.86f * fade * fade)).toInt().coerceIn(28, 255)
+                    tracePaint.color = Color.argb(lineAlpha, 60, 230, 184)
+                    if (fade > 0.52f) {
+                        val glowAlpha = ((fade - 0.52f) / 0.48f * 78f).toInt().coerceIn(0, 82)
+                        traceGlowPaint.color = Color.argb(glowAlpha, 60, 230, 184)
+                        canvas.drawLine(prevPx, prevPy, px, py, traceGlowPaint)
+                    }
+                    canvas.drawLine(prevPx, prevPy, px, py, tracePaint)
                 }
+                prevPx = px
+                prevPy = py
+                hasPrev = true
             }
-            // Soft outer glow + crisp live trace
-            canvas.drawPath(radarPath, traceGlowPaint)
-            canvas.drawPath(radarPath, tracePaint)
+            tracePaint.color = Color.parseColor("#3CE6B8")
+            traceGlowPaint.color = Color.parseColor("#333CE6B8")
 
             // Smooth radiating sweep beam trailing behind the rotating clock needle
             sweepBeamPaint.shader = SweepGradient(
@@ -1246,16 +1278,24 @@ class PazAnalyzerView(context: Context) : View(context) {
         for (c in specHist) c.fill(-90f)
         specHistWrite = 0
         specHistFilled = 0
+        specPixels?.fill(Color.parseColor("#070B12"))
+        specBitmap?.eraseColor(Color.parseColor("#070B12"))
         invalidate()
     }
 
     private var rmsMode = false
     private var spectrogramMode = false
-    private val specHistCols = 160
+    private val specHistCols = 320
+    private val specBmpH = 256
     private val specHist = Array(specHistCols) { FloatArray(64) { -90f } }
     private var specHistWrite = 0
     private var specHistFilled = 0
     private var lastSpecHistMs = 0L
+    private var specBitmap: Bitmap? = null
+    private var specPixels: IntArray? = null
+    private val specColBuf = IntArray(specBmpH)
+    private val specBmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val specSrcRect = Rect(0, 0, specHistCols, specBmpH)
     private val hideProbeRunnable = Runnable {
         if (inspectSpecFrac >= 0f) {
             inspectSpecFrac = -1f
@@ -1342,12 +1382,40 @@ class PazAnalyzerView(context: Context) : View(context) {
                 localPhasePeak[i] = max(ph, localPhasePeak[i] - phaseDrop)
             }
         }
-        if (now - lastSpecHistMs >= 45L) {
+        if (now - lastSpecHistMs >= 28L) {
             lastSpecHistMs = now
             val dst = specHist[specHistWrite]
             System.arraycopy(localAvg, 0, dst, 0, 64)
             specHistWrite = (specHistWrite + 1) % specHistCols
             if (specHistFilled < specHistCols) specHistFilled++
+
+            // Push one smooth linearly-interpolated column directly into rolling Bitmap
+            var bmp = specBitmap
+            var px = specPixels
+            if (bmp == null || px == null) {
+                bmp = Bitmap.createBitmap(specHistCols, specBmpH, Bitmap.Config.ARGB_8888)
+                px = IntArray(specHistCols * specBmpH)
+                val bg = Color.parseColor("#070B12")
+                px.fill(bg)
+                bmp.setPixels(px, 0, specHistCols, 0, 0, specHistCols, specBmpH)
+                specBitmap = bmp
+                specPixels = px
+            }
+            for (row in 0 until specBmpH) {
+                val frac = (specBmpH - 1 - row).toFloat() / (specBmpH - 1).toFloat()
+                val fIdx = frac * 63f
+                val i0 = fIdx.toInt().coerceIn(0, 62)
+                val t = fIdx - i0
+                val db = localAvg[i0] * (1f - t) + localAvg[i0 + 1] * t
+                specColBuf[row] = if (db < -80f) Color.parseColor("#070B12") else spectrogramColor(db)
+            }
+            // Shift bitmap pixels left by 1 column (fast arraycopy) and write newest column at right edge
+            for (row in 0 until specBmpH) {
+                val rowOff = row * specHistCols
+                System.arraycopy(px, rowOff + 1, px, rowOff, specHistCols - 1)
+                px[rowOff + specHistCols - 1] = specColBuf[row]
+            }
+            bmp.setPixels(px, 0, specHistCols, 0, 0, specHistCols, specBmpH)
         }
         if (now - lastCorrMs >= 65L) {
             lastCorrMs = now
@@ -1496,25 +1564,9 @@ class PazAnalyzerView(context: Context) : View(context) {
         barPaint.color = Color.parseColor("#070B12")
         canvas.drawRect(innerRect, barPaint)
 
-        if (specHistFilled > 0) {
-            val cols = specHistFilled
-            val colW = iw / specHistCols.toFloat()
-            val bandH = ih / 64f
-            val startCol = if (specHistFilled < specHistCols) 0 else specHistWrite
-            for (c in 0 until cols) {
-                val bufIdx = (startCol + c) % specHistCols
-                val col = specHist[bufIdx]
-                val x0 = r - (cols - c) * colW
-                val x1 = x0 + colW + 0.8f
-                for (band in 0 until 64) {
-                    val v = col[band]
-                    if (v < -80f) continue
-                    val y1 = b - band * bandH
-                    val y0 = y1 - bandH - 0.6f
-                    barPaint.color = spectrogramColor(v)
-                    canvas.drawRect(x0, y0, x1, y1, barPaint)
-                }
-            }
+        specBitmap?.let { bmp ->
+            specSrcRect.set(0, 0, bmp.width, bmp.height)
+            canvas.drawBitmap(bmp, specSrcRect, innerRect, specBmpPaint)
         }
 
         // Frequency axis labels on the left
@@ -1533,7 +1585,7 @@ class PazAnalyzerView(context: Context) : View(context) {
         textPaint.textAlign = Paint.Align.RIGHT
         textPaint.textSize = 9.5f
         textPaint.color = pal.textMuted
-        canvas.drawText("scroll  |  64-band log  |  -84..0 dB", r, rect.top + 16f, textPaint)
+        canvas.drawText("smooth scroll  |  320×256 log  |  -84..0 dB", r, rect.top + 16f, textPaint)
     }
 
     private fun drawSpectrum(canvas: Canvas, rect: RectF) {

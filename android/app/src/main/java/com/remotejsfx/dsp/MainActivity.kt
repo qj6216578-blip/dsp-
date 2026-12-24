@@ -19,6 +19,8 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.os.Process
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.animation.DecelerateInterpolator
@@ -108,8 +110,6 @@ class MainActivity : AppCompatActivity() {
     private var isDraggingPage = false
     private var swipeLockedOut = false
     private var isPageAnimating = false
-    private lateinit var landscapeQuickScroll: HorizontalScrollView
-    private lateinit var landscapeQuickBar: LinearLayout
 
     private var memPressureLevel = 0
     private var prevCrashDetected = 0
@@ -117,6 +117,9 @@ class MainActivity : AppCompatActivity() {
     private var thermalTick = 0
     private var currentThermal = 0.0f
     private var sustainedActive = false
+    private var prevAppCpuMs = 0L
+    private var prevAppWallMs = 0L
+    private var appCpuPct = 0.0
     private var lastBtnClickMs = 0L
     private var drawerExpanded = false
     private var activeTab = 0 // 0=Radar, 1=PAZ, 2=Sandbox
@@ -222,22 +225,37 @@ class MainActivity : AppCompatActivity() {
                     running -> "WAIT"
                     else -> "OFF"
                 }
+                val nowCpuMs = Process.getElapsedCpuTime()
+                val nowWallMs = SystemClock.elapsedRealtime()
+                if (prevAppWallMs > 0L && nowWallMs - prevAppWallMs >= 400L) {
+                    val dCpu = (nowCpuMs - prevAppCpuMs).coerceAtLeast(0L).toDouble()
+                    val dWall = (nowWallMs - prevAppWallMs).coerceAtLeast(1L).toDouble()
+                    val cores = max(1, Runtime.getRuntime().availableProcessors()).toDouble()
+                    val samplePct = (dCpu / (dWall * cores) * 100.0).coerceIn(0.0, 100.0)
+                    appCpuPct = appCpuPct * 0.65 + samplePct * 0.35
+                    prevAppCpuMs = nowCpuMs
+                    prevAppWallMs = nowWallMs
+                } else if (prevAppWallMs == 0L) {
+                    prevAppCpuMs = nowCpuMs
+                    prevAppWallMs = nowWallMs
+                }
+                val totalDspPct = max(cpuLoad, appCpuPct)
                 compactBarText.text = String.format(
                     Locale.US,
                     "%s  DSP %.1f%%  %.2fms  %dT",
-                    linkTag, cpuLoad, latencyMs, instances
+                    linkTag, totalDspPct, latencyMs, instances
                 )
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v6.4 | %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v6.4 | %s  |  总 DSP %.1f%%  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
                         connected -> "多路复用已连接"
                         else -> "等待电脑连接 (19876)"
                     },
-                    bigCores, littleCores, headroom, currentThermal,
+                    totalDspPct, bigCores, littleCores, headroom, currentThermal,
                     if (sustainedActive) "开" else "待机", packets
                 )
             }
@@ -591,21 +609,12 @@ class MainActivity : AppCompatActivity() {
         powerBtnView = powerBtn
         clearMemBtnView = clearMemBtn
         menuBtnView = menuBtn
-        landscapeQuickBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        landscapeQuickScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(8)
-                marginEnd = dp(8)
-            }
-            addView(landscapeQuickBar)
+        val topBarSpacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
         topBar.addView(statusDot)
         topBar.addView(compactBarText)
-        topBar.addView(landscapeQuickScroll)
+        topBar.addView(topBarSpacer)
         topBar.addView(powerBtn)
         topBar.addView(clearMemBtn)
         topBar.addView(menuBtn)
@@ -799,7 +808,6 @@ class MainActivity : AppCompatActivity() {
                 val (label, on) = opts[i]
                 items.add(Triple(label, on) {
                     pazView.toggleOption(i)
-                    rebuildLandscapeQuickBar()
                 })
             }
         }
@@ -840,64 +848,6 @@ class MainActivity : AppCompatActivity() {
         pw.showAsDropDown(anchor, -dp(180), dp(6))
     }
 
-    private fun makeQuickPill(label: String, active: Boolean, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            textSize = 11f
-            isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(dp(10), 0, dp(10), 0)
-            stateListAnimator = null
-            background = makeMacPillDrawable(isDarkUi, activeGreen = active)
-            setTextColor(
-                when {
-                    active -> Color.WHITE
-                    isDarkUi -> Color.parseColor("#E2E8F0")
-                    else -> Color.parseColor("#1E293B")
-                }
-            )
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply {
-                marginEnd = dp(5)
-            }
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun rebuildLandscapeQuickBar() {
-        if (!::landscapeQuickBar.isInitialized || !::landscapeQuickScroll.isInitialized) return
-        val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-        landscapeQuickScroll.visibility = if (isLand) View.VISIBLE else View.GONE
-        if (!isLand) return
-        landscapeQuickBar.removeAllViews()
-        // Quick page switches in top bar when horizontal space is abundant
-        landscapeQuickBar.addView(makeQuickPill("雷达", activeTab == 0) { if (activeTab != 0) switchTab(0) })
-        landscapeQuickBar.addView(makeQuickPill("频谱", activeTab == 1) { if (activeTab != 1) switchTab(1) })
-        landscapeQuickBar.addView(makeQuickPill("沙盒", activeTab == 2) { if (activeTab != 2) switchTab(2) })
-        // Expand spectrum controls directly in landscape top bar
-        if (activeTab == 1 && ::pazView.isInitialized) {
-            val opts = pazView.getOptionLabels()
-            val quickMap = listOf(
-                7 to "RMS",
-                8 to "语谱",
-                2 to "冻结",
-                3 to "峰值",
-                4 to "保持",
-                6 to "快响",
-                1 to "A权"
-            )
-            for ((idx, shortLabel) in quickMap) {
-                val on = opts.getOrNull(idx)?.second ?: false
-                landscapeQuickBar.addView(makeQuickPill(shortLabel, on) {
-                    pazView.toggleOption(idx)
-                    rebuildLandscapeQuickBar()
-                })
-            }
-        }
-    }
-
     private fun switchTab(idx: Int) {
         activeTab = idx
         radarView.visibility = if (idx == 0) View.VISIBLE else View.GONE
@@ -916,7 +866,6 @@ class MainActivity : AppCompatActivity() {
         radarView.translationX = 0f
         pazView.translationX = 0f
         sandboxView.translationX = 0f
-        rebuildLandscapeQuickBar()
         when (idx) {
             0 -> radarView.invalidate()
             1 -> pazView.invalidate()
@@ -970,7 +919,6 @@ class MainActivity : AppCompatActivity() {
             menuBtnView.background = makeMacPillDrawable(isDarkUi)
             menuBtnView.setTextColor(textCol)
         }
-        rebuildLandscapeQuickBar()
     }
 
     private fun applySystemTheme(isDark: Boolean) {
@@ -1150,7 +1098,6 @@ class MainActivity : AppCompatActivity() {
             compactBarText.textSize = 12f
         }
         sandboxView.applyOrientationLayout(isLandscape)
-        rebuildLandscapeQuickBar()
         radarView.invalidate()
         pazView.invalidate()
     }

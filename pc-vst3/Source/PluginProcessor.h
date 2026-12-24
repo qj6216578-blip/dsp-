@@ -84,6 +84,8 @@ public:
     uint32_t getInstanceId() const { return instanceId_; }
     float takeInputEnvL() { return inputEnvPeakL_.exchange(0.0f, std::memory_order_acq_rel); }
     float takeInputEnvR() { return inputEnvPeakR_.exchange(0.0f, std::memory_order_acq_rel); }
+    void setSandboxEnabled(bool enabled) { sandboxEnabled_.store(enabled, std::memory_order_relaxed); }
+    bool isSandboxEnabled() const { return sandboxEnabled_.load(std::memory_order_relaxed); }
     void setPhoneMonitorEnabled(bool enabled) { phoneMonitorEnabled_.store(enabled, std::memory_order_relaxed); }
     bool isPhoneMonitorEnabled() const { return phoneMonitorEnabled_.load(std::memory_order_relaxed); }
 
@@ -143,6 +145,7 @@ private:
     std::atomic<float> lastRttMs_{ 0.0f };
     std::atomic<bool> inputSilent_{ false };
     std::atomic<bool> meterOnlyMode_{ false };
+    std::atomic<bool> sandboxEnabled_{ false };
     std::atomic<bool> phoneMonitorEnabled_{ false };
     uint32_t lastRemoteMonSeq_ = 0;
     std::atomic<int> autoTrackRole_{ 0 }; // 0=Backing, 1=Vocal, 2=Master

@@ -404,7 +404,7 @@ void RemoteJSFXProcessor::timerCallback()
     st.connected = mux.isConnected() && scriptConfirmedOnPhone_.load();
     st.onAndroid = activeRouteAndroid_.load();
     st.isOfflineRender = isNonRealtime();
-    st.isPinnedToPhone = (scriptVersion_.load(std::memory_order_relaxed) == 0 && !meterOnlyMode_.load(std::memory_order_relaxed));
+    st.isPinnedToPhone = (scriptVersion_.load(std::memory_order_relaxed) == 0 && !meterOnlyMode_.load(std::memory_order_relaxed) && sandboxEnabled_.load(std::memory_order_relaxed));
     st.isSilent = inputSilent_.load();
     const double sr = currentSampleRate_.load();
     const int bs = currentBlockSize_.load();
@@ -713,17 +713,21 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     const uint32_t curSeq = ++blockCounter_;
     const bool isOffline = isNonRealtime();
     const bool isReverbMode = (scriptVersion_.load(std::memory_order_relaxed) == 0)
-                              && !meterOnlyMode_.load(std::memory_order_relaxed);
+                              && !meterOnlyMode_.load(std::memory_order_relaxed)
+                              && sandboxEnabled_.load(std::memory_order_relaxed);
     const bool connReady = mux.isConnected() && (scriptConfirmedOnPhone_.load() || isReverbMode);
 
 
-    // Sync reverse phone-speaker monitor toggle from Android (no need to click SPK on PC!)
+    // Sync reverse phone-speaker monitor toggle from Android ONLY on the active '频谱/响度' (meterOnly) bus
+    // (so loading RemoteJSFX on multiple tracks never causes all tracks to collide in the monitor stream).
     {
         const uint32_t rMonSeq = mux.getRemoteMonitorSeq();
         if (rMonSeq != lastRemoteMonSeq_)
         {
             lastRemoteMonSeq_ = rMonSeq;
-            phoneMonitorEnabled_.store(mux.isRemoteMonitorEnabled(), std::memory_order_relaxed);
+            const bool remoteOn = mux.isRemoteMonitorEnabled();
+            if (!remoteOn || meterOnlyMode_.load(std::memory_order_relaxed))
+                phoneMonitorEnabled_.store(remoteOn, std::memory_order_relaxed);
         }
     }
 
@@ -749,8 +753,10 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     }
     const bool meterOnlyFlag = meterOnlyMode_.load(std::memory_order_relaxed);
     if (meterOnlyFlag && !isNonRealtime()) mux.markMeterOnlyActive(meterNowMs);
-    const bool doMeter = meterOnlyFlag || (isReverbMode && !mux.isAnyMeterOnlyActive(meterNowMs));
-    const bool doMon   = phoneMonitorEnabled_.load(std::memory_order_relaxed);
+    // Strictly honor the PC '频谱/响度' checkbox: never auto-stream meters from unchecked track/reverb instances.
+    const bool doMeter = meterOnlyFlag;
+    const bool doMon   = phoneMonitorEnabled_.load(std::memory_order_relaxed)
+                      && (meterOnlyFlag || !mux.isAnyMeterOnlyActive(meterNowMs));
     if ((doMeter || doMon) && mux.isConnected() && !isNonRealtime())
     {
         if (static_cast<int>(meterL_.size()) < numSamples)
@@ -848,7 +854,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             localDelayWritePos_ = 0;
             crossfadeMix_ = 0.0f;
             rxPrimed_.store(false);
-            warmupBlocksLeft_ = isTransportPlaying ? 3 : 0;
+            warmupBlocksLeft_ = isTransportPlaying ? (isReverbMode ? 0 : 3) : 0;
             lateHoldStreak_ = 0;
             missStreak_ = 0;
             reSyncCooldown_ = 0;
@@ -924,7 +930,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             rxFifo_.finishedRead(rSize1 + rSize2);
         }
         rxPrimed_.store(false);
-        warmupBlocksLeft_ = 3; // Silent 3-block state warm-up on Android before crossfading!
+        warmupBlocksLeft_ = isReverbMode ? 0 : 3; // Sandbox Reverb enters wet immediately (no dry leak!)
         lateHoldStreak_ = 0;
         missStreak_ = 0;
         reSyncCooldown_ = 0;
@@ -944,14 +950,24 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         --reSyncCooldown_;
         if (reSyncCooldown_ == 0)
         {
-            warmupBlocksLeft_ = 3;
+            warmupBlocksLeft_ = isReverbMode ? 0 : 3;
             missStreak_ = 0;
             lateHoldStreak_ = 0;
             rxPrimed_.store(false);
         }
     }
 
-    const bool activeSend = shouldSendAndroid && (reSyncCooldown_ == 0);
+    const bool activeSend = shouldSendAndroid && (reSyncCooldown_ == 0) && (!isReverbMode || isTransportPlaying);
+    if (isReverbMode && !isTransportPlaying)
+    {
+        const int ready = rxFifo_.getNumReady();
+        if (ready > 0)
+        {
+            int rStart1, rSize1, rStart2, rSize2;
+            rxFifo_.prepareToRead(ready, rStart1, rSize1, rStart2, rSize2);
+            rxFifo_.finishedRead(rSize1 + rSize2);
+        }
+    }
     if (activeSend)
     {
         const size_t cnt = static_cast<size_t>(numSamples * useCh);
@@ -1049,7 +1065,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
 
     // Same-timeline micro-hold (up to 2 blocks of gentle fade to absorb brief USB/adbd jitter)
     bool usingMicroHold = false;
-    if (isTransportPlaying && !remoteReady && activeSend && reSyncCooldown_ == 0 && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < 2)
+    if (isTransportPlaying && !remoteReady && activeSend && reSyncCooldown_ == 0 && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < 3)
     {
         usingMicroHold = true;
         ++lateHoldStreak_;
@@ -1096,10 +1112,12 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         const int readPos = (localDelayWritePos_ + 1) % dStride;
         for (int ch = 0; ch < numOut; ++ch)
         {
-            // localDelayBuf_ ONLY stores PC localOutD_ (or 0.0 when running on Android so stale slices never pop out)
+            // localDelayBuf_ ONLY stores PC localOutD_ (or 0.0 when running on Android OR in Reverb mode,
+            // because PC has no local reverb DSP and must never leak raw dry audio on play/stop).
             double localSample = localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(readPos)];
+            const bool writeLocalDry = needLocal && !isReverbMode;
             localDelayBuf_[static_cast<size_t>(ch)][static_cast<size_t>(localDelayWritePos_)] =
-                needLocal ? localOutD_[static_cast<size_t>(ch)][static_cast<size_t>(i)] : 0.0;
+                writeLocalDry ? localOutD_[static_cast<size_t>(ch)][static_cast<size_t>(i)] : 0.0;
 
             double remoteSample = localSample;
             if (remoteReady)

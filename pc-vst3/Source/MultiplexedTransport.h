@@ -8,6 +8,12 @@
 #include "MacUsbAoa.h"
 #include <algorithm>
 #include <atomic>
+#if !JUCE_WINDOWS
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <errno.h>
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -210,7 +216,8 @@ public:
     void setTransportMode(const juce::String& rawMode)
     {
         juce::String m = rawMode.trim().toLowerCase();
-        if (m != "usb" && m != "lan" && m != "aoa") m = "auto";
+        if (m == "wifi") m = "lan";
+        if (m != "lan" && m != "aoa") m = "aoa";
         bool changed = false;
         juce::String hostNow;
         {
@@ -251,7 +258,7 @@ public:
         bool changed = false;
         {
             std::lock_guard<std::mutex> lock(hostMutex_);
-            newMode = cleaned.isEmpty() ? juce::String("auto")
+            newMode = cleaned.isEmpty() ? juce::String("aoa")
                     : (isUsbHost(cleaned) ? juce::String("usb") : juce::String("lan"));
             if (manualHost_ != cleaned || transportMode_ != newMode)
             {
@@ -548,8 +555,10 @@ private:
             if (l.startsWith("mode="))
             {
                 juce::String m = l.substring(5).trim().toLowerCase();
-                if (m == "auto" || m == "usb" || m == "lan" || m == "aoa")
-                    transportMode_ = m;
+                if (m == "wifi" || m == "lan")
+                    transportMode_ = "lan";
+                else
+                    transportMode_ = "aoa";
             }
             else if (l.startsWith("host="))
             {
@@ -578,12 +587,47 @@ private:
 
     void discoveryLoop()
     {
+        // Use SO_REUSEADDR + SO_REUSEPORT + FD_CLOEXEC so child processes like `adb` never inherit UDP 19877
+        // and cause persistent bind_19877_failed after REAPER quits.
         juce::DatagramSocket udp(true);
-        if (!udp.bindToPort(19877))
+        bool bound = false;
+        while (!stopDiscovery_.load() && !threadShouldExit())
         {
+#if !JUCE_WINDOWS
+            const int rawFd = udp.getRawSocketHandle();
+            if (rawFd >= 0)
+            {
+                const int fdFlags = ::fcntl(rawFd, F_GETFD, 0);
+                if (fdFlags >= 0) ::fcntl(rawFd, F_SETFD, fdFlags | FD_CLOEXEC);
+                const int one = 1;
+                ::setsockopt(rawFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_REUSEPORT
+                ::setsockopt(rawFd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+#endif
+            }
+#endif
+            if (udp.bindToPort(19877))
+            {
+                bound = true;
+#if !JUCE_WINDOWS
+                const int rawFdAfter = udp.getRawSocketHandle();
+                if (rawFdAfter >= 0)
+                {
+                    const int fdFlags = ::fcntl(rawFdAfter, F_GETFD, 0);
+                    if (fdFlags >= 0) ::fcntl(rawFdAfter, F_SETFD, fdFlags | FD_CLOEXEC);
+                }
+#endif
+                break;
+            }
+#if !JUCE_WINDOWS
+            RJ_LOG("DISC_ERR", "bind_19877_failed errno=" + juce::String(errno));
+#else
             RJ_LOG("DISC_ERR", "bind_19877_failed");
-            return;
+#endif
+            for (int w = 0; w < 20 && !stopDiscovery_.load() && !threadShouldExit(); ++w)
+                juce::Thread::sleep(100);
         }
+        if (!bound) return;
         RJ_LOG("DISC_OK", "listening_udp_19877");
         char buf[256];
         while (!stopDiscovery_.load() && !threadShouldExit())
@@ -1396,7 +1440,7 @@ private:
     mutable std::mutex errMutex_;
     juce::String lastErrTag_;
     mutable std::mutex hostMutex_;
-    juce::String transportMode_{ "auto" };
+    juce::String transportMode_{ "aoa" };
     juce::String manualHost_;
     juce::String discoveredIp_;
     std::atomic<int64_t> lastBeaconMs_{ 0 };
@@ -1410,7 +1454,7 @@ private:
     std::atomic<float>    phoneLoadPct_{ 0.0f };
     std::atomic<float>    bandwidthMBs_{ 0.0f };
     std::atomic<int>      compRatioPct_{ 100 };
-    std::atomic<int>      codecMode_{ 0 }; // 0=WavPack lossless, 1=Opus low-delay, 2=Raw
+    std::atomic<int>      codecMode_{ 2 }; // Default Raw(2); 0=WavPack lossless, 1=Opus low-delay
     std::mutex opusMutex_;
     std::unordered_map<uint32_t, std::shared_ptr<audio_codec::OpusBlockCodec>> opusCodecs_;
     audio_codec::OpusBlockCodec monitorOpus_;

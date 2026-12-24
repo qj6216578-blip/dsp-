@@ -157,6 +157,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
                 {
                     safeThis->forceReverbView_ = false;
                     safeThis->reverbButton_.setToggleState(false, juce::dontSendNotification);
+                    safeThis->processor_.setSandboxEnabled(false);
                     safeThis->processor_.loadJsfxFile(file);
                     safeThis->reloadGfxEffect();
                     safeThis->rebuildParamRows();
@@ -174,18 +175,15 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     };
     lockButton_.setVisible(false);
 
-    modeCombo_.addItem("Auto", 1);
-    modeCombo_.addItem("USB", 2);
-    modeCombo_.addItem("LAN", 3);
-    modeCombo_.addItem("AOA", 4);
+    modeCombo_.addItem("AOA", 1);
+    modeCombo_.addItem("WiFi", 2);
     {
         auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
-        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : (m == "aoa" ? 4 : 1)), juce::dontSendNotification);
+        modeCombo_.setSelectedId(m == "lan" ? 2 : 1, juce::dontSendNotification);
     }
     modeCombo_.onChange = [this] {
         int id = modeCombo_.getSelectedId();
-        remotejsfx::MultiplexedTransport::instance().setTransportMode(
-            id == 2 ? "usb" : (id == 3 ? "lan" : (id == 4 ? "aoa" : "auto")));
+        remotejsfx::MultiplexedTransport::instance().setTransportMode(id == 2 ? "lan" : "aoa");
     };
     addAndMakeVisible(modeCombo_);
 
@@ -196,7 +194,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         auto cm = remotejsfx::MultiplexedTransport::instance().getAudioCodecMode();
         codecCombo_.setSelectedId(static_cast<int>(cm) + 1, juce::dontSendNotification);
     }
-    codecCombo_.setTooltip("Online codec: WV (lossless 32f), Opus (ultra-low-delay), Raw (uncompressed). Offline export always forces 64-bit double.");
+    codecCombo_.setTooltip("Online codec: Raw (uncompressed, default), WV (lossless 32f), Opus (ultra-low-delay). Offline export always forces 64-bit double.");
     codecCombo_.onChange = [this] {
         int id = codecCombo_.getSelectedId();
         remotejsfx::MultiplexedTransport::instance().setAudioCodecMode(
@@ -211,10 +209,11 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     meterButton_.onClick = [this] {
         processor_.setMeterOnlyMode(meterButton_.getToggleState());
     };
-    reverbButton_.setToggleState(false, juce::dontSendNotification);
-    reverbButton_.setTooltip("Toggle 2.5D Indoor Sandbox Reverb view (shown automatically when no JSFX is loaded)");
+    reverbButton_.setToggleState(processor_.isSandboxEnabled(), juce::dontSendNotification);
+    reverbButton_.setTooltip("Enable/disable 2.5D Indoor Sandbox Reverb DSP on phone (OFF = 0% phone CPU)");
     reverbButton_.onClick = [this] {
         forceReverbView_ = reverbButton_.getToggleState();
+        processor_.setSandboxEnabled(forceReverbView_);
         updateEditorLayoutSize();
         resized();
     };
@@ -604,11 +603,11 @@ void RemoteJSFXEditor::timerCallback()
     const bool isLan = remotejsfx::MultiplexedTransport::instance().isActiveLan();
     const bool isAoa = remotejsfx::MultiplexedTransport::instance().isActiveAoa();
     const juce::String selMode = remotejsfx::MultiplexedTransport::instance().getTransportMode();
-    const int wantId = (selMode == "usb") ? 2 : ((selMode == "lan") ? 3 : ((selMode == "aoa") ? 4 : 1));
+    const int wantId = (selMode == "lan") ? 2 : 1;
     if (modeCombo_.getSelectedId() != wantId)
         modeCombo_.setSelectedId(wantId, juce::dontSendNotification);
-    const juce::String linkTag = processor_.isConnected() ? (isAoa ? " AOA" : (isLan ? " LAN" : " USB"))
-                                                        : (" " + selMode.toUpperCase());
+    const juce::String linkTag = processor_.isConnected() ? (isAoa ? " AOA" : " WiFi")
+                                                        : (selMode == "lan" ? " WiFi" : " AOA");
     juce::String mode;
     if (processor_.isUsingAndroid())
         mode = (processor_.isUsingDoubleTransport() ? "Android 64b [OFFLINE]" : ("Android 32b" + linkTag)) + fleetInfo;
