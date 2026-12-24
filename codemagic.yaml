@@ -1,0 +1,18 @@
+workflows:
+  macos-vst3-universal:
+    name: Build RemoteJSFX macOS VST3 (Universal)
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    scripts:
+      - name: Configure CMake (Universal arm64 + x86_64, macOS 11.0+)
+        script: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" \
+            pc-vst3
+      - name: Build VST3
+        script: |
+          cmake --build build --target RemoteJSFX_VST3 -j4
+    artifacts:
+      - build/RemoteJSFX_artefacts/**/VST3/RemoteJSFX.vst3/**

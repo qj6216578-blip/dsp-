@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.graphics.Typeface
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
@@ -19,7 +20,10 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.PopupMenu
@@ -74,7 +78,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var radarView: LoudnessRadarView
     private lateinit var pazView: PazAnalyzerView
     private lateinit var sandboxView: SandboxReverbView
+    private lateinit var rootLayoutView: LinearLayout
     private lateinit var topBarView: LinearLayout
+    private var sysInsetTop = 0
+    private var sysInsetLeft = 0
+    private var sysInsetRight = 0
+    private var sysInsetBottom = 0
     private lateinit var tabBarView: LinearLayout
     private lateinit var bottomBarView: LinearLayout
     private lateinit var tabRadar: Button
@@ -83,6 +92,15 @@ class MainActivity : AppCompatActivity() {
     private lateinit var startBtnView: Button
     private lateinit var stopBtnView: Button
     private lateinit var spkToggleBtn: Button
+    private lateinit var powerBtnView: Button
+    private lateinit var clearMemBtnView: Button
+    private lateinit var menuBtnView: Button
+    private var dspIsRunning = false
+    private var isDarkUi = true
+    private var swipeDownX = 0f
+    private var swipeDownY = 0f
+    private var swipeDownTime = 0L
+    private var swipeCancelled = false
 
     private var memPressureLevel = 0
     private var prevCrashDetected = 0
@@ -174,14 +192,20 @@ class MainActivity : AppCompatActivity() {
                     } catch (_: Throwable) {}
                 }
 
-                statusDot.setBackgroundColor(
-                    when {
-                        connected -> Color.parseColor("#00E676")
-                        aoaActive -> Color.parseColor("#38BDF8")
-                        running -> Color.parseColor("#FFC107")
-                        else -> Color.parseColor("#6E7681")
-                    }
-                )
+                val dotCol = when {
+                    connected -> Color.parseColor("#00E676")
+                    aoaActive -> Color.parseColor("#38BDF8")
+                    running -> Color.parseColor("#FFC107")
+                    else -> Color.parseColor("#64748B")
+                }
+                statusDot.background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(dotCol)
+                }
+                if (running != dspIsRunning) {
+                    dspIsRunning = running
+                    updateTopBarButtonStyles()
+                }
                 val linkTag = when {
                     connected && aoaActive -> "AOA"
                     connected -> "TCP"
@@ -421,6 +445,24 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            )
+        }
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = Color.TRANSPARENT
+        @Suppress("DEPRECATION")
+        window.statusBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
         checkBlackBoxExitInfo()
 
         val root = LinearLayout(this).apply {
@@ -474,13 +516,46 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Throwable) {}
             }
         }
+        val powerBtn = Button(this).apply {
+            text = "⏻"
+            textSize = 14f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(11), 0, dp(11), 0)
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(30)).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                val now = System.currentTimeMillis()
+                if (now - lastBtnClickMs < 400L) return@setOnClickListener
+                lastBtnClickMs = now
+                if (dspIsRunning) {
+                    stopMonitorAudio()
+                    try {
+                        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
+                        stopService(Intent(this@MainActivity, DspForegroundService::class.java))
+                    } catch (_: Throwable) {}
+                    dspIsRunning = false
+                } else {
+                    startDspSvc(null)
+                    dspIsRunning = true
+                }
+                updateTopBarButtonStyles()
+            }
+        }
         val clearMemBtn = Button(this).apply {
             text = "清除"
             textSize = 12f
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setBackgroundColor(Color.parseColor("#1E293B"))
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
             setPadding(dp(12), 0, dp(12), 0)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { marginEnd = dp(6) }
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) }
             setOnClickListener {
                 when (activeTab) {
                     0 -> radarView.resetHistory()
@@ -490,12 +565,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
         val menuBtn = Button(this).apply {
-            text = "⋮ 菜单"
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(Color.parseColor("#243044"))
-            setPadding(dp(12), 0, dp(12), 0)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32))
+            text = "⋯"
+            textSize = 16f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(10), 0, dp(10), 0)
+            stateListAnimator = null
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(30))
             setOnClickListener { anchor ->
                 val pm = PopupMenu(this@MainActivity, anchor)
                 val menu = pm.menu
@@ -504,8 +583,6 @@ class MainActivity : AppCompatActivity() {
                 menu.add(0, 3, 2, (if (activeTab == 2) "● " else "○ ") + "空间沙盒")
                 menu.add(1, 10, 3, if (monitorPlaying) "✓ 外放监听 (已开启)" else "   外放监听 (1:1 直通)")
                 menu.add(1, 11, 4, "   重置历史 / 记忆")
-                menu.add(1, 12, 5, "   启动 DSP 服务")
-                menu.add(1, 13, 6, "   停止 DSP 服务")
                 if (activeTab == 1) {
                     val opts = pazView.getOptionLabels()
                     for (i in opts.indices) {
@@ -523,14 +600,6 @@ class MainActivity : AppCompatActivity() {
                             radarView.resetHistory()
                             pazView.clearMemory()
                         }
-                        12 -> startDspSvc(null)
-                        13 -> {
-                            stopMonitorAudio()
-                            try {
-                                getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
-                                stopService(Intent(this@MainActivity, DspForegroundService::class.java))
-                            } catch (_: Throwable) {}
-                        }
                         in 100..120 -> pazView.toggleOption(item.itemId - 100)
                     }
                     true
@@ -538,8 +607,12 @@ class MainActivity : AppCompatActivity() {
                 pm.show()
             }
         }
+        powerBtnView = powerBtn
+        clearMemBtnView = clearMemBtn
+        menuBtnView = menuBtn
         topBar.addView(statusDot)
         topBar.addView(compactBarText)
+        topBar.addView(powerBtn)
         topBar.addView(clearMemBtn)
         topBar.addView(menuBtn)
         startBtn.visibility = View.GONE
@@ -673,6 +746,27 @@ class MainActivity : AppCompatActivity() {
         root.addView(tabBar)
         root.addView(meterHost)
         root.addView(bottomBar)
+        rootLayoutView = root
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bar = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                sysInsetTop = bar.top
+                sysInsetLeft = bar.left
+                sysInsetRight = bar.right
+                sysInsetBottom = bar.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                run {
+                    sysInsetTop = insets.systemWindowInsetTop
+                    sysInsetLeft = insets.systemWindowInsetLeft
+                    sysInsetRight = insets.systemWindowInsetRight
+                    sysInsetBottom = insets.systemWindowInsetBottom
+                }
+            }
+            topBarView.setPadding(dp(10) + sysInsetLeft, dp(4) + sysInsetTop, dp(10) + sysInsetRight, dp(4))
+            root.setPadding(0, 0, 0, sysInsetBottom)
+            insets
+        }
         setContentView(root)
         applyChromeLayout(resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
         applySystemTheme(isSystemDarkMode())
@@ -706,15 +800,105 @@ class MainActivity : AppCompatActivity() {
         return (cfg.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
     }
 
+    private fun makeMacPillDrawable(isDark: Boolean, activeGreen: Boolean = false): GradientDrawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            when {
+                activeGreen -> {
+                    setColor(Color.parseColor(if (isDark) "#CC10B981" else "#D9059669"))
+                    setStroke(dp(1), Color.parseColor(if (isDark) "#99A7F3D0" else "#AAECFDF5"))
+                }
+                isDark -> {
+                    setColor(Color.parseColor("#881E293B"))
+                    setStroke(dp(1), Color.parseColor("#44CBD5E1"))
+                }
+                else -> {
+                    setColor(Color.parseColor("#99CBD5E1"))
+                    setStroke(dp(1), Color.parseColor("#BBFFFFFF"))
+                }
+            }
+        }
+    }
+
+    private fun updateTopBarButtonStyles() {
+        val textCol = Color.parseColor(if (isDarkUi) "#F1F5F9" else "#111827")
+        if (::powerBtnView.isInitialized) {
+            powerBtnView.background = makeMacPillDrawable(isDarkUi, activeGreen = dspIsRunning)
+            powerBtnView.setTextColor(
+                when {
+                    dspIsRunning -> Color.WHITE
+                    isDarkUi -> Color.parseColor("#94A3B8")
+                    else -> Color.parseColor("#475569")
+                }
+            )
+        }
+        if (::clearMemBtnView.isInitialized) {
+            clearMemBtnView.background = makeMacPillDrawable(isDarkUi)
+            clearMemBtnView.setTextColor(textCol)
+        }
+        if (::menuBtnView.isInitialized) {
+            menuBtnView.background = makeMacPillDrawable(isDarkUi)
+            menuBtnView.setTextColor(textCol)
+        }
+    }
+
     private fun applySystemTheme(isDark: Boolean) {
+        isDarkUi = isDark
         if (::radarView.isInitialized) radarView.setDarkMode(isDark)
         if (::pazView.isInitialized) pazView.setDarkMode(isDark)
+        if (::rootLayoutView.isInitialized) {
+            rootLayoutView.setBackgroundColor(Color.parseColor(if (isDark) "#0B1018" else "#768899"))
+        }
         if (::topBarView.isInitialized) {
             topBarView.setBackgroundColor(Color.parseColor(if (isDark) "#0E141E" else "#7E8FA2"))
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (isDark) 0 else mask, mask)
         }
         if (::compactBarText.isInitialized) {
             compactBarText.setTextColor(Color.parseColor(if (isDark) "#E2E8F0" else "#111827"))
         }
+        updateTopBarButtonStyles()
+    }
+
+    // Horizontal swipe navigation: right swipe -> next tab (0->1->2), left swipe -> prev tab (2->1->0)
+    // Only triggers on quick deliberate horizontal flicks so crosshair dragging & 3D sandbox orbit stay untouched.
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                swipeDownX = ev.rawX
+                swipeDownY = ev.rawY
+                swipeDownTime = System.currentTimeMillis()
+                swipeCancelled = false
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                swipeCancelled = true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!swipeCancelled) {
+                    val dt = System.currentTimeMillis() - swipeDownTime
+                    val dx = ev.rawX - swipeDownX
+                    val dy = ev.rawY - swipeDownY
+                    val w = window.decorView.width.toFloat().coerceAtLeast(1f)
+                    val edgeZone = dp(48).toFloat()
+                    val allowSandboxSwipe = activeTab != 2 || swipeDownX < edgeZone || swipeDownX > (w - edgeZone)
+                    val inTopBar = swipeDownY < dp(68).toFloat()
+                    if (!inTopBar && allowSandboxSwipe && dt < 340L && kotlin.math.abs(dx) > dp(80) && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 2.1f) {
+                        if (dx > 0f && activeTab < 2) {
+                            switchTab(activeTab + 1)
+                            return true
+                        } else if (dx < 0f && activeTab > 0) {
+                            switchTab(activeTab - 1)
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -728,7 +912,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyChromeLayout(isLandscape: Boolean) {
         tabBarView.visibility = View.GONE
         bottomBarView.visibility = View.GONE
-        topBarView.setPadding(dp(10), dp(4), dp(10), dp(4))
+        topBarView.setPadding(dp(10) + sysInsetLeft, dp(4) + sysInsetTop, dp(10) + sysInsetRight, dp(4))
         compactBarText.textSize = if (isLandscape) 11f else 12f
         return
         (tabRadar.parent as? android.view.ViewGroup)?.removeView(tabRadar)
