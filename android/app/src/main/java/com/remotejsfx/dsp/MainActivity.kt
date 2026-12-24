@@ -21,12 +21,16 @@ import android.os.Looper
 import android.os.PowerManager
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.animation.DecelerateInterpolator
+import android.widget.HorizontalScrollView
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.PopupMenu
+import android.widget.PopupWindow
+import android.graphics.drawable.ColorDrawable
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.SeekBar
@@ -101,6 +105,11 @@ class MainActivity : AppCompatActivity() {
     private var swipeDownY = 0f
     private var swipeDownTime = 0L
     private var swipeCancelled = false
+    private var isDraggingPage = false
+    private var swipeLockedOut = false
+    private var isPageAnimating = false
+    private lateinit var landscapeQuickScroll: HorizontalScrollView
+    private lateinit var landscapeQuickBar: LinearLayout
 
     private var memPressureLevel = 0
     private var prevCrashDetected = 0
@@ -161,7 +170,7 @@ class MainActivity : AppCompatActivity() {
                 lastRemoteSandboxSeq = rp[0].toLong()
                 sandboxView.applyRemoteParams(rp)
             }
-            handler.postDelayed(this, 33) // ~30 FPS, paused automatically in onPause()
+            handler.postDelayed(this, 16) // ~60 FPS smooth meter interpolation, paused automatically in onPause()
         }
     }
 
@@ -576,42 +585,27 @@ class MainActivity : AppCompatActivity() {
             stateListAnimator = null
             layoutParams = LinearLayout.LayoutParams(dp(36), dp(30))
             setOnClickListener { anchor ->
-                val pm = PopupMenu(this@MainActivity, anchor)
-                val menu = pm.menu
-                menu.add(0, 1, 0, (if (activeTab == 0) "● " else "○ ") + "雷达响度")
-                menu.add(0, 2, 1, (if (activeTab == 1) "● " else "○ ") + "频谱相位")
-                menu.add(0, 3, 2, (if (activeTab == 2) "● " else "○ ") + "空间沙盒")
-                menu.add(1, 10, 3, if (monitorPlaying) "✓ 外放监听 (已开启)" else "   外放监听 (1:1 直通)")
-                menu.add(1, 11, 4, "   重置历史 / 记忆")
-                if (activeTab == 1) {
-                    val opts = pazView.getOptionLabels()
-                    for (i in opts.indices) {
-                        val (label, on) = opts[i]
-                        menu.add(2, 100 + i, 10 + i, (if (on) "✓ " else "   ") + label)
-                    }
-                }
-                pm.setOnMenuItemClickListener { item ->
-                    when (item.itemId) {
-                        1 -> switchTab(0)
-                        2 -> switchTab(1)
-                        3 -> switchTab(2)
-                        10 -> if (monitorPlaying) stopMonitorAudio() else startMonitorAudio()
-                        11 -> {
-                            radarView.resetHistory()
-                            pazView.clearMemory()
-                        }
-                        in 100..120 -> pazView.toggleOption(item.itemId - 100)
-                    }
-                    true
-                }
-                pm.show()
+                showMacGlassMenu(anchor)
             }
         }
         powerBtnView = powerBtn
         clearMemBtnView = clearMemBtn
         menuBtnView = menuBtn
+        landscapeQuickBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        landscapeQuickScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(8)
+                marginEnd = dp(8)
+            }
+            addView(landscapeQuickBar)
+        }
         topBar.addView(statusDot)
         topBar.addView(compactBarText)
+        topBar.addView(landscapeQuickScroll)
         topBar.addView(powerBtn)
         topBar.addView(clearMemBtn)
         topBar.addView(menuBtn)
@@ -774,6 +768,136 @@ class MainActivity : AppCompatActivity() {
         handleAccessoryIntent(intent)
     }
 
+
+
+    private fun showMacGlassMenu(anchor: View) {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(14).toFloat()
+                setColor(Color.parseColor(if (isDarkUi) "#CC141B26" else "#CCEBF0F5"))
+                setStroke(dp(1), Color.parseColor(if (isDarkUi) "#55E2E8F0" else "#BBFFFFFF"))
+            }
+            elevation = dp(12).toFloat()
+        }
+        val items = mutableListOf<Triple<String, Boolean, () -> Unit>>()
+        items.add(Triple("雷达响度", activeTab == 0) { switchTab(0) })
+        items.add(Triple("频谱相位", activeTab == 1) { switchTab(1) })
+        items.add(Triple("空间沙盒", activeTab == 2) { switchTab(2) })
+        items.add(Triple("外放监听 (1:1 直通)", monitorPlaying) {
+            if (monitorPlaying) stopMonitorAudio() else startMonitorAudio()
+        })
+        items.add(Triple("重置历史 / 记忆", false) {
+            radarView.resetHistory()
+            pazView.clearMemory()
+        })
+        if (activeTab == 1) {
+            val opts = pazView.getOptionLabels()
+            for (i in opts.indices) {
+                val (label, on) = opts[i]
+                items.add(Triple(label, on) {
+                    pazView.toggleOption(i)
+                    rebuildLandscapeQuickBar()
+                })
+            }
+        }
+        val pw = PopupWindow(
+            box,
+            dp(220),
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            true
+        ).apply {
+            isOutsideTouchable = true
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            elevation = dp(12).toFloat()
+        }
+        val textCol = Color.parseColor(if (isDarkUi) "#F1F5F9" else "#0F172A")
+        val greenCol = Color.parseColor(if (isDarkUi) "#34D399" else "#059669")
+        for ((label, active, action) in items) {
+            val row = TextView(this).apply {
+                text = (if (active) "●  " else "    ") + label
+                textSize = 13f
+                setTextColor(if (active) greenCol else textCol)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(9).toFloat()
+                    setColor(
+                        if (active) {
+                            Color.parseColor(if (isDarkUi) "#2E10B981" else "#2A059669")
+                        } else Color.TRANSPARENT
+                    )
+                }
+                setOnClickListener {
+                    pw.dismiss()
+                    action()
+                }
+            }
+            box.addView(row)
+        }
+        pw.showAsDropDown(anchor, -dp(180), dp(6))
+    }
+
+    private fun makeQuickPill(label: String, active: Boolean, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            textSize = 11f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(10), 0, dp(10), 0)
+            stateListAnimator = null
+            background = makeMacPillDrawable(isDarkUi, activeGreen = active)
+            setTextColor(
+                when {
+                    active -> Color.WHITE
+                    isDarkUi -> Color.parseColor("#E2E8F0")
+                    else -> Color.parseColor("#1E293B")
+                }
+            )
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)).apply {
+                marginEnd = dp(5)
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun rebuildLandscapeQuickBar() {
+        if (!::landscapeQuickBar.isInitialized || !::landscapeQuickScroll.isInitialized) return
+        val isLand = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        landscapeQuickScroll.visibility = if (isLand) View.VISIBLE else View.GONE
+        if (!isLand) return
+        landscapeQuickBar.removeAllViews()
+        // Quick page switches in top bar when horizontal space is abundant
+        landscapeQuickBar.addView(makeQuickPill("雷达", activeTab == 0) { if (activeTab != 0) switchTab(0) })
+        landscapeQuickBar.addView(makeQuickPill("频谱", activeTab == 1) { if (activeTab != 1) switchTab(1) })
+        landscapeQuickBar.addView(makeQuickPill("沙盒", activeTab == 2) { if (activeTab != 2) switchTab(2) })
+        // Expand spectrum controls directly in landscape top bar
+        if (activeTab == 1 && ::pazView.isInitialized) {
+            val opts = pazView.getOptionLabels()
+            val quickMap = listOf(
+                7 to "RMS",
+                8 to "语谱",
+                2 to "冻结",
+                3 to "峰值",
+                4 to "保持",
+                6 to "快响",
+                1 to "A权"
+            )
+            for ((idx, shortLabel) in quickMap) {
+                val on = opts.getOrNull(idx)?.second ?: false
+                landscapeQuickBar.addView(makeQuickPill(shortLabel, on) {
+                    pazView.toggleOption(idx)
+                    rebuildLandscapeQuickBar()
+                })
+            }
+        }
+    }
+
     private fun switchTab(idx: Int) {
         activeTab = idx
         radarView.visibility = if (idx == 0) View.VISIBLE else View.GONE
@@ -789,6 +913,10 @@ class MainActivity : AppCompatActivity() {
             // Keep background PC reverb instances running while viewing Radar / PAZ!
             stopSandboxAuditionOnly()
         }
+        radarView.translationX = 0f
+        pazView.translationX = 0f
+        sandboxView.translationX = 0f
+        rebuildLandscapeQuickBar()
         when (idx) {
             0 -> radarView.invalidate()
             1 -> pazView.invalidate()
@@ -842,6 +970,7 @@ class MainActivity : AppCompatActivity() {
             menuBtnView.background = makeMacPillDrawable(isDarkUi)
             menuBtnView.setTextColor(textCol)
         }
+        rebuildLandscapeQuickBar()
     }
 
     private fun applySystemTheme(isDark: Boolean) {
@@ -865,37 +994,93 @@ class MainActivity : AppCompatActivity() {
         updateTopBarButtonStyles()
     }
 
-    // Horizontal swipe navigation: right swipe -> next tab (0->1->2), left swipe -> prev tab (2->1->0)
-    // Only triggers on quick deliberate horizontal flicks so crosshair dragging & 3D sandbox orbit stay untouched.
+    private fun animatePageSettle(targetTab: Int, width: Float) {
+        isPageAnimating = true
+        val interp = DecelerateInterpolator(1.7f)
+        val dur = 210L
+        val radarTarget = if (targetTab == 0) 0f else -width
+        val pazTarget = if (targetTab == 1) 0f else width
+        radarView.visibility = View.VISIBLE
+        pazView.visibility = View.VISIBLE
+        radarView.animate().translationX(radarTarget).setDuration(dur).setInterpolator(interp).start()
+        pazView.animate().translationX(pazTarget).setDuration(dur).setInterpolator(interp)
+            .withEndAction {
+                isPageAnimating = false
+                switchTab(targetTab)
+            }.start()
+    }
+
+    // Sticky interactive horizontal swipe ONLY between tab 0 (Radar) and tab 1 (Spectrum & Phase).
+    // Sandbox Reverb (tab 2) is switched strictly from the menu/top bar pills so 3D orbit never gets trapped.
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (activeTab == 2 || isPageAnimating) return super.dispatchTouchEvent(ev)
+        val w = radarView.width.toFloat().coerceAtLeast(window.decorView.width.toFloat().coerceAtLeast(1f))
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 swipeDownX = ev.rawX
                 swipeDownY = ev.rawY
                 swipeDownTime = System.currentTimeMillis()
-                swipeCancelled = false
+                swipeCancelled = swipeDownY < dp(64).toFloat()
+                isDraggingPage = false
+                swipeLockedOut = false
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
                 swipeCancelled = true
+                if (isDraggingPage) {
+                    isDraggingPage = false
+                    animatePageSettle(activeTab, w)
+                }
             }
-            MotionEvent.ACTION_UP -> {
-                if (!swipeCancelled) {
-                    val dt = System.currentTimeMillis() - swipeDownTime
+            MotionEvent.ACTION_MOVE -> {
+                if (!swipeCancelled && !swipeLockedOut) {
                     val dx = ev.rawX - swipeDownX
                     val dy = ev.rawY - swipeDownY
-                    val w = window.decorView.width.toFloat().coerceAtLeast(1f)
-                    val edgeZone = dp(48).toFloat()
-                    val allowSandboxSwipe = activeTab != 2 || swipeDownX < edgeZone || swipeDownX > (w - edgeZone)
-                    val inTopBar = swipeDownY < dp(68).toFloat()
-                    if (!inTopBar && allowSandboxSwipe && dt < 340L && kotlin.math.abs(dx) > dp(80) && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 2.1f) {
-                        if (dx > 0f && activeTab < 2) {
-                            switchTab(activeTab + 1)
-                            return true
-                        } else if (dx < 0f && activeTab > 0) {
-                            switchTab(activeTab - 1)
-                            return true
+                    if (!isDraggingPage) {
+                        val slop = dp(18).toFloat()
+                        if (kotlin.math.abs(dy) > slop && kotlin.math.abs(dy) > kotlin.math.abs(dx)) {
+                            swipeLockedOut = true
+                        } else if (kotlin.math.abs(dx) > slop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.45f) {
+                            // Only start sticky drag if pulling toward the valid neighbor page
+                            val canDragToNeighbor = (activeTab == 0 && dx < 0f) || (activeTab == 1 && dx > 0f)
+                            if (canDragToNeighbor) {
+                                isDraggingPage = true
+                                radarView.visibility = View.VISIBLE
+                                pazView.visibility = View.VISIBLE
+                                val cancel = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                                super.dispatchTouchEvent(cancel)
+                                cancel.recycle()
+                            } else {
+                                swipeLockedOut = true
+                            }
                         }
                     }
+                    if (isDraggingPage) {
+                        val clampedDx = if (activeTab == 0) dx.coerceIn(-w, 0f) else dx.coerceIn(0f, w)
+                        if (activeTab == 0) {
+                            radarView.translationX = clampedDx
+                            pazView.translationX = w + clampedDx
+                        } else {
+                            radarView.translationX = -w + clampedDx
+                            pazView.translationX = clampedDx
+                        }
+                        return true
+                    }
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (isDraggingPage) {
+                    val dt = (System.currentTimeMillis() - swipeDownTime).coerceAtLeast(1L)
+                    val dx = ev.rawX - swipeDownX
+                    val flick = kotlin.math.abs(dx) > dp(64) && dt < 290L
+                    val pastThresh = kotlin.math.abs(dx) > w * 0.22f
+                    val target = when {
+                        activeTab == 0 && dx < 0f && (pastThresh || flick) -> 1
+                        activeTab == 1 && dx > 0f && (pastThresh || flick) -> 0
+                        else -> activeTab
+                    }
+                    isDraggingPage = false
+                    animatePageSettle(target, w)
+                    return true
                 }
             }
         }
@@ -965,6 +1150,7 @@ class MainActivity : AppCompatActivity() {
             compactBarText.textSize = 12f
         }
         sandboxView.applyOrientationLayout(isLandscape)
+        rebuildLandscapeQuickBar()
         radarView.invalidate()
         pazView.invalidate()
     }

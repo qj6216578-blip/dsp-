@@ -291,6 +291,15 @@ class LoudnessRadarView(context: Context) : View(context) {
     private val timelineMax = 1200
     private val timelineShort = FloatArray(timelineMax) { -70f }
     private val timelineMom = FloatArray(timelineMax) { -70f }
+    private val timelineTp = FloatArray(timelineMax) { -90f }
+    private val timelineVocalDelta = FloatArray(timelineMax) { 0f }
+    private val timelineVocalAct = ByteArray(timelineMax) { 0 }
+    private var showTpVocalTimeline = false
+    private val tpCardRect = RectF()
+    private val metricCardRects = Array(5) { RectF() }
+    private var displayTpHold = -90f
+    private var displayTpHoldMs = 0L
+    private var lastTpUpdateMs = 0L
     private val timelineInt = FloatArray(timelineMax) { -70f }
     private val timelineVocalWarn = ByteArray(timelineMax) // 0=ok, 1=buried(red glow), 2=loud(amber)
     private var timelineCount = 0
@@ -392,6 +401,12 @@ class LoudnessRadarView(context: Context) : View(context) {
         radarFilled = 0
         timelineShort.fill(-70f)
         timelineMom.fill(-70f)
+        timelineTp.fill(-90f)
+        timelineVocalDelta.fill(0f)
+        timelineVocalAct.fill(0)
+        displayTpHold = -90f
+        displayTpHoldMs = 0L
+        lastTpUpdateMs = 0L
         timelineInt.fill(-70f)
         timelineVocalWarn.fill(0)
         inspectTimelineFrac = -1f
@@ -424,6 +439,9 @@ class LoudnessRadarView(context: Context) : View(context) {
                 for (i in 0 until half) {
                     timelineShort[i] = max(timelineShort[i * 2], timelineShort[i * 2 + 1])
                     timelineMom[i] = max(timelineMom[i * 2], timelineMom[i * 2 + 1])
+                    timelineTp[i] = max(timelineTp[i * 2], timelineTp[i * 2 + 1])
+                    timelineVocalDelta[i] = (timelineVocalDelta[i * 2] + timelineVocalDelta[i * 2 + 1]) * 0.5f
+                    timelineVocalAct[i] = max(timelineVocalAct[i * 2].toInt(), timelineVocalAct[i * 2 + 1].toInt()).toByte()
                     timelineInt[i] = timelineInt[i * 2 + 1]
                     timelineVocalWarn[i] = if (timelineVocalWarn[i * 2] == 1.toByte() || timelineVocalWarn[i * 2 + 1] == 1.toByte()) 1 else 0
                 }
@@ -432,6 +450,9 @@ class LoudnessRadarView(context: Context) : View(context) {
             }
             timelineShort[timelineCount] = m.shortTermLufs.coerceIn(-38f, 0f)
             timelineMom[timelineCount] = m.momentaryLufs.coerceIn(-38f, 0f)
+            timelineTp[timelineCount] = max(m.truePeakL, m.truePeakR).coerceIn(-48f, 6f)
+            timelineVocalDelta[timelineCount] = m.vocalDeltaDb.coerceIn(-24f, 24f)
+            timelineVocalAct[timelineCount] = if (m.vocalState == 2) 1 else 0
             timelineInt[timelineCount] = m.integratedLufs.coerceIn(-38f, 0f)
             timelineVocalWarn[timelineCount] = when {
                 m.vocalState == 2 && m.vocalDeltaDb < -6.0f -> 1 // Vocal buried under backing -> red glow!
@@ -441,12 +462,35 @@ class LoudnessRadarView(context: Context) : View(context) {
             timelineCount++
         }
 
+        // Mastering-style TP peak hold (1.5s hold, gentle ~3 dB/s release) so TP is readable without jitter
+        val tpNow = max(m.truePeakL, m.truePeakR)
+        val dtTp = if (lastTpUpdateMs == 0L) 16f else (now - lastTpUpdateMs).toFloat().coerceIn(8f, 200f)
+        lastTpUpdateMs = now
+        if (tpNow >= displayTpHold) {
+            displayTpHold = tpNow
+            displayTpHoldMs = now
+        } else if (now - displayTpHoldMs > 1500L) {
+            displayTpHold = max(tpNow, displayTpHold - 0.003f * dtTp)
+        }
+
         if (redraw) invalidate()
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                if (metricCardRects[4].contains(event.x, event.y)) {
+                    showTpVocalTimeline = !showTpVocalTimeline
+                    invalidate()
+                    return true
+                }
+                for (i in 0..3) {
+                    if (showTpVocalTimeline && metricCardRects[i].contains(event.x, event.y)) {
+                        showTpVocalTimeline = false
+                        invalidate()
+                        return true
+                    }
+                }
                 for (i in periodRects.indices) {
                     if (periodRects[i].contains(event.x, event.y)) {
                         selectedPeriodIdx = i
@@ -548,21 +592,29 @@ class LoudnessRadarView(context: Context) : View(context) {
             )
         }
 
-        // Hardware-style silky radiating radar sweep & history wedges
+        // Stationary polar sweep radar: samples stay locked at their clock slot and the sweep needle rotates
+        // clockwise, erasing a narrow sector right ahead of it so a full 360-deg history never creates a
+        // counter-clockwise spinning illusion.
         if (radarFilled > 1) {
-            val startIdx = if (radarFilled < radarCap) 0 else radarWriteIdx
+            val headIdx = (radarWriteIdx - 1 + radarCap) % radarCap
             val stepDeg = 360f / radarCap
-            val headFrac = (radarFilled - 1).toFloat() / max(1, radarCap - 1)
-            val headAngDeg = -90f + headFrac * 360f
+            val headAngDeg = -90f + (headIdx.toFloat() / radarCap) * 360f
+            val isFull = radarFilled >= radarCap
+            val gapSlots = if (isFull) max(10, radarCap / 24) else 0 // ~15 deg erase gap ahead of needle
             val arcRect = RectF()
             radarPath.reset()
-            for (i in 0 until radarFilled) {
-                val idx = (startIdx + i) % radarCap
+            var pathStarted = false
+
+            // Draw oldest -> newest so fresh samples always sit visually on top
+            for (k in 0 until radarFilled) {
+                val ageSlots = radarFilled - 1 - k
+                if (isFull && ageSlots > radarCap - gapSlots) continue // clean erase gap right ahead of needle
+                val idx = (headIdx - ageSlots + radarCap) % radarCap
                 val lv = radarShortHist[idx]
                 val r = lufsToRadiusFrac(lv) * maxR
-                val angDeg = -90f + (i.toFloat() / max(1, radarCap - 1)) * 360f
-                val age = (radarFilled - 1 - i).toFloat() / max(1, radarCap - 1)
-                val alpha = (155f * (1f - age * 0.78f)).toInt().coerceIn(22, 165)
+                val angDeg = -90f + (idx.toFloat() / radarCap) * 360f
+                val age = ageSlots.toFloat() / max(1, radarCap - 1)
+                val alpha = (112f * (1f - age * 0.84f)).toInt().coerceIn(14, 120)
                 val wedgeColor = when {
                     lv > -6f -> Color.argb(alpha, 239, 68, 68)
                     lv > -14f -> Color.argb(alpha, 245, 158, 11)
@@ -571,22 +623,27 @@ class LoudnessRadarView(context: Context) : View(context) {
                 sweepBeamPaint.shader = null
                 sweepBeamPaint.color = wedgeColor
                 arcRect.set(cx - r, cy - r, cx + r, cy + r)
-                canvas.drawArc(arcRect, angDeg - stepDeg * 0.6f, stepDeg * 1.2f, true, sweepBeamPaint)
+                canvas.drawArc(arcRect, angDeg - stepDeg * 0.55f, stepDeg * 1.15f, true, sweepBeamPaint)
 
                 val rad = Math.toRadians(angDeg.toDouble())
                 val px = cx + (cos(rad) * r).toFloat()
                 val py = cy + (sin(rad) * r).toFloat()
-                if (i == 0) radarPath.moveTo(px, py) else radarPath.lineTo(px, py)
+                if (!pathStarted) {
+                    radarPath.moveTo(px, py)
+                    pathStarted = true
+                } else {
+                    radarPath.lineTo(px, py)
+                }
             }
             // Soft outer glow + crisp live trace
             canvas.drawPath(radarPath, traceGlowPaint)
             canvas.drawPath(radarPath, tracePaint)
 
-            // Smooth hardware-style radiating sweep beam behind current angle
+            // Smooth radiating sweep beam trailing behind the rotating clock needle
             sweepBeamPaint.shader = SweepGradient(
                 cx, cy,
                 intArrayOf(Color.TRANSPARENT, Color.parseColor("#003CE6B8"), Color.parseColor("#3D3CE6B8")),
-                floatArrayOf(0f, 0.80f, 1f)
+                floatArrayOf(0f, 0.82f, 1f)
             )
             canvas.save()
             canvas.rotate(headAngDeg, cx, cy)
@@ -595,7 +652,18 @@ class LoudnessRadarView(context: Context) : View(context) {
             sweepBeamPaint.shader = null
 
             val headRad = Math.toRadians(headAngDeg.toDouble())
-            canvas.drawLine(cx, cy, cx + (cos(headRad) * maxR).toFloat(), cy + (sin(headRad) * maxR).toFloat(), sweepLinePaint)
+            val headX = cx + (cos(headRad) * maxR).toFloat()
+            val headY = cy + (sin(headRad) * maxR).toFloat()
+            canvas.drawLine(cx, cy, headX, headY, sweepLinePaint)
+            val headLv = radarShortHist[headIdx]
+            val headR = lufsToRadiusFrac(headLv) * maxR
+            val dotX = cx + (cos(headRad) * headR).toFloat()
+            val dotY = cy + (sin(headRad) * headR).toFloat()
+            textPaint.style = Paint.Style.FILL
+            textPaint.color = Color.argb(90, 60, 230, 184)
+            canvas.drawCircle(dotX, dotY, 7f, textPaint)
+            textPaint.color = pal.teal
+            canvas.drawCircle(dotX, dotY, 3.2f, textPaint)
         }
 
         // Concentric rings
@@ -708,7 +776,7 @@ class LoudnessRadarView(context: Context) : View(context) {
 
     private fun drawCompactMetricRow(canvas: Canvas, left: Float, top: Float, totalW: Float, h: Float) {
         updateArrangementDensity()
-        val tpMax = max(snap.truePeakL, snap.truePeakR)
+        val tpMax = if (displayTpHold > -89f) displayTpHold else max(snap.truePeakL, snap.truePeakR)
         val rawVals = floatArrayOf(snap.momentaryLufs, snap.shortTermLufs, snap.integratedLufs, snap.lraLu, tpMax)
         val labels = arrayOf("M", "S", "I", "LRA", "TP")
         val valStrs = arrayOf(
@@ -725,6 +793,8 @@ class LoudnessRadarView(context: Context) : View(context) {
             val (state, arrow) = evalPopTarget(i, rawVals[i])
             val x = left + i * (cardW + gap)
             scratchRect.set(x, top, x + cardW, top + h)
+            metricCardRects[i].set(scratchRect)
+            if (i == 4) tpCardRect.set(scratchRect)
             val cardOverride = when (state) {
                 1 -> if (pal.isDark) Color.parseColor("#D40F2622") else Color.parseColor("#A499C9BC")
                 -1, 2 -> if (pal.isDark) Color.parseColor("#D42A1517") else Color.parseColor("#A4C9A1A1")
@@ -736,6 +806,12 @@ class LoudnessRadarView(context: Context) : View(context) {
             if (state != 0) {
                 pillPaint.color = if (state == 1) pal.emerald else pal.red
                 canvas.drawRoundRect(x + 12f, top, x + cardW - 12f, top + 4f, 2f, 2f, pillPaint)
+            }
+            if (i == 4 && showTpVocalTimeline) {
+                cardStrokePaint.color = pal.teal
+                cardStrokePaint.strokeWidth = 2.6f
+                canvas.drawRoundRect(scratchRect, 16f, 16f, cardStrokePaint)
+                cardStrokePaint.strokeWidth = 1.2f
             }
 
             textPaint.textAlign = Paint.Align.LEFT
@@ -769,7 +845,87 @@ class LoudnessRadarView(context: Context) : View(context) {
         }
     }
 
+    private fun drawTpVocalTimeline(canvas: Canvas, left: Float, top: Float, totalW: Float, totalH: Float) {
+        scratchRect.set(left, top, left + totalW, top + totalH)
+        drawFrostedCard(canvas, scratchRect, 16f, pal, cardBgPaint, cardStrokePaint)
+        val innerL = left + 48f
+        val innerR = left + totalW - 14f
+        val innerT = top + 28f
+        val innerB = top + totalH - 22f
+        val innerW = max(1f, innerR - innerL)
+        val innerH = max(1f, innerB - innerT)
+
+        // Header & legend
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 11.5f
+        textPaint.color = pal.teal
+        canvas.drawText("TP / 人声平衡全曲测算图", innerL, top + 18f, textPaint)
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = 10f
+        textPaint.color = Color.parseColor("#38BDF8")
+        canvas.drawText("■ 人声偏弱", innerR - 134f, top + 18f, textPaint)
+        textPaint.color = pal.emerald
+        canvas.drawText("■ 均衡", innerR - 74f, top + 18f, textPaint)
+        textPaint.color = pal.red
+        canvas.drawText("■ 偏大", innerR, top + 18f, textPaint)
+
+        // Horizontal dBTP grid (0, -1 ceil, -6, -12, -24)
+        fun tpToY(db: Float): Float = innerT + ((2f - db.coerceIn(-36f, 2f)) / 38f) * innerH
+        val gridLevels = floatArrayOf(0f, -1f, -6f, -12f, -24f, -36f)
+        for (gl in gridLevels) {
+            val y = tpToY(gl)
+            gridPaint.color = if (gl == -1f) Color.argb(170, 239, 68, 68) else pal.gridLine
+            gridPaint.strokeWidth = if (gl == -1f) 1.5f else 1f
+            canvas.drawLine(innerL, y, innerR, y, gridPaint)
+            textPaint.textAlign = Paint.Align.RIGHT
+            textPaint.textSize = 9.5f
+            textPaint.color = if (gl == -1f) pal.red else pal.textMuted
+            val lbl = if (gl == -1f) "-1 TP" else String.format(Locale.US, "%.0f", gl)
+            canvas.drawText(lbl, innerL - 6f, y + 3.5f, textPaint)
+        }
+
+        if (timelineCount > 1) {
+            val stepW = innerW / max(1, timelineCount - 1)
+            // Vocal balance background bands (where vocal is actively detected)
+            for (i in 0 until timelineCount) {
+                if (timelineVocalAct[i] != 1.toByte()) continue
+                val vd = timelineVocalDelta[i]
+                val bandColor = when {
+                    vd < -6.0f -> Color.argb(66, 56, 189, 248)  // Vocal too quiet (blue)
+                    vd > 5.5f -> Color.argb(72, 239, 68, 68)    // Vocal too loud (red)
+                    else -> Color.argb(40, 52, 211, 153)        // Balanced (green)
+                }
+                pillPaint.color = bandColor
+                val bx = innerL + i * stepW
+                canvas.drawRect(bx - stepW * 0.55f, innerT, bx + stepW * 0.55f, innerB, pillPaint)
+            }
+            // True peak line trace
+            radarPath.reset()
+            for (i in 0 until timelineCount) {
+                val x = innerL + i * stepW
+                val y = tpToY(timelineTp[i])
+                if (i == 0) radarPath.moveTo(x, y) else radarPath.lineTo(x, y)
+            }
+            tracePaint.color = pal.teal
+            tracePaint.strokeWidth = 2.0f
+            canvas.drawPath(radarPath, tracePaint)
+        } else {
+            textPaint.textAlign = Paint.Align.CENTER
+            textPaint.textSize = 11.5f
+            textPaint.color = pal.textMuted
+            canvas.drawText("播放音乐后自动记录全曲 TP 与人声偏弱 / 偏大区间", innerL + innerW * 0.5f, innerT + innerH * 0.5f, textPaint)
+        }
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 9.5f
+        textPaint.color = pal.textMuted
+        canvas.drawText("再次点击 TP 卡片或任一响度卡片返回 LUFS 全曲图", innerL, top + totalH - 6f, textPaint)
+    }
+
     private fun drawGlobalTimeline(canvas: Canvas, left: Float, top: Float, totalW: Float, totalH: Float) {
+        if (showTpVocalTimeline) {
+            drawTpVocalTimeline(canvas, left, top, totalW, totalH)
+            return
+        }
         scratchRect.set(left, top, left + totalW, top + totalH)
         drawFrostedCard(canvas, scratchRect, 16f, pal, cardBgPaint, cardStrokePaint)
 
@@ -994,6 +1150,7 @@ class PazAnalyzerView(context: Context) : View(context) {
     private val corrHist = FloatArray(corrCap) { 1f }
     private var corrCount = 0
     private var lastCorrMs = 0L
+    private var lastSpecUpdateMs = 0L
 
     // Menu-driven toggles (no big button grid cluttering the canvas!)
     private var lfResHigh = true
@@ -1086,7 +1243,24 @@ class PazAnalyzerView(context: Context) : View(context) {
         corrHist.fill(1f)
         corrCount = 0
         lastCorrMs = 0L
+        for (c in specHist) c.fill(-90f)
+        specHistWrite = 0
+        specHistFilled = 0
         invalidate()
+    }
+
+    private var rmsMode = false
+    private var spectrogramMode = false
+    private val specHistCols = 160
+    private val specHist = Array(specHistCols) { FloatArray(64) { -90f } }
+    private var specHistWrite = 0
+    private var specHistFilled = 0
+    private var lastSpecHistMs = 0L
+    private val hideProbeRunnable = Runnable {
+        if (inspectSpecFrac >= 0f) {
+            inspectSpecFrac = -1f
+            invalidate()
+        }
     }
 
     fun getOptionLabels(): List<Pair<String, Boolean>> = listOf(
@@ -1096,7 +1270,9 @@ class PazAnalyzerView(context: Context) : View(context) {
         "显示峰值记忆 (Show Max)" to showMax,
         "峰值保持 (Peak Hold)" to peakHold,
         "峰值检测 (Detect)" to detectPeak,
-        "快速响应 (Response)" to fastResponse
+        "快速响应 (Response)" to fastResponse,
+        "RMS 平滑频谱" to rmsMode,
+        "语谱图检测 (Waterfall)" to spectrogramMode
     )
 
     fun toggleOption(idx: Int) {
@@ -1108,6 +1284,8 @@ class PazAnalyzerView(context: Context) : View(context) {
             4 -> peakHold = !peakHold
             5 -> detectPeak = !detectPeak
             6 -> fastResponse = !fastResponse
+            7 -> rmsMode = !rmsMode
+            8 -> spectrogramMode = !spectrogramMode
         }
         invalidate()
     }
@@ -1115,30 +1293,62 @@ class PazAnalyzerView(context: Context) : View(context) {
     fun update(m: MeterSnapshot, redraw: Boolean = true) {
         if (freeze) return
         snap = m
-        val decay = if (fastResponse) 0.55f else 0.85f
+        val now = System.currentTimeMillis()
+        val dtMs = if (lastSpecUpdateMs == 0L) 16f else (now - lastSpecUpdateMs).toFloat().coerceIn(8f, 80f)
+        lastSpecUpdateMs = now
+        val attackTau = when {
+            rmsMode -> 150f
+            fastResponse -> 24f
+            else -> 52f
+        }
+        val decayTau = when {
+            rmsMode -> 360f
+            fastResponse -> 78f
+            else -> 220f
+        }
+        val attackCoeff = (1f - kotlin.math.exp((-dtMs / attackTau).toDouble()).toFloat()).coerceIn(0.18f, 0.85f)
+        val decayKeep = kotlin.math.exp((-dtMs / decayTau).toDouble()).toFloat().coerceIn(0.35f, 0.96f)
+        val peakDrop = (if (fastResponse) 0.042f else 0.022f) * dtMs
+        val phaseDrop = (if (fastResponse) 0.032f else 0.018f) * dtMs
+
         for (i in 0 until 64) {
             var v = m.spectrumAvg.getOrElse(i) { -90f }
             if (weightA) {
                 val f = 16f * (2f * i / 63f + 0.01f)
                 v += if (f < 2f) -6f else 0f
             }
-            localAvg[i] = if (v > localAvg[i]) v else localAvg[i] * decay + v * (1f - decay)
-            val pk = m.spectrumMax.getOrElse(i) { -90f }
+            localAvg[i] = if (v > localAvg[i]) {
+                localAvg[i] + (v - localAvg[i]) * attackCoeff
+            } else {
+                localAvg[i] * decayKeep + v * (1f - decayKeep)
+            }
+            // Maintain peak-hold memory locally from live spectrum so '清除' immediately clears the trace
+            // instead of being overwritten by the PC's latched spectrumMax on the next frame.
+            val pk = v
             if (peakHold) {
                 if (pk > localPeak[i]) localPeak[i] = pk
             } else {
-                localPeak[i] = max(pk, localPeak[i] - 0.8f)
+                localPeak[i] = max(pk, localPeak[i] - peakDrop)
             }
             val ph = m.phaseBins.getOrElse(i) { -90f }
-            localPhaseAvg[i] = if (ph > localPhaseAvg[i]) ph else localPhaseAvg[i] * decay + ph * (1f - decay)
+            localPhaseAvg[i] = if (ph > localPhaseAvg[i]) {
+                localPhaseAvg[i] + (ph - localPhaseAvg[i]) * attackCoeff
+            } else {
+                localPhaseAvg[i] * decayKeep + ph * (1f - decayKeep)
+            }
             if (peakHold) {
                 if (ph > localPhasePeak[i]) localPhasePeak[i] = ph
             } else {
-                localPhasePeak[i] = max(ph, localPhasePeak[i] - 0.6f)
+                localPhasePeak[i] = max(ph, localPhasePeak[i] - phaseDrop)
             }
         }
-
-        val now = System.currentTimeMillis()
+        if (now - lastSpecHistMs >= 45L) {
+            lastSpecHistMs = now
+            val dst = specHist[specHistWrite]
+            System.arraycopy(localAvg, 0, dst, 0, 64)
+            specHistWrite = (specHistWrite + 1) % specHistCols
+            if (specHistFilled < specHistCols) specHistFilled++
+        }
         if (now - lastCorrMs >= 65L) {
             lastCorrMs = now
             val c = m.phaseCorr.coerceIn(-1f, 1f)
@@ -1164,6 +1374,7 @@ class PazAnalyzerView(context: Context) : View(context) {
                 }
                 lastTapMs = now
                 if (innerRect.contains(event.x, event.y)) {
+                    removeCallbacks(hideProbeRunnable)
                     inspectSpecFrac = ((event.x - innerRect.left) / max(1f, innerRect.width())).coerceIn(0f, 1f)
                     invalidate()
                     return true
@@ -1190,9 +1401,16 @@ class PazAnalyzerView(context: Context) : View(context) {
                     invalidate()
                     return true
                 } else if (event.pointerCount == 1 && inspectSpecFrac >= 0f && innerRect.width() > 1f) {
+                    removeCallbacks(hideProbeRunnable)
                     inspectSpecFrac = ((event.x - innerRect.left) / max(1f, innerRect.width())).coerceIn(0f, 1f)
                     invalidate()
                     return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (inspectSpecFrac >= 0f) {
+                    removeCallbacks(hideProbeRunnable)
+                    postDelayed(hideProbeRunnable, 2000L)
                 }
             }
         }
@@ -1238,8 +1456,92 @@ class PazAnalyzerView(context: Context) : View(context) {
         }
     }
 
+    private fun spectrogramColor(db: Float): Int {
+        // Classic thermal spectrogram palette matching REAPER: dark -> green -> yellow -> orange -> red -> magenta
+        val t = ((db + 84f) / 84f).coerceIn(0f, 1f)
+        return when {
+            t < 0.14f -> Color.rgb((8 + t * 40).toInt(), (16 + t * 180).toInt(), (24 + t * 60).toInt())
+            t < 0.42f -> {
+                val k = (t - 0.14f) / 0.28f
+                Color.rgb((18 + k * 210).toInt(), (80 + k * 145).toInt(), (22 * (1f - k)).toInt())
+            }
+            t < 0.68f -> {
+                val k = (t - 0.42f) / 0.26f
+                Color.rgb(240, (225 - k * 135).toInt(), (10 + k * 20).toInt())
+            }
+            t < 0.86f -> {
+                val k = (t - 0.68f) / 0.18f
+                Color.rgb(248, (90 - k * 65).toInt(), (30 + k * 90).toInt())
+            }
+            else -> {
+                val k = (t - 0.86f) / 0.14f
+                Color.rgb(255, (25 + k * 55).toInt(), (120 + k * 130).toInt())
+            }
+        }
+    }
+
+    private fun drawSpectrogramWaterfall(canvas: Canvas, rect: RectF) {
+        val padL = 38f
+        val padR = 14f
+        val padT = 24f
+        val padB = 22f
+        val l = rect.left + padL
+        val t = rect.top + padT
+        val r = rect.right - padR
+        val b = rect.bottom - padB
+        innerRect.set(l, t, r, b)
+        val iw = max(1f, r - l)
+        val ih = max(1f, b - t)
+
+        barPaint.color = Color.parseColor("#070B12")
+        canvas.drawRect(innerRect, barPaint)
+
+        if (specHistFilled > 0) {
+            val cols = specHistFilled
+            val colW = iw / specHistCols.toFloat()
+            val bandH = ih / 64f
+            val startCol = if (specHistFilled < specHistCols) 0 else specHistWrite
+            for (c in 0 until cols) {
+                val bufIdx = (startCol + c) % specHistCols
+                val col = specHist[bufIdx]
+                val x0 = r - (cols - c) * colW
+                val x1 = x0 + colW + 0.8f
+                for (band in 0 until 64) {
+                    val v = col[band]
+                    if (v < -80f) continue
+                    val y1 = b - band * bandH
+                    val y0 = y1 - bandH - 0.6f
+                    barPaint.color = spectrogramColor(v)
+                    canvas.drawRect(x0, y0, x1, y1, barPaint)
+                }
+            }
+        }
+
+        // Frequency axis labels on the left
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = 9.5f
+        textPaint.color = pal.textMuted
+        val labels = listOf(0.05f to "31", 0.25f to "125", 0.5f to "500", 0.68f to "1k", 0.85f to "4k", 0.96f to "16k")
+        for ((frac, lbl) in labels) {
+            val y = b - frac * ih
+            canvas.drawText(lbl, l - 5f, y + 3f, textPaint)
+        }
+        textPaint.textAlign = Paint.Align.LEFT
+        textPaint.textSize = 10.5f
+        textPaint.color = pal.teal
+        canvas.drawText("语谱图检测 (Waterfall) · ${if (rmsMode) "RMS" else "Peak"}", l, rect.top + 16f, textPaint)
+        textPaint.textAlign = Paint.Align.RIGHT
+        textPaint.textSize = 9.5f
+        textPaint.color = pal.textMuted
+        canvas.drawText("scroll  |  64-band log  |  -84..0 dB", r, rect.top + 16f, textPaint)
+    }
+
     private fun drawSpectrum(canvas: Canvas, rect: RectF) {
         drawFrostedCard(canvas, rect, 16f, pal, panelBgPaint, panelBorderPaint)
+        if (spectrogramMode) {
+            drawSpectrogramWaterfall(canvas, rect)
+            return
+        }
 
         innerRect.set(rect.left + 44f, rect.top + 16f, rect.right - 38f, rect.bottom - 28f)
         if (innerRect.width() <= 10f || innerRect.height() <= 10f) return
