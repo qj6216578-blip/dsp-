@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #if defined(__ANDROID__)
@@ -213,6 +214,7 @@ public:
         const int nm = std::clamp(mode, 0, 1);
         if (params_.qualityMode == nm) return;
         params_.qualityMode = nm;
+        lastGpuDispatchMs_.store(0, std::memory_order_relaxed);
         rebuildAcousticsLocked();
     }
 
@@ -253,6 +255,14 @@ public:
             default: exciterLen_ = static_cast<int>(sampleRate_ * 0.140f); break; // Drum hit
         }
         exciterActive_ = true;
+    }
+
+    std::string getGpuStatusText() {
+#if defined(__ANDROID__)
+        return gpuTracer_.getLastStatus();
+#else
+        return "cpu_only";
+#endif
     }
 
     void getGpuTelemetry(bool& usedGpu, int& rayCount, float& gpuMs) const noexcept {
@@ -755,7 +765,9 @@ private:
         const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         const int64_t prevGpuMs = lastGpuDispatchMs_.load(std::memory_order_relaxed);
-        const bool allowGpuNow = (nowMs - prevGpuMs >= 110);
+        const bool gpuPermanentlyFailed = gpuFailed_.load(std::memory_order_relaxed);
+        const bool allowGpuNow = (!gpuPermanentlyFailed) && (nowMs - prevGpuMs >= 45);
+        const bool throttledSkip = (!gpuPermanentlyFailed) && !allowGpuNow;
         if (allowGpuNow) {
             lastGpuDispatchMs_.store(nowMs, std::memory_order_relaxed);
             SandboxGpuRayTracer::GpuParams gp{};
@@ -833,6 +845,7 @@ private:
                     params_.qualityMode, gp.numRays, gp.maxBounces, bins.size(), totalHits, gpuMs);
                 return;
             }
+            gpuFailed_.store(true, std::memory_order_relaxed);
             lastUsedGpu_.store(false, std::memory_order_relaxed);
         }
 #endif
@@ -840,9 +853,18 @@ private:
         const float maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 3.8f : 2.6f), 6.0f, 110.0f);
         const int numRays = (params_.qualityMode == 1) ? 64 : 28;
         const int maxBounces = (params_.qualityMode == 1) ? 5 : 3;
+#if defined(__ANDROID__)
+        // Never overwrite GPU-active telemetry just because a drag frame was rate-limited
+        if (!throttledSkip) {
+            lastUsedGpu_.store(false, std::memory_order_relaxed);
+            lastRayCount_.store(numRays, std::memory_order_relaxed);
+            lastGpuMs_.store(0.0f, std::memory_order_relaxed);
+        }
+#else
         lastUsedGpu_.store(false, std::memory_order_relaxed);
         lastRayCount_.store(numRays, std::memory_order_relaxed);
         lastGpuMs_.store(0.0f, std::memory_order_relaxed);
+#endif
         constexpr float kGoldenAngle = 2.39996323f;
 
         for (int r = 0; r < numRays; ++r) {
@@ -1709,6 +1731,7 @@ private:
     std::atomic<int>   lastRayCount_{ 0 };
     std::atomic<float> lastGpuMs_{ 0.0f };
     std::atomic<int64_t> lastGpuDispatchMs_{ 0 };
+    std::atomic<bool>    gpuFailed_{ false };
 #if defined(__ANDROID__)
     SandboxGpuRayTracer gpuTracer_;
 #endif

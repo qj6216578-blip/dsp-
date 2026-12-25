@@ -68,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     external fun sandboxPullAudio(dst: FloatArray): Int
     external fun sandboxGetMetrics(): FloatArray?
     external fun sandboxGetGpuStatus(): FloatArray?
+    external fun sandboxGetGpuDetail(): String?
     external fun sandboxTakeAudioLevels(): FloatArray?
     external fun sandboxPollRemoteParams(lastSeq: Long): FloatArray?
     external fun updateSystemTelemetry(
@@ -263,7 +264,7 @@ class MainActivity : AppCompatActivity() {
                     val gMs = gpuArr[2]
                     when {
                         used -> String.format(Locale.US, "GPU 已启用 (%d射线 %.1fms)", rays, gMs)
-                        rays > 0 -> String.format(Locale.US, "CPU 回退 (%d射线)", rays)
+                        rays > 0 -> String.format(Locale.US, "CPU 回退 (%d射线 %s)", rays, try { sandboxGetGpuDetail() ?: "?" } catch (_: Throwable) { "?" })
                         else -> "GPU 待命"
                     }
                 } else {

@@ -1403,6 +1403,22 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxGetGpuStatus(JNIEnv* env, jobject) {
     return arr;
 }
 
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxGetGpuDetail(JNIEnv* env, jobject) {
+    std::string st = "idle";
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        const uint32_t lastId = gLastSandboxInstanceId.load(std::memory_order_relaxed);
+        auto it = (lastId != 0) ? gSandboxInstances.find(lastId) : gSandboxInstances.end();
+        if (it != gSandboxInstances.end() && it->second) {
+            st = it->second->getGpuStatusText();
+        } else {
+            st = getOrCreateSandboxLocked(0).getGpuStatusText();
+        }
+    }
+    return env->NewStringUTF(st.c_str());
+}
+
 extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_remotejsfx_dsp_MainActivity_sandboxPollRemoteParams(JNIEnv* env, jobject, jlong lastSeq) {
     const int64_t curSeq = gRemoteSandboxSeq.load(std::memory_order_acquire);

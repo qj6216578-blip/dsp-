@@ -10,7 +10,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <condition_variable>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace remotejsfx {
@@ -74,15 +77,69 @@ public:
         return ensureInitLocked();
     }
 
-    bool trace(const GpuParams& gp, std::vector<BinResult>& outBins, float& outGpuMs, uint32_t& outTotalHits) {
+    std::string getLastStatus() {
         std::lock_guard<std::mutex> lk(mu_);
+        return lastStatus_;
+    }
+
+    bool trace(const GpuParams& gp, std::vector<BinResult>& outBins, float& outGpuMs, uint32_t& outTotalHits) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!workerStarted_) {
+            workerStop_ = false;
+            workerStarted_ = true;
+            worker_ = std::thread([this]() { workerLoop(); });
+        }
+        jobParams_ = gp;
+        jobReady_ = true;
+        jobDone_ = false;
+        cvWork_.notify_one();
+        cvDone_.wait(lk, [this]() { return jobDone_ || workerStop_; });
+        outBins = std::move(jobBins_);
+        outGpuMs = jobGpuMs_;
+        outTotalHits = jobTotalHits_;
+        return jobOk_;
+    }
+
+    void workerLoop() {
+        std::unique_lock<std::mutex> lk(mu_);
+        while (true) {
+            cvWork_.wait(lk, [this]() { return jobReady_ || workerStop_; });
+            if (workerStop_) {
+                releaseEglOnOwnerThread();
+                return;
+            }
+            GpuParams gp = jobParams_;
+            jobReady_ = false;
+            lk.unlock();
+
+            std::vector<BinResult> bins;
+            float gpuMs = 0.0f;
+            uint32_t totalHits = 0;
+            const bool ok = traceOnOwnerThread(gp, bins, gpuMs, totalHits);
+
+            lk.lock();
+            jobBins_ = std::move(bins);
+            jobGpuMs_ = gpuMs;
+            jobTotalHits_ = totalHits;
+            jobOk_ = ok;
+            jobDone_ = true;
+            cvDone_.notify_all();
+        }
+    }
+
+    bool traceOnOwnerThread(const GpuParams& gp, std::vector<BinResult>& outBins, float& outGpuMs, uint32_t& outTotalHits) {
         outBins.clear();
         outGpuMs = 0.0f;
         outTotalHits = 0;
 
         if (!ensureInitLocked()) return false;
-        if (eglMakeCurrent(display_, surface_, surface_, context_) == EGL_FALSE) {
-            return false;
+        if (!eglCurrentOnOwner_) {
+            if (eglMakeCurrent(display_, surface_, surface_, context_) == EGL_FALSE) {
+                lastStatus_ = "make_cur";
+                __android_log_print(ANDROID_LOG_WARN, "RemoteJSFX", "[SBX_GPU] eglMakeCurrent failed err=0x%x", eglGetError());
+                return false;
+            }
+            eglCurrentOnOwner_ = true;
         }
 
         const auto tStart = std::chrono::steady_clock::now();
@@ -147,7 +204,7 @@ public:
         const uint32_t* mapped = static_cast<const uint32_t*>(
             glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof(kZero), GL_MAP_READ_BIT));
         if (!mapped) {
-            eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            lastStatus_ = "map_null";
             return false;
         }
 
@@ -175,12 +232,12 @@ public:
         }
         glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
-        eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-
         const auto tEnd = std::chrono::steady_clock::now();
         outGpuMs = std::chrono::duration<float, std::milli>(tEnd - tStart).count();
         outTotalHits = totalHits;
-        return !outBins.empty();
+        if (outBins.empty()) { lastStatus_ = "0_bins"; return false; }
+        lastStatus_ = "ok";
+        return true;
     }
 
 private:
@@ -209,11 +266,13 @@ private:
 
         display_ = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         if (display_ == EGL_NO_DISPLAY) {
+            lastStatus_ = "no_egl";
             __android_log_print(ANDROID_LOG_WARN, "RemoteJSFX", "[SBX_GPU] eglGetDisplay failed, using CPU fallback");
             return false;
         }
         EGLint major = 0, minor = 0;
         if (!eglInitialize(display_, &major, &minor)) {
+            lastStatus_ = "egl_init";
             __android_log_print(ANDROID_LOG_WARN, "RemoteJSFX", "[SBX_GPU] eglInitialize failed, using CPU fallback");
             return false;
         }
@@ -226,6 +285,7 @@ private:
         EGLConfig cfg = nullptr;
         EGLint numCfg = 0;
         if (!eglChooseConfig(display_, cfgAttribs, &cfg, 1, &numCfg) || numCfg < 1) {
+            lastStatus_ = "no_cfg";
             __android_log_print(ANDROID_LOG_WARN, "RemoteJSFX", "[SBX_GPU] No GLES3 EGLConfig, using CPU fallback");
             return false;
         }
@@ -241,6 +301,7 @@ private:
         };
         context_ = eglCreateContext(display_, cfg, EGL_NO_CONTEXT, ctxAttribs);
         if (context_ == EGL_NO_CONTEXT) {
+            lastStatus_ = "no_gles31";
             __android_log_print(ANDROID_LOG_WARN, "RemoteJSFX", "[SBX_GPU] GLES 3.1 context unavailable, using CPU fallback");
             return false;
         }
@@ -555,6 +616,7 @@ void main() {
         if (!compiled) {
             char log[1024]{};
             glGetShaderInfoLog(cs, sizeof(log) - 1, nullptr, log);
+            lastStatus_ = std::string("cs:") + std::string(log).substr(0, 48);
             __android_log_print(ANDROID_LOG_ERROR, "RemoteJSFX", "[SBX_GPU] Compute compile error: %s", log);
             glDeleteShader(cs);
             eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -570,6 +632,7 @@ void main() {
         if (!linked) {
             char log[1024]{};
             glGetProgramInfoLog(program_, sizeof(log) - 1, nullptr, log);
+            lastStatus_ = std::string("link:") + std::string(log).substr(0, 48);
             __android_log_print(ANDROID_LOG_ERROR, "RemoteJSFX", "[SBX_GPU] Compute link error: %s", log);
             glDeleteProgram(program_);
             program_ = 0;
@@ -593,7 +656,18 @@ void main() {
     }
 
     void release() {
-        std::lock_guard<std::mutex> lk(mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!workerStarted_) return;
+            workerStop_ = true;
+            cvWork_.notify_one();
+        }
+        if (worker_.joinable()) worker_.join();
+        workerStarted_ = false;
+    }
+
+    void releaseEglOnOwnerThread() {
+        eglCurrentOnOwner_ = false;
         if (display_ != EGL_NO_DISPLAY && context_ != EGL_NO_CONTEXT) {
             if (eglMakeCurrent(display_, surface_, surface_, context_)) {
                 if (ssboScene_) { glDeleteBuffers(1, &ssboScene_); ssboScene_ = 0; }
@@ -616,7 +690,21 @@ void main() {
     }
 
     std::mutex mu_;
+    std::string lastStatus_ = "idle";
     bool initAttempted_ = false;
+    bool eglCurrentOnOwner_ = false;
+    bool workerStarted_ = false;
+    bool workerStop_ = false;
+    bool jobReady_ = false;
+    bool jobDone_ = false;
+    bool jobOk_ = false;
+    GpuParams jobParams_{};
+    std::vector<BinResult> jobBins_;
+    float jobGpuMs_ = 0.0f;
+    uint32_t jobTotalHits_ = 0;
+    std::condition_variable cvWork_;
+    std::condition_variable cvDone_;
+    std::thread worker_;
     bool ready_ = false;
     EGLDisplay display_ = EGL_NO_DISPLAY;
     EGLSurface surface_ = EGL_NO_SURFACE;
