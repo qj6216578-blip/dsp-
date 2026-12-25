@@ -853,7 +853,7 @@ private:
                 } else if (hitKind == 4) {
                     rLow = ceilReflLow; rHigh = ceilReflHigh; scatter = 0.16f;
                 } else if (hitKind == 0 && hitWallIdx >= 0 && hitWallIdx < kMaxPolyVerts) {
-                    const auto& mat = kMaterials[std::clamp(params_.wallMats[hitWallIdx], 0, kNumMaterials - 1)];
+                    const auto& mat = getMaterial(static_cast<int>(params_.wallMats[hitWallIdx]));
                     rLow = std::sqrt(std::max(0.01f, 1.0f - mat.alphaLow));
                     rHigh = std::sqrt(std::max(0.01f, 1.0f - mat.alphaHigh));
                     for (int k = 0; k < params_.openingCount; ++k) {
@@ -867,7 +867,7 @@ private:
                         }
                     }
                 } else if (hitKind == 2 && hitObsIdx >= 0) {
-                    const auto& mat = kMaterials[std::clamp(params_.customObs[hitObsIdx].mat, 0, kNumMaterials - 1)];
+                    const auto& mat = getMaterial(static_cast<int>(params_.customObs[hitObsIdx].mat));
                     rLow = std::sqrt(std::max(0.01f, 1.0f - mat.alphaLow));
                     rHigh = std::sqrt(std::max(0.01f, 1.0f - mat.alphaHigh));
                     scatter = 0.22f;
