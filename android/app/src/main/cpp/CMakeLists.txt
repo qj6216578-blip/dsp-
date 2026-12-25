@@ -79,10 +79,14 @@ target_include_directories(remotejsfx_dsp PRIVATE
 )
 
 find_library(log-lib log)
+find_library(egl-lib EGL)
+find_library(gles3-lib GLESv3)
 
 target_link_libraries(remotejsfx_dsp
     ysfx::ysfx
     wavpack
     opus
     ${log-lib}
+    ${egl-lib}
+    ${gles3-lib}
 )

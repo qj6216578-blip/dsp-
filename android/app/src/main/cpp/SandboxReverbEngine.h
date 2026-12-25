@@ -7,6 +7,10 @@
 #include <mutex>
 #include <vector>
 
+#if defined(__ANDROID__)
+#include "SandboxGpuRayTracer.h"
+#endif
+
 namespace remotejsfx {
 
 // Standalone 2.5D Indoor Acoustic Sandbox Reverb Engine (Phase 3 — Polygon Physics + Warm Silky Tank)
@@ -738,6 +742,88 @@ private:
         const int nPoly = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
         const float W = params_.width, D = params_.depth;
         const float roomSpan = std::max({W, D, params_.height});
+
+#if defined(__ANDROID__)
+        {
+            SandboxGpuRayTracer::GpuParams gp{};
+            gp.width = W; gp.depth = D; gp.height = params_.height; gp.sampleRate = sampleRate_;
+            gp.srcX = sx; gp.srcY = std::clamp(sy, 0.15f, params_.height - 0.15f); gp.srcZ = sz; gp.srcYaw = params_.srcYaw;
+            gp.micX = params_.micX; gp.micY = params_.micY; gp.micZ = params_.micZ; gp.micYaw = params_.micYaw;
+            gp.wallReflLow = wallReflLow; gp.wallReflHigh = wallReflHigh;
+            gp.floorReflLow = floorReflLow; gp.floorReflHigh = floorReflHigh;
+            gp.ceilReflLow = ceilReflLow; gp.ceilReflHigh = ceilReflHigh;
+            gp.clutter = params_.clutter;
+            gp.maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 4.5f : 3.0f), 6.0f, 140.0f);
+            gp.polyCount = nPoly;
+            gp.openingCount = std::clamp(params_.openingCount, 0, kMaxOpenings);
+            gp.obsCount = std::clamp(params_.customObsCount, 0, kMaxObstacles);
+            gp.ceilShape = params_.ceilShape;
+            gp.micMode = params_.micMode;
+            // High-density parallel GPU ray tracing (32x denser in Ultra vs old 64-ray CPU path)
+            gp.numRays = (params_.qualityMode == 1) ? 2048 : 512;
+            gp.maxBounces = (params_.qualityMode == 1) ? 8 : 5;
+            gp.fromRight = fromRight ? 1 : 0;
+            for (int i = 0; i < kMaxPolyVerts; ++i) {
+                gp.polyX[i] = params_.polyX[i];
+                gp.polyZ[i] = params_.polyZ[i];
+                gp.wallMats[i] = static_cast<int>(params_.wallMats[i]);
+            }
+            for (int i = 0; i < gp.openingCount; ++i) {
+                const auto& op = params_.openings[i];
+                gp.opWallT0T1Ratio[i * 4 + 0] = static_cast<float>(op.wallIdx);
+                gp.opWallT0T1Ratio[i * 4 + 1] = op.t0;
+                gp.opWallT0T1Ratio[i * 4 + 2] = op.t1;
+                gp.opWallT0T1Ratio[i * 4 + 3] = op.openRatio;
+                gp.opCurtain[i] = static_cast<int>(op.curtain);
+            }
+            for (int i = 0; i < gp.obsCount; ++i) {
+                const auto& ob = params_.customObs[i];
+                gp.obsPosRxRz[i * 4 + 0] = ob.x;
+                gp.obsPosRxRz[i * 4 + 1] = ob.z;
+                gp.obsPosRxRz[i * 4 + 2] = ob.rx;
+                gp.obsPosRxRz[i * 4 + 3] = ob.rz;
+                gp.obsMeta[i * 4 + 0] = ob.angle;
+                gp.obsMeta[i * 4 + 1] = static_cast<float>(ob.shape);
+                gp.obsMeta[i * 4 + 2] = static_cast<float>(ob.mat);
+                gp.obsMeta[i * 4 + 3] = ob.isCeil ? 1.0f : 0.0f;
+            }
+            for (int i = 0; i < kMaxMaterials; ++i) {
+                const auto& m = getMaterial(i);
+                gp.matAlphaLow[i] = m.alphaLow;
+                gp.matAlphaHigh[i] = m.alphaHigh;
+                gp.matScatter[i] = m.scatter;
+            }
+            std::vector<SandboxGpuRayTracer::BinResult> bins;
+            float gpuMs = 0.0f;
+            uint32_t totalHits = 0;
+            if (gpuTracer_.trace(gp, bins, gpuMs, totalHits)) {
+                constexpr float kGpuErScale = 1.65f;
+                for (const auto& br : bins) {
+                    const float baseSamp = br.delayMs * 0.001f * sampleRate_;
+                    const float itdSamp = br.itdMs * 0.001f * sampleRate_;
+                    ErTap tap;
+                    tap.delayL = std::clamp(static_cast<int>(baseSamp + std::max(0.0f, -itdSamp) + 0.5f), 1, kMaxDelaySamples - 2);
+                    tap.delayR = std::clamp(static_cast<int>(baseSamp + std::max(0.0f,  itdSamp) + 0.5f), 1, kMaxDelaySamples - 2);
+                    tap.gainL = br.gainL * kGpuErScale;
+                    tap.gainR = br.gainR * kGpuErScale;
+                    tap.dampCoeff = br.dampCoeff;
+                    tap.shadowL = br.shadowL;
+                    tap.shadowR = br.shadowR;
+                    tap.fromRightSrc = fromRight;
+                    erTaps_.push_back(tap);
+                }
+                lastUsedGpu_.store(true, std::memory_order_relaxed);
+                lastRayCount_.store(gp.numRays, std::memory_order_relaxed);
+                lastGpuMs_.store(gpuMs, std::memory_order_relaxed);
+                __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX",
+                    "[SBX_GPU] q=%d rays=%d bounces=%d bins=%zu hits=%u gpu_ms=%.2f",
+                    params_.qualityMode, gp.numRays, gp.maxBounces, bins.size(), totalHits, gpuMs);
+                return;
+            }
+            lastUsedGpu_.store(false, std::memory_order_relaxed);
+        }
+#endif
+
         const float maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 3.8f : 2.6f), 6.0f, 110.0f);
         const int numRays = (params_.qualityMode == 1) ? 64 : 28;
         const int maxBounces = (params_.qualityMode == 1) ? 5 : 3;
@@ -1153,7 +1239,8 @@ private:
         }
 
         // Keep strongest ER taps within predictable real-time CPU budget (Ultra: 96, ECO: 48)
-        const size_t maxErTaps = (params_.qualityMode == 1) ? 96u : 48u;
+        const bool usedGpu = lastUsedGpu_.load(std::memory_order_relaxed);
+        const size_t maxErTaps = (params_.qualityMode == 1) ? (usedGpu ? 192u : 96u) : (usedGpu ? 96u : 48u);
         if (erTaps_.size() > maxErTaps) {
             std::partial_sort(erTaps_.begin(), erTaps_.begin() + static_cast<ptrdiff_t>(maxErTaps), erTaps_.end(),
                               [](const ErTap& a, const ErTap& b) {
@@ -1161,8 +1248,8 @@ private:
                               });
             erTaps_.resize(maxErTaps);
         }
-        // 1/sqrt(tapCount) normalization keeps Ultra and ECO loudness-matched with natural depth
-        erNorm_ = std::clamp(std::sqrt(24.0f / std::max(1.0f, static_cast<float>(erTaps_.size()))), 0.35f, 1.0f);
+        // 1/sqrt(tapCount) normalization keeps Ultra/ECO and GPU/CPU loudness-matched with natural depth
+        erNorm_ = std::clamp(std::sqrt(24.0f / std::max(1.0f, static_cast<float>(erTaps_.size()))), 0.28f, 1.0f);
 
         float minErMs = 999.0f;
         for (const auto& t : erTaps_) {
@@ -1576,6 +1663,12 @@ private:
     bool   delayInitDone_ = false;
     float  fdnLenTarget_[kFdnChannels]{};
     bool   fdnLenInitDone_ = false;
+    std::atomic<bool>  lastUsedGpu_{ false };
+    std::atomic<int>   lastRayCount_{ 0 };
+    std::atomic<float> lastGpuMs_{ 0.0f };
+#if defined(__ANDROID__)
+    SandboxGpuRayTracer gpuTracer_;
+#endif
     float  erEnv_ = 1.0f;
     std::vector<float> preDelayL_;
     std::vector<float> preDelayR_;
