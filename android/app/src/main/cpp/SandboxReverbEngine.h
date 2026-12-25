@@ -20,7 +20,9 @@ public:
     static constexpr double kPi = 3.14159265358979323846;
     static constexpr float  kSpeedOfSound = 343.0f;
     static constexpr int    kMaxMaterials = 7;
-    static constexpr int    kFdnChannels = 32; // ECO uses 8 active, Ultra uses all 32
+    static constexpr int    kFdnChannels = 16; // ECO uses 8 active, Ultra uses all 16 (non-uniform prime ratios)
+    static constexpr int    kPreDelaySize = 4096;
+    static constexpr int    kPreDelayMask = kPreDelaySize - 1;
     static constexpr int    kDiffStages = 6;
     static constexpr int    kMaxPolyVerts = 16;
     static constexpr int    kMaxOpenings = 8;
@@ -78,7 +80,7 @@ public:
         int   polyCount = 4;
         float polyX[kMaxPolyVerts] = { 0.f, 1.f, 1.f, 0.f };
         float polyZ[kMaxPolyVerts] = { 0.f, 0.f, 1.f, 1.f };
-        int   qualityMode = 0; // 0=ECO (<20%/track), 1=Ultra (16ch + 3D modes + dense ray ER)
+        int   qualityMode = 0; // 0=ECO (8ch FDN), 1=Ultra (16ch prime FDN + decorrelated 3D modes + deduped ray ER)
         uint8_t wallMats[kMaxPolyVerts] = { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 };
         struct OpeningSpec {
             uint8_t wallIdx = 0;
@@ -112,6 +114,8 @@ public:
         : sampleRate_(sampleRate)
         , erBufL_(kMaxDelaySamples, 0.0f)
         , erBufR_(kMaxDelaySamples, 0.0f)
+        , preDelayL_(kPreDelaySize, 0.0f)
+        , preDelayR_(kPreDelaySize, 0.0f)
     {
         for (int c = 0; c < kFdnChannels; ++c) {
             fdnBuf_[c].assign(kFdnMaxLine, 0.0f);
@@ -376,8 +380,14 @@ public:
             // Stage 3: direct path + diffusers + FDN + Ultra room modes
             for (int i = 0; i < n; ++i) {
                 const int wi = wBase + i;
-                float dSigL = bufLPtr[(wi - directDelayL_) & kMaxDelayMask] * directGainL_;
-                float dSigR = bufRPtr[(wi - directDelayR_) & kMaxDelayMask] * directGainR_;
+                directDelaySmoothL_ += (directDelayTargetL_ - directDelaySmoothL_) * 0.003f;
+                directDelaySmoothR_ += (directDelayTargetR_ - directDelaySmoothR_) * 0.003f;
+                const int dLi = static_cast<int>(directDelaySmoothL_);
+                const float dLf = directDelaySmoothL_ - static_cast<float>(dLi);
+                const int dRi = static_cast<int>(directDelaySmoothR_);
+                const float dRf = directDelaySmoothR_ - static_cast<float>(dRi);
+                float dSigL = (bufLPtr[(wi - dLi) & kMaxDelayMask] * (1.0f - dLf) + bufLPtr[(wi - dLi - 1) & kMaxDelayMask] * dLf) * directGainL_;
+                float dSigR = (bufRPtr[(wi - dRi) & kMaxDelayMask] * (1.0f - dRf) + bufRPtr[(wi - dRi - 1) & kMaxDelayMask] * dRf) * directGainR_;
                 if (directShadowL_ > 0.001f) {
                     directShStateL_ = flushDenormal(directShStateL_ * directShadowL_ + dSigL * (1.0f - directShadowL_));
                     dSigL = directShStateL_;
@@ -542,6 +552,9 @@ private:
             fdnLpState_[c] = 0.0;
             fdnHpState_[c] = 0.0;
         }
+        std::fill(preDelayL_.begin(), preDelayL_.end(), 0.0f);
+        std::fill(preDelayR_.begin(), preDelayR_.end(), 0.0f);
+        preDelayWriteIdx_ = 0;
         wetToneL_ = 0.0f;
         wetToneR_ = 0.0f;
         exciterActive_ = false;
@@ -648,7 +661,10 @@ private:
     }
 
     void rebuildClutterLocked() {
+        // Fixed pseudo-random clutter dots removed: ray tracing now bounces exclusively off
+        // real user-added customObs (pillars, furniture, partitions, ceiling fixtures).
         clutterObjs_.clear();
+        return;
         const int targetCount = (params_.clutter > 0.04f) ? std::clamp(static_cast<int>(params_.clutter * 24.0f + 0.5f), 1, 24) : 0;
         if (targetCount == 0) return;
         const int n = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
@@ -886,8 +902,8 @@ private:
                     tap.delayL = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
                     tap.delayR = std::clamp(static_cast<int>(dR + 0.5f), 1, kMaxDelaySamples - 2);
                     const float airAbs = std::exp(-0.0045f * totalD);
-                    const float gainScale = ((hitKind == 0 || hitKind == 3 || hitKind == 4) ? 0.30f : 0.36f)
-                                          / std::sqrt(static_cast<float>(numRays));
+                    const float gainScale = ((hitKind == 0 || hitKind == 3 || hitKind == 4) ? 0.62f : 0.72f)
+                                          / static_cast<float>(numRays);
                     tap.gainL = gL * att * airAbs * gainScale;
                     tap.gainR = gR * att * airAbs * gainScale;
                     const float hfAir = std::clamp(totalD * 0.0045f, 0.0f, 0.28f);
@@ -1064,6 +1080,13 @@ private:
         computeEarResponseLocked(dx, dz, directDist, dL, dR, gL, gR, shL, shR);
         directDelayL_ = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
         directDelayR_ = std::clamp(static_cast<int>(dR + 0.5f), 1, kMaxDelaySamples - 2);
+        directDelayTargetL_ = std::clamp(dL, 1.0f, static_cast<float>(kMaxDelaySamples - 3));
+        directDelayTargetR_ = std::clamp(dR, 1.0f, static_cast<float>(kMaxDelaySamples - 3));
+        if (!delayInitDone_) {
+            directDelaySmoothL_ = directDelayTargetL_;
+            directDelaySmoothR_ = directDelayTargetR_;
+            delayInitDone_ = true;
+        }
         const float srcDirG = sourceDirGainLocked(params_.micX, params_.micZ);
         directGainL_  = std::min(1.0f, gL * 1.1f * srcDirG);
         directGainR_  = std::min(1.0f, gR * 1.1f * srcDirG);
@@ -1071,6 +1094,7 @@ private:
         directShadowR_ = shR;
 
         erTaps_.clear();
+        if (delayInitDone_) erEnv_ = 0.0f; // brief fade-in eliminates crackle on drag/wall edit
         const float wReflL = std::sqrt(std::max(0.01f, 1.0f - wMat.alphaLow));
         const float wReflH = std::sqrt(std::max(0.01f, 1.0f - wMat.alphaHigh));
         const float fReflL = std::sqrt(std::max(0.01f, 1.0f - fMat.alphaLow));
@@ -1091,8 +1115,45 @@ private:
             addPolygonReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ, false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
             addUnifiedRayReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ, false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
         }
-        // Keep strongest ER taps within predictable real-time CPU budget (Ultra: 128, ECO: 64)
-        const size_t maxErTaps = (params_.qualityMode == 1) ? 128u : 64u;
+        // Deduplicate & energy-merge overlapping near-field taps (< 1.5 ms) to eliminate
+        // image-source + ray-tracer double counting and slapback/flutter echo artifacts
+        const int mergeGapSamp = std::max(12, static_cast<int>(0.0015f * sampleRate_));
+        if (erTaps_.size() > 1) {
+            std::sort(erTaps_.begin(), erTaps_.end(),
+                      [](const ErTap& a, const ErTap& b) {
+                          return std::min(a.delayL, a.delayR) < std::min(b.delayL, b.delayR);
+                      });
+            std::vector<ErTap> merged;
+            merged.reserve(erTaps_.size());
+            for (const auto& t : erTaps_) {
+                if (!merged.empty()) {
+                    ErTap& prev = merged.back();
+                    const int dPrev = std::min(prev.delayL, prev.delayR);
+                    const int dCur  = std::min(t.delayL, t.delayR);
+                    if (std::abs(dCur - dPrev) < mergeGapSamp) {
+                        const float gPrev = prev.gainL + prev.gainR;
+                        const float gCur  = t.gainL + t.gainR;
+                        // Energy (RMS) merge prevents phase-coherent doubling
+                        prev.gainL = std::sqrt(prev.gainL * prev.gainL + t.gainL * t.gainL);
+                        prev.gainR = std::sqrt(prev.gainR * prev.gainR + t.gainR * t.gainR);
+                        if (gCur > gPrev) {
+                            prev.delayL = t.delayL;
+                            prev.delayR = t.delayR;
+                            prev.dampCoeff = t.dampCoeff;
+                            prev.shadowL = t.shadowL;
+                            prev.shadowR = t.shadowR;
+                            prev.fromRightSrc = t.fromRightSrc;
+                        }
+                        continue;
+                    }
+                }
+                merged.push_back(t);
+            }
+            erTaps_.swap(merged);
+        }
+
+        // Keep strongest ER taps within predictable real-time CPU budget (Ultra: 96, ECO: 48)
+        const size_t maxErTaps = (params_.qualityMode == 1) ? 96u : 48u;
         if (erTaps_.size() > maxErTaps) {
             std::partial_sort(erTaps_.begin(), erTaps_.begin() + static_cast<ptrdiff_t>(maxErTaps), erTaps_.end(),
                               [](const ErTap& a, const ErTap& b) {
@@ -1100,6 +1161,8 @@ private:
                               });
             erTaps_.resize(maxErTaps);
         }
+        // 1/sqrt(tapCount) normalization keeps Ultra and ECO loudness-matched with natural depth
+        erNorm_ = std::clamp(std::sqrt(24.0f / std::max(1.0f, static_cast<float>(erTaps_.size()))), 0.35f, 1.0f);
 
         float minErMs = 999.0f;
         for (const auto& t : erTaps_) {
@@ -1107,27 +1170,28 @@ private:
             if (ms < minErMs) minErMs = ms;
         }
 
-        // Silky, warm, zero-aliasing 32-ch mutually coprime FDN tuning (ECO uses 8, Ultra uses all 32)
+        // Non-uniform, widely spaced prime-like 16-ch FDN ratios (ECO uses 8, Ultra uses 16)
+        // Eliminates uniform comb-filter clustering (boxiness) and cuts CPU load in half vs 32ch
         static constexpr float kBaseRatios[kFdnChannels] = {
-            1.000f, 1.043f, 1.089f, 1.133f, 1.179f, 1.229f, 1.277f, 1.329f,
-            1.381f, 1.437f, 1.493f, 1.553f, 1.613f, 1.677f, 1.741f, 1.809f,
-            1.879f, 1.951f, 2.027f, 2.103f, 2.179f, 2.259f, 2.341f, 2.423f,
-            2.511f, 2.601f, 2.693f, 2.789f, 2.887f, 2.987f, 3.089f, 3.197f
+            1.000f, 1.117f, 1.249f, 1.399f, 1.571f, 1.753f, 1.973f, 2.213f,
+            2.477f, 2.749f, 3.067f, 3.413f, 3.797f, 4.219f, 4.679f, 5.189f
         };
         static constexpr float kLfoHz[kFdnChannels] = {
-            0.23f, 0.27f, 0.31f, 0.37f, 0.41f, 0.43f, 0.47f, 0.53f,
-            0.59f, 0.61f, 0.67f, 0.71f, 0.73f, 0.79f, 0.83f, 0.89f,
-            0.93f, 0.97f, 1.01f, 1.07f, 0.29f, 0.35f, 0.45f, 0.51f,
-            0.57f, 0.63f, 0.69f, 0.77f, 0.81f, 0.87f, 0.91f, 1.03f
+            0.19f, 0.23f, 0.29f, 0.31f, 0.37f, 0.41f, 0.43f, 0.47f,
+            0.53f, 0.59f, 0.61f, 0.67f, 0.71f, 0.73f, 0.79f, 0.83f
         };
         const float baseTankMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 2.35f, 33.0f, 82.0f);
-        const float modDepthMs = std::clamp(0.55f + baseTankMs * 0.013f, 0.65f, 1.45f);
+        const float modDepthMs = std::clamp(0.42f + baseTankMs * 0.009f, 0.45f, 1.05f);
         modDepthSamples_ = modDepthMs * 0.001f * sampleRate_;
+        // Adaptive pre-delay before FDN creates a natural depth gap between ER and late tail
+        const float latePreDelayMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 0.45f, 8.0f, 34.0f);
+        latePreDelaySamples_ = std::clamp(static_cast<int>(latePreDelayMs * 0.001f * sampleRate_), 1, kPreDelayMask - 1);
 
         for (int c = 0; c < kFdnChannels; ++c) {
             const float lineMs = std::clamp(baseTankMs * kBaseRatios[c], 33.0f, 240.0f);
             const int len = std::clamp(static_cast<int>(lineMs * 0.001f * sampleRate_), 600, kFdnMaxLine - 96);
-            fdnLen_[c] = static_cast<float>(len);
+            fdnLenTarget_[c] = static_cast<float>(len);
+            if (!fdnLenInitDone_) fdnLen_[c] = fdnLenTarget_[c];
             lfoInc_[c] = 2.0 * kPi * static_cast<double>(kLfoHz[c]) / static_cast<double>(sampleRate_);
 
             const float lineSec = static_cast<float>(len) / sampleRate_;
@@ -1169,9 +1233,14 @@ private:
                 (nx / params_.width) * (nx / params_.width) +
                 (ny / params_.height) * (ny / params_.height) +
                 (nz / params_.depth) * (nz / params_.depth));
-            const float fc = std::clamp(f, 32.0f, 340.0f);
-            const float w0 = 2.0f * static_cast<float>(kPi) * fc / sampleRate_;
-            const float q = std::clamp(rt60Low * fc * 0.45f, 3.0f, 22.0f);
+            // Skip sub-28Hz / high modes instead of piling them all onto 32 Hz
+            if (f < 28.0f || f > 320.0f) {
+                modeGain_[m] = 0.0f;
+                modeB0_[m] = 0.0f; modeA1_[m] = 0.0f; modeA2_[m] = 0.0f;
+                continue;
+            }
+            const float w0 = 2.0f * static_cast<float>(kPi) * f / sampleRate_;
+            const float q = std::clamp(rt60Low * f * 0.18f, 1.8f, 8.5f);
             const float alpha = std::sin(w0) / (2.0f * q);
             const float a0 = 1.0f + alpha;
             modeB0_[m] = alpha / a0;
@@ -1183,13 +1252,17 @@ private:
             const float gMic = std::cos(nx * static_cast<float>(kPi) * mxN)
                              * std::cos(ny * static_cast<float>(kPi) * myN)
                              * std::cos(nz * static_cast<float>(kPi) * mzN);
-            const float mg = (f >= 28.0f && f <= 360.0f) ? (gSrc * gMic * 0.045f) : 0.0f;
+            const float mg = gSrc * gMic * 0.016f;
             modeGain_[m] = (std::fabs(mg) < 1e-4f) ? 0.0f : mg;
         }
 
         metrics_.volumeM3 = V;
         metrics_.rt60LowS = rt60Low;
         metrics_.rt60HighS = rt60High;
+        // Distance-adaptive microphone preamp gain (compensates pickup sensitivity, never source drive)
+        // Partial inverse-distance lift (sqrt(dist)): ~1.0x at 1m, ~1.41x at 2m, ~1.73x at 3m, capped at 2.35x
+        micPreampTarget_ = std::clamp(std::sqrt(std::max(1.0f, directDist)), 1.0f, 2.35f);
+        fdnLenInitDone_ = true;
         metrics_.directDelayMs = (directDist / kSpeedOfSound) * 1000.0f;
         metrics_.firstErDelayMs = (minErMs < 900.0f) ? minErMs : metrics_.directDelayMs;
         metrics_.meanFreePathM = mfp;
@@ -1228,9 +1301,21 @@ private:
 
     void processLateFromErLocked(float inL, float inR, float dSigL, float dSigR,
                                  float erSumL, float erSumR, float& outL, float& outR) {
+        // Normalize ER sum by 1/sqrt(tapCount) + smooth rebuild ramp to prevent zipper/click noise
+        erEnv_ += (1.0f - erEnv_) * 0.0045f;
+        const float erScale = erNorm_ * erEnv_;
+        erSumL *= erScale;
+        erSumR *= erScale;
+
+        // Adaptive pre-delay before feeding the diffuser/FDN creates a natural front-to-back depth gap
+        preDelayL_[preDelayWriteIdx_] = (inL * 0.22f) + erSumL * 0.78f;
+        preDelayR_[preDelayWriteIdx_] = ((params_.sourceMode == 1 ? inR : inL) * 0.22f) + erSumR * 0.78f;
+        const int pdReadIdx = (preDelayWriteIdx_ - latePreDelaySamples_) & kPreDelayMask;
+        float diffInL = preDelayL_[pdReadIdx];
+        float diffInR = preDelayR_[pdReadIdx];
+        preDelayWriteIdx_ = (preDelayWriteIdx_ + 1) & kPreDelayMask;
+
         // 6-stage cascaded stereo Allpass Diffusers -> velvet attack with zero metallic ringing
-        float diffInL = (inL * 0.22f) + erSumL * 0.78f;
-        float diffInR = ((params_.sourceMode == 1 ? inR : inL) * 0.22f) + erSumR * 0.78f;
         for (int s = 0; s < kDiffStages; ++s) {
             diffInL = diffL_[s].process(diffInL);
             diffInR = diffR_[s].process(diffInR);
@@ -1247,21 +1332,23 @@ private:
             lfoPhase_[c] += lfoInc_[c];
             if (lfoPhase_[c] >= kTwoPiF) lfoPhase_[c] -= kTwoPiF;
 
+            fdnLen_[c] += (fdnLenTarget_[c] - fdnLen_[c]) * 0.004f;
             const float raw = readFdnLinearLocked(c, fdnLen_[c] + mod);
             const float damp = static_cast<float>(fdnDamp_[c]);
             const float lp = flushDenormal(static_cast<float>(fdnLpState_[c]) * damp + raw * (1.0f - damp));
-            const float hp = flushDenormal(static_cast<float>(fdnHpState_[c]) * 0.994f + lp * 0.006f);
+            // Stronger low-mid (~155 Hz) damping clears muddy boxiness inside the feedback tank
+            const float hp = flushDenormal(static_cast<float>(fdnHpState_[c]) * 0.980f + lp * 0.020f);
             fdnLpState_[c] = lp;
             fdnHpState_[c] = hp;
-            const float damped = lp - hp * 0.35f;
+            const float damped = lp - hp * 0.48f;
             const float yc = damped * static_cast<float>(fdnGain_[c]);
             y[c] = yc;
             sum += yc;
         }
-        const float householder = sum * ((activeCh == 32) ? 0.0625f : 0.25f);
+        const float householder = sum * ((activeCh == 16) ? 0.125f : 0.25f);
 
         float lateL = 0.0f, lateR = 0.0f;
-        const float injScale = (activeCh == 32) ? 0.118f : 0.23f;
+        const float injScale = (activeCh == 16) ? 0.165f : 0.23f;
         for (int c = 0; c < activeCh; ++c) {
             const float inj = (c & 1) ? diffInR : diffInL;
             const float sign = (c & 2) ? -1.0f : 1.0f;
@@ -1271,37 +1358,39 @@ private:
             if (c & 1) lateR += y[c];
             else       lateL += y[c];
         }
-        const float outNorm = (activeCh == 32) ? 0.175f : 0.35f;
+        const float outNorm = (activeCh == 16) ? 0.245f : 0.35f;
         lateL *= outNorm;
         lateR *= outNorm;
 
-        // Ultra mode: real 3D low-frequency room mode resonator bank (standing waves, active-only)
+        // Ultra mode: decorrelated 3D low-frequency room mode resonator bank (no mono boxiness)
         if (params_.qualityMode == 1) {
             const float mIn = 0.5f * (inL + ((params_.sourceMode == 1) ? inR : inL));
-            float modeSum = 0.0f;
+            float modeSumL = 0.0f, modeSumR = 0.0f;
             for (int m = 0; m < kMaxRoomModes; ++m) {
                 const float g = modeGain_[m];
                 if (g == 0.0f) continue;
                 const float out = flushDenormal(modeB0_[m] * (mIn - modeX2_[m]) - modeA1_[m] * modeY1_[m] - modeA2_[m] * modeY2_[m]);
                 modeX2_[m] = modeX1_[m]; modeX1_[m] = mIn;
                 modeY2_[m] = modeY1_[m]; modeY1_[m] = out;
-                modeSum += out * g;
+                const float mg = out * g;
+                modeSumL += mg;
+                modeSumR += (m & 1) ? (-0.65f * mg) : (0.65f * mg);
             }
-            lateL += modeSum;
-            lateR += modeSum;
+            lateL += modeSumL;
+            lateR += modeSumR;
         }
 
-        // Warm silky air roll-off on combined wet signal
-        const float rawWetL = erSumL * 0.44f + lateL * 0.88f;
-        const float rawWetR = erSumR * 0.44f + lateR * 0.88f;
+        // Pull back direct ER weight slightly so early reflections support rather than crowd the dry voice
+        const float rawWetL = erSumL * 0.30f + lateL * 0.92f;
+        const float rawWetR = erSumR * 0.30f + lateR * 0.92f;
         wetToneL_ = flushDenormal(wetToneL_ * wetToneCoeff_ + rawWetL * (1.0f - wetToneCoeff_));
         wetToneR_ = flushDenormal(wetToneR_ * wetToneCoeff_ + rawWetR * (1.0f - wetToneCoeff_));
 
-        // Scheme A: reference-distance (~3.0m) makeup gain keeps perceived loudness level
-        // while preserving true physical distance D/R variation (followed by softClip()).
-        constexpr float kMakeupGain = 2.60f;
-        outL = (dSigL * params_.dry + wetToneL_ * params_.wet) * kMakeupGain;
-        outR = (dSigR * params_.dry + wetToneR_ * params_.wet) * kMakeupGain;
+        // Distance-adaptive microphone preamp compensation (smoothed to prevent zipper noise)
+        // Keeps close mics clean/unclipped while naturally lifting distant pickup sensitivity
+        micPreampSmooth_ += (micPreampTarget_ - micPreampSmooth_) * 0.002f;
+        outL = (dSigL * params_.dry + wetToneL_ * params_.wet) * micPreampSmooth_;
+        outR = (dSigR * params_.dry + wetToneR_ * params_.wet) * micPreampSmooth_;
     }
 
     void processFrameLocked(float inL, float inR, float& outL, float& outR) {
@@ -1314,8 +1403,14 @@ private:
             return buf[idx];
         };
 
-        float dSigL = readTap(erBufL_, directDelayL_) * directGainL_;
-        float dSigR = readTap(erBufR_, directDelayR_) * directGainR_;
+        directDelaySmoothL_ += (directDelayTargetL_ - directDelaySmoothL_) * 0.003f;
+        directDelaySmoothR_ += (directDelayTargetR_ - directDelaySmoothR_) * 0.003f;
+        const int dLi = static_cast<int>(directDelaySmoothL_);
+        const float dLf = directDelaySmoothL_ - static_cast<float>(dLi);
+        const int dRi = static_cast<int>(directDelaySmoothR_);
+        const float dRf = directDelaySmoothR_ - static_cast<float>(dRi);
+        float dSigL = (readTap(erBufL_, dLi) * (1.0f - dLf) + readTap(erBufL_, dLi + 1) * dLf) * directGainL_;
+        float dSigR = (readTap(erBufR_, dRi) * (1.0f - dRf) + readTap(erBufR_, dRi + 1) * dRf) * directGainR_;
         if (directShadowL_ > 0.001f) {
             directShStateL_ = directShStateL_ * directShadowL_ + dSigL * (1.0f - directShadowL_);
             dSigL = directShStateL_;
@@ -1347,9 +1442,21 @@ private:
         }
         if (++erWriteIdx_ >= kMaxDelaySamples) erWriteIdx_ = 0;
 
+        // Normalize ER sum by 1/sqrt(tapCount) + smooth rebuild ramp to prevent zipper/click noise
+        erEnv_ += (1.0f - erEnv_) * 0.0045f;
+        const float erScale = erNorm_ * erEnv_;
+        erSumL *= erScale;
+        erSumR *= erScale;
+
+        // Adaptive pre-delay before feeding the diffuser/FDN creates a natural front-to-back depth gap
+        preDelayL_[preDelayWriteIdx_] = (inL * 0.22f) + erSumL * 0.78f;
+        preDelayR_[preDelayWriteIdx_] = ((params_.sourceMode == 1 ? inR : inL) * 0.22f) + erSumR * 0.78f;
+        const int pdReadIdx = (preDelayWriteIdx_ - latePreDelaySamples_) & kPreDelayMask;
+        float diffInL = preDelayL_[pdReadIdx];
+        float diffInR = preDelayR_[pdReadIdx];
+        preDelayWriteIdx_ = (preDelayWriteIdx_ + 1) & kPreDelayMask;
+
         // 6-stage cascaded stereo Allpass Diffusers -> velvet attack with zero metallic ringing
-        float diffInL = (inL * 0.22f) + erSumL * 0.78f;
-        float diffInR = ((params_.sourceMode == 1 ? inR : inL) * 0.22f) + erSumR * 0.78f;
         for (int s = 0; s < kDiffStages; ++s) {
             diffInL = diffL_[s].process(diffInL);
             diffInR = diffR_[s].process(diffInR);
@@ -1366,21 +1473,23 @@ private:
             lfoPhase_[c] += lfoInc_[c];
             if (lfoPhase_[c] >= kTwoPiF) lfoPhase_[c] -= kTwoPiF;
 
+            fdnLen_[c] += (fdnLenTarget_[c] - fdnLen_[c]) * 0.004f;
             const float raw = readFdnLinearLocked(c, fdnLen_[c] + mod);
             const float damp = static_cast<float>(fdnDamp_[c]);
             const float lp = flushDenormal(static_cast<float>(fdnLpState_[c]) * damp + raw * (1.0f - damp));
-            const float hp = flushDenormal(static_cast<float>(fdnHpState_[c]) * 0.994f + lp * 0.006f);
+            // Stronger low-mid (~155 Hz) damping clears muddy boxiness inside the feedback tank
+            const float hp = flushDenormal(static_cast<float>(fdnHpState_[c]) * 0.980f + lp * 0.020f);
             fdnLpState_[c] = lp;
             fdnHpState_[c] = hp;
-            const float damped = lp - hp * 0.35f;
+            const float damped = lp - hp * 0.48f;
             const float yc = damped * static_cast<float>(fdnGain_[c]);
             y[c] = yc;
             sum += yc;
         }
-        const float householder = sum * ((activeCh == 32) ? 0.0625f : 0.25f);
+        const float householder = sum * ((activeCh == 16) ? 0.125f : 0.25f);
 
         float lateL = 0.0f, lateR = 0.0f;
-        const float injScale = (activeCh == 32) ? 0.118f : 0.23f;
+        const float injScale = (activeCh == 16) ? 0.165f : 0.23f;
         for (int c = 0; c < activeCh; ++c) {
             const float inj = (c & 1) ? diffInR : diffInL;
             const float sign = (c & 2) ? -1.0f : 1.0f;
@@ -1390,37 +1499,39 @@ private:
             if (c & 1) lateR += y[c];
             else       lateL += y[c];
         }
-        const float outNorm = (activeCh == 32) ? 0.175f : 0.35f;
+        const float outNorm = (activeCh == 16) ? 0.245f : 0.35f;
         lateL *= outNorm;
         lateR *= outNorm;
 
-        // Ultra mode: real 3D low-frequency room mode resonator bank (standing waves, active-only)
+        // Ultra mode: decorrelated 3D low-frequency room mode resonator bank (no mono boxiness)
         if (params_.qualityMode == 1) {
             const float mIn = 0.5f * (inL + ((params_.sourceMode == 1) ? inR : inL));
-            float modeSum = 0.0f;
+            float modeSumL = 0.0f, modeSumR = 0.0f;
             for (int m = 0; m < kMaxRoomModes; ++m) {
                 const float g = modeGain_[m];
                 if (g == 0.0f) continue;
                 const float out = flushDenormal(modeB0_[m] * (mIn - modeX2_[m]) - modeA1_[m] * modeY1_[m] - modeA2_[m] * modeY2_[m]);
                 modeX2_[m] = modeX1_[m]; modeX1_[m] = mIn;
                 modeY2_[m] = modeY1_[m]; modeY1_[m] = out;
-                modeSum += out * g;
+                const float mg = out * g;
+                modeSumL += mg;
+                modeSumR += (m & 1) ? (-0.65f * mg) : (0.65f * mg);
             }
-            lateL += modeSum;
-            lateR += modeSum;
+            lateL += modeSumL;
+            lateR += modeSumR;
         }
 
-        // Warm silky air roll-off on combined wet signal
-        const float rawWetL = erSumL * 0.44f + lateL * 0.88f;
-        const float rawWetR = erSumR * 0.44f + lateR * 0.88f;
+        // Pull back direct ER weight slightly so early reflections support rather than crowd the dry voice
+        const float rawWetL = erSumL * 0.30f + lateL * 0.92f;
+        const float rawWetR = erSumR * 0.30f + lateR * 0.92f;
         wetToneL_ = flushDenormal(wetToneL_ * wetToneCoeff_ + rawWetL * (1.0f - wetToneCoeff_));
         wetToneR_ = flushDenormal(wetToneR_ * wetToneCoeff_ + rawWetR * (1.0f - wetToneCoeff_));
 
-        // Scheme A: reference-distance (~3.0m) makeup gain keeps perceived loudness level
-        // while preserving true physical distance D/R variation (followed by softClip()).
-        constexpr float kMakeupGain = 2.60f;
-        outL = (dSigL * params_.dry + wetToneL_ * params_.wet) * kMakeupGain;
-        outR = (dSigR * params_.dry + wetToneR_ * params_.wet) * kMakeupGain;
+        // Distance-adaptive microphone preamp compensation (smoothed to prevent zipper noise)
+        // Keeps close mics clean/unclipped while naturally lifting distant pickup sensitivity
+        micPreampSmooth_ += (micPreampTarget_ - micPreampSmooth_) * 0.002f;
+        outL = (dSigL * params_.dry + wetToneL_ * params_.wet) * micPreampSmooth_;
+        outR = (dSigR * params_.dry + wetToneR_ * params_.wet) * micPreampSmooth_;
     }
 
     mutable std::mutex mutex_;
@@ -1456,6 +1567,19 @@ private:
     double lfoInc_[kFdnChannels]{};
     float  modDepthSamples_ = 36.0f;
     float  wetToneCoeff_ = 0.40f;
+    float  erNorm_ = 1.0f;
+    float  micPreampTarget_ = 1.35f;
+    float  micPreampSmooth_ = 1.35f;
+    float  directDelayTargetL_ = 1.0f, directDelayTargetR_ = 1.0f;
+    float  directDelaySmoothL_ = 1.0f, directDelaySmoothR_ = 1.0f;
+    bool   delayInitDone_ = false;
+    float  fdnLenTarget_[kFdnChannels]{};
+    bool   fdnLenInitDone_ = false;
+    float  erEnv_ = 1.0f;
+    std::vector<float> preDelayL_;
+    std::vector<float> preDelayR_;
+    int    preDelayWriteIdx_ = 0;
+    int    latePreDelaySamples_ = 384;
     float  wetToneL_ = 0.0f;
     float  wetToneR_ = 0.0f;
     float  modeB0_[kMaxRoomModes]{};

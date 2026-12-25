@@ -447,7 +447,7 @@ private:
         { u8"\u8336\u51E0",     1, 3, false, true,  false, false, 0.60f, 0.35f, 0.35f, 0.95f, 0.25f, 0.55f, 0x0026 },
         { u8"\u67DC\u5B50",     1, 3, false, false, false, true,  0.75f, 0.28f, 0.40f, 1.40f, 0.20f, 0.38f, 0x01EE },
         { u8"\u540A\u706F",     0, 4, true,  false, false, false, 0.38f, 0.38f, 0.15f, 0.80f, 0.15f, 0.80f, 0x01FF },
-        { u8"\u67F1\u5B50",     0, 0, false, false, false, false, 0.32f, 0.32f, 0.18f, 0.85f, 0.18f, 0.85f, 0x01E8 },
+        { u8"\u67F1\u5B50",     0, 0, false, false, false, false, 0.45f, 0.45f, 0.18f, 2.00f, 0.18f, 2.00f, 0x01E8 },
         { u8"\u6C7D\u8F66",     1, 0, false, false, false, false, 0.92f, 2.30f, 0.85f, 1.05f, 2.00f, 2.65f, 0x00C0 }
     };
 
@@ -521,6 +521,11 @@ private:
         const float roomArea = juce::jmax(1.0f, params_.width * params_.depth);
         float rx = juce::jlimit(def.minRx, def.maxRx, def.defRx);
         float rz = juce::jlimit(def.minRz, def.maxRz, def.defRz);
+        if (catIdx == 10) {
+            const float roomSpan = juce::jmax(params_.width, params_.depth);
+            const float pr = juce::jlimit(def.minRx, def.maxRx, juce::jmax(def.defRx, roomSpan * 0.032f));
+            rx = rz = pr;
+        }
         const float itemArea = (def.shape == 0) ? (3.14159f * rx * rx) : (4.0f * rx * rz);
         if (!def.isCeil && itemArea > roomArea * 0.30f) {
             const float s = std::sqrt((roomArea * 0.28f) / juce::jmax(0.01f, itemArea));
@@ -1310,7 +1315,16 @@ private:
                 const int oi = owner_.selectedObs_;
                 const float ocx = roomRect_.getX() + p.obsX[oi] * scale_;
                 const float ocz = roomRect_.getY() + p.obsZ[oi] * scale_;
-                p.obsAngle[oi] = std::atan2(e.position.y - ocz, e.position.x - ocx);
+                if (p.obsShape[oi] == 0) {
+                    const int ci = owner_.obsCat_[oi];
+                    const float minR = (ci >= 0 && ci < kCatalogCount) ? kItemCatalog[ci].minRx : 0.15f;
+                    const float maxR = (ci >= 0 && ci < kCatalogCount) ? kItemCatalog[ci].maxRx : 2.00f;
+                    const float rM = juce::jlimit(minR, maxR, (std::hypot(e.position.x - ocx, e.position.y - ocz) - 18.0f) / juce::jmax(1.0f, scale_));
+                    p.obsRx[oi] = rM;
+                    p.obsRz[oi] = rM;
+                } else {
+                    p.obsAngle[oi] = std::atan2(e.position.y - ocz, e.position.x - ocx);
+                }
                 owner_.syncState();
             }
             else if (dragMode_ == 9 && dragEdge_ >= 0 && !edgeOrigPts_.empty())
@@ -1423,6 +1437,10 @@ private:
 
         void rebuildClutterIfNeeded()
         {
+            // Fixed pseudo-random clutter dots removed; only user-added customObs bounce particles.
+            clutterItems_.clear();
+            lastClutterCount_ = 0;
+            return;
             const auto& p = owner_.params_;
             const int targetCount = (p.clutter > 0.04f) ? juce::jlimit(1, 24, static_cast<int>(p.clutter * 24.0f + 0.5f)) : 0;
             if (targetCount == lastClutterCount_ && std::fabs(p.width - lastClutterW_) < 0.05f && std::fabs(p.depth - lastClutterD_) < 0.05f)
@@ -1919,8 +1937,83 @@ private:
             g.setColour(juce::Colour(0xff38bdf8));
             g.strokePath(path, juce::PathStrokeType(1.5f));
 
-            const float sy = baseY - juce::jlimit(0.1f, 0.85f, p.srcY / p.height) * (baseY - wallTopY);
-            const float my = baseY - juce::jlimit(0.1f, 0.85f, p.micY / p.height) * (baseY - wallTopY);
+            const float ih = baseY - wallTopY;
+            auto ceilAtZ = [&](float zm) -> float {
+                const float u = juce::jlimit(0.0f, 1.0f, zm / juce::jmax(0.5f, p.depth));
+                if (p.ceilShape == 1) return p.height * (0.80f + 0.35f * (1.0f - std::fabs(u - 0.5f) * 2.0f));
+                if (p.ceilShape == 2) return p.height * (1.15f - 0.35f * u);
+                if (p.ceilShape == 3) return p.height * (0.82f + 0.32f * std::sin(u * 3.14159265f));
+                return p.height;
+            };
+            auto toZx = [&](float zm) { return ix + juce::jlimit(0.0f, 1.0f, zm / juce::jmax(0.5f, p.depth)) * iw; };
+            auto toZy = [&](float ym) { return baseY - juce::jlimit(0.0f, 1.25f, ym / juce::jmax(0.5f, p.height)) * ih; };
+
+            // Draw all user-added obstacles projected onto Z-Y cross section
+            for (int oi = 0; oi < p.obsCount; ++oi) {
+                const bool isCeil = (p.obsMat[oi] & 0x80u) != 0;
+                const float ox0 = toZx(p.obsZ[oi] - p.obsRz[oi]);
+                const float ox1 = toZx(p.obsZ[oi] + p.obsRz[oi]);
+                const float ow = juce::jmax(3.0f, ox1 - ox0);
+                const float ch = ceilAtZ(p.obsZ[oi]);
+                const float oyTop = isCeil ? toZy(ch) : (p.obsShape[oi] == 0 ? toZy(ch) : toZy(juce::jmin(ch * 0.65f, 2.2f)));
+                const float oyBot = isCeil ? toZy(juce::jmax(0.5f, ch - 0.9f)) : baseY;
+                const juce::Colour mc = matColour(p.obsMat[oi] & 0x0F);
+                g.setColour(isCeil ? mc.withAlpha(0.35f) : mc.withAlpha(0.55f));
+                g.fillRect(ox0, oyTop, ow, juce::jmax(2.0f, oyBot - oyTop));
+                g.setColour(mc.withAlpha(0.90f));
+                g.drawRect(ox0, oyTop, ow, juce::jmax(2.0f, oyBot - oyTop), 0.9f);
+            }
+
+            // 1:1 vertical Y-Z particle reflection paths (floor + ceiling + walls + customObs)
+            constexpr int kNumZRays = 10;
+            constexpr float kGolden = 2.39996323f;
+            for (int r = 0; r < kNumZRays; ++r) {
+                const float yFrac = 1.0f - (2.0f * (static_cast<float>(r) + 0.5f) / static_cast<float>(kNumZRays));
+                const float radXZ = std::sqrt(juce::jmax(0.0f, 1.0f - yFrac * yFrac));
+                const float th = kGolden * static_cast<float>(r) + p.srcYaw;
+                float oz = p.srcZ, oy = juce::jlimit(0.15f, p.height - 0.15f, p.srcY);
+                float dz = std::sin(th) * radXZ, dy = yFrac;
+                const float norm = std::hypot(dz, dy);
+                if (norm < 1e-4f) continue;
+                dz /= norm; dy /= norm;
+                float alpha = 0.42f;
+                for (int b = 0; b < 4; ++b) {
+                    float bestT = 1e9f, nz = 0.0f, ny = 0.0f;
+                    if (dy < -1e-4f) { const float t = -oy / dy; if (t > 1e-3f && t < bestT) { bestT = t; nz = 0.0f; ny = 1.0f; } }
+                    if (dy >  1e-4f) {
+                        const float tc = (ceilAtZ(oz) - oy) / dy;
+                        if (tc > 1e-3f && tc < bestT) {
+                            const float tc2 = (ceilAtZ(oz + dz * tc) - oy) / dy;
+                            if (tc2 > 1e-3f && tc2 < bestT) { bestT = tc2; nz = 0.0f; ny = -1.0f; }
+                        }
+                    }
+                    if (dz < -1e-4f) { const float t = -oz / dz; if (t > 1e-3f && t < bestT) { bestT = t; nz = 1.0f; ny = 0.0f; } }
+                    if (dz >  1e-4f) { const float t = (p.depth - oz) / dz; if (t > 1e-3f && t < bestT) { bestT = t; nz = -1.0f; ny = 0.0f; } }
+                    for (int oi = 0; oi < p.obsCount; ++oi) {
+                        if ((p.obsMat[oi] & 0x80u) != 0) continue;
+                        const float zMin = p.obsZ[oi] - p.obsRz[oi], zMax = p.obsZ[oi] + p.obsRz[oi];
+                        const float yTop = (p.obsShape[oi] == 0) ? ceilAtZ(p.obsZ[oi]) : juce::jmin(ceilAtZ(p.obsZ[oi]) * 0.65f, 2.2f);
+                        if (dz > 1e-4f && oz < zMin) {
+                            const float t = (zMin - oz) / dz, hy = oy + dy * t;
+                            if (t > 1e-3f && t < bestT && hy >= 0.0f && hy <= yTop) { bestT = t; nz = -1.0f; ny = 0.0f; }
+                        } else if (dz < -1e-4f && oz > zMax) {
+                            const float t = (zMax - oz) / dz, hy = oy + dy * t;
+                            if (t > 1e-3f && t < bestT && hy >= 0.0f && hy <= yTop) { bestT = t; nz = 1.0f; ny = 0.0f; }
+                        }
+                    }
+                    if (bestT > 1e8f) break;
+                    const float hz = oz + dz * bestT, hy = oy + dy * bestT;
+                    g.setColour((b == 0 ? juce::Colour(0xfff59e0b) : juce::Colour(0xff38bdf8)).withAlpha(alpha));
+                    g.drawLine(toZx(oz), toZy(oy), toZx(hz), toZy(hy), b == 0 ? 1.0f : 0.75f);
+                    const float nd = dz * nz + dy * ny;
+                    dz -= 2.0f * nd * nz; dy -= 2.0f * nd * ny;
+                    oz = hz + nz * 1e-3f; oy = hy + ny * 1e-3f;
+                    alpha *= 0.62f;
+                }
+            }
+
+            const float sy = baseY - juce::jlimit(0.1f, 0.85f, p.srcY / p.height) * ih;
+            const float my = baseY - juce::jlimit(0.1f, 0.85f, p.micY / p.height) * ih;
             g.setColour(juce::Colour(0xfff59e0b));
             g.fillEllipse(ix + juce::jlimit(0.08f, 0.92f, p.srcZ / p.depth) * iw - 3.0f, sy - 3.0f, 6.0f, 6.0f);
             g.setColour(juce::Colour(0xff10b981));

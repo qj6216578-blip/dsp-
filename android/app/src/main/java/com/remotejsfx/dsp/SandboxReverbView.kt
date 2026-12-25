@@ -72,7 +72,7 @@ class SandboxReverbView(
             ItemDef("茶几",   1, 3, false, true,  false, false, 0.60f, 0.35f, 0.35f, 0.95f, 0.25f, 0.55f, 0x0026),
             ItemDef("柜子",   1, 3, false, false, false, true,  0.75f, 0.28f, 0.40f, 1.40f, 0.20f, 0.38f, 0x01EE),
             ItemDef("吊灯",   0, 4, true,  false, false, false, 0.38f, 0.38f, 0.15f, 0.80f, 0.15f, 0.80f, 0x01FF),
-            ItemDef("柱子",   0, 0, false, false, false, false, 0.32f, 0.32f, 0.18f, 0.85f, 0.18f, 0.85f, 0x01E8),
+            ItemDef("柱子",   0, 0, false, false, false, false, 0.45f, 0.45f, 0.18f, 2.00f, 0.18f, 2.00f, 0x01E8),
             ItemDef("汽车",   1, 0, false, false, false, false, 0.92f, 2.30f, 0.85f, 1.05f, 2.00f, 2.65f, 0x00C0)
         )
         val CEIL_NAMES = arrayOf("平顶", "人字顶", "圆拱顶")
@@ -572,6 +572,11 @@ class SandboxReverbView(
         val roomArea = max(1f, roomW * roomD)
         var rx = def.defRx.coerceIn(def.minRx, def.maxRx)
         var rz = def.defRz.coerceIn(def.minRz, def.maxRz)
+        if (catIdx == 10) {
+            val roomSpan = max(roomW, roomD)
+            val pr = max(def.defRx, roomSpan * 0.032f).coerceIn(def.minRx, def.maxRx)
+            rx = pr; rz = pr
+        }
         val itemArea = if (def.shape == 0) (Math.PI.toFloat() * rx * rx) else (4f * rx * rz)
         if (!def.isCeil && itemArea > roomArea * 0.30f) {
             val s = kotlin.math.sqrt((roomArea * 0.28f) / max(0.01f, itemArea))
@@ -1324,6 +1329,10 @@ class SandboxReverbView(
         fun invalidateClutter() { lastClutterCount = -1 }
 
         private fun rebuildClutterIfNeeded() {
+            // Fixed pseudo-random clutter dots removed; only user-added customObs bounce particles.
+            clutterItems.clear()
+            lastClutterCount = 0
+            return
             val targetCount = if (clutter > 0.04f) (clutter * 24f + 0.5f).toInt().coerceIn(1, 24) else 0
             if (targetCount == lastClutterCount && kotlin.math.abs(roomW - lastClutterW) < 0.05f && kotlin.math.abs(roomD - lastClutterD) < 0.05f) return
             lastClutterCount = targetCount
@@ -1713,13 +1722,88 @@ class SandboxReverbView(
             profilePath.close()
             canvas.drawPath(profilePath, roomStroke)
 
+            val ih = baseY - wallTopY
+            fun toZx(zm: Float) = ix + (zm / max(0.5f, roomD)).coerceIn(0f, 1f) * iw
+            fun toZy(ym: Float) = baseY - (ym / max(0.5f, roomH)).coerceIn(0f, 1.25f) * ih
+            val obsFill = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+            val obsStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.2f }
+
+            // Draw all user-added obstacles projected onto Z-Y cross section
+            for (oi in 0 until obsCount) {
+                val isCeil = (obsMat[oi] and 0x80) != 0
+                val ox0 = toZx(obsZ[oi] - obsRz[oi])
+                val ox1 = toZx(obsZ[oi] + obsRz[oi])
+                val ow = max(4f, ox1 - ox0)
+                val ch = ceilHeightAt(obsZ[oi] / max(0.5f, roomD))
+                val oyTop = if (isCeil) toZy(ch) else if (obsShape[oi] == 0) toZy(ch) else toZy(min(ch * 0.65f, 2.2f))
+                val oyBot = if (isCeil) toZy(max(0.5f, ch - 0.9f)) else baseY
+                val mc = matColor(obsMat[oi] and 0x0F)
+                obsFill.color = Color.argb(if (isCeil) 95 else 140, Color.red(mc), Color.green(mc), Color.blue(mc))
+                obsStroke.color = mc
+                canvas.drawRect(ox0, oyTop, ox0 + ow, max(oyTop + 2f, oyBot), obsFill)
+                canvas.drawRect(ox0, oyTop, ox0 + ow, max(oyTop + 2f, oyBot), obsStroke)
+            }
+
+            // 1:1 vertical Y-Z particle reflection paths (floor + ceiling + walls + customObs)
+            val rayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+            val numZRays = 10
+            val golden = 2.39996323f
+            for (r in 0 until numZRays) {
+                val yFrac = 1f - (2f * (r + 0.5f) / numZRays.toFloat())
+                val radXZ = kotlin.math.sqrt(max(0f, 1f - yFrac * yFrac))
+                val th = golden * r + srcYaw
+                var oz = srcZ
+                var oy = srcY.coerceIn(0.15f, max(0.2f, roomH - 0.15f))
+                var dz = kotlin.math.sin(th) * radXZ
+                var dy = yFrac
+                val norm = kotlin.math.hypot(dz, dy)
+                if (norm < 1e-4f) continue
+                dz /= norm; dy /= norm
+                var alpha = 115
+                for (b in 0 until 4) {
+                    var bestT = 1e9f; var nz = 0f; var ny = 0f
+                    if (dy < -1e-4f) { val t = -oy / dy; if (t > 1e-3f && t < bestT) { bestT = t; nz = 0f; ny = 1f } }
+                    if (dy >  1e-4f) {
+                        val tc = (ceilHeightAt(oz / max(0.5f, roomD)) - oy) / dy
+                        if (tc > 1e-3f && tc < bestT) {
+                            val tc2 = (ceilHeightAt((oz + dz * tc) / max(0.5f, roomD)) - oy) / dy
+                            if (tc2 > 1e-3f && tc2 < bestT) { bestT = tc2; nz = 0f; ny = -1f }
+                        }
+                    }
+                    if (dz < -1e-4f) { val t = -oz / dz; if (t > 1e-3f && t < bestT) { bestT = t; nz = 1f; ny = 0f } }
+                    if (dz >  1e-4f) { val t = (roomD - oz) / dz; if (t > 1e-3f && t < bestT) { bestT = t; nz = -1f; ny = 0f } }
+                    for (oi in 0 until obsCount) {
+                        if ((obsMat[oi] and 0x80) != 0) continue
+                        val zMin = obsZ[oi] - obsRz[oi]; val zMax = obsZ[oi] + obsRz[oi]
+                        val ch = ceilHeightAt(obsZ[oi] / max(0.5f, roomD))
+                        val yTop = if (obsShape[oi] == 0) ch else min(ch * 0.65f, 2.2f)
+                        if (dz > 1e-4f && oz < zMin) {
+                            val t = (zMin - oz) / dz; val hy = oy + dy * t
+                            if (t > 1e-3f && t < bestT && hy in 0f..yTop) { bestT = t; nz = -1f; ny = 0f }
+                        } else if (dz < -1e-4f && oz > zMax) {
+                            val t = (zMax - oz) / dz; val hy = oy + dy * t
+                            if (t > 1e-3f && t < bestT && hy in 0f..yTop) { bestT = t; nz = 1f; ny = 0f }
+                        }
+                    }
+                    if (bestT > 1e8f) break
+                    val hz = oz + dz * bestT; val hy = oy + dy * bestT
+                    rayPaint.strokeWidth = if (b == 0) 1.6f else 1.2f
+                    rayPaint.color = if (b == 0) Color.argb(alpha, 245, 158, 11) else Color.argb(alpha, 56, 189, 248)
+                    canvas.drawLine(toZx(oz), toZy(oy), toZx(hz), toZy(hy), rayPaint)
+                    val nd = dz * nz + dy * ny
+                    dz -= 2f * nd * nz; dy -= 2f * nd * ny
+                    oz = hz + nz * 1e-3f; oy = hy + ny * 1e-3f
+                    alpha = (alpha * 0.62f).toInt().coerceAtLeast(18)
+                }
+            }
+
             // Source & mic elevation dots
             val szNorm = (srcZ / roomD).coerceIn(0.08f, 0.92f)
             val mzNorm = (micZ / roomD).coerceIn(0.08f, 0.92f)
             val syNorm = (srcY / roomH).coerceIn(0.1f, 0.85f)
             val myNorm = (micY / roomH).coerceIn(0.1f, 0.85f)
-            canvas.drawCircle(ix + szNorm * iw, baseY - syNorm * (baseY - wallTopY), 5f, srcPaint)
-            canvas.drawCircle(ix + mzNorm * iw, baseY - myNorm * (baseY - wallTopY), 5f, micPaint)
+            canvas.drawCircle(ix + szNorm * iw, baseY - syNorm * ih, 5f, srcPaint)
+            canvas.drawCircle(ix + mzNorm * iw, baseY - myNorm * ih, 5f, micPaint)
 
             tinyPaint.textAlign = Paint.Align.LEFT
             tinyPaint.textSize = 18f
@@ -2227,7 +2311,16 @@ class SandboxReverbView(
                     } else if (dragMode == 14 && selectedObs in 0 until obsCount) {
                         val oi = selectedObs
                         val ocx = wx(obsX[oi]); val ocz = wz(obsZ[oi])
-                        obsAngle[oi] = kotlin.math.atan2(ty - ocz, tx - ocx)
+                        if (obsShape[oi] == 0) {
+                            val ci = obsCat[oi]
+                            val minR = if (ci in ITEM_CATALOG.indices) ITEM_CATALOG[ci].minRx else 0.15f
+                            val maxR = if (ci in ITEM_CATALOG.indices) ITEM_CATALOG[ci].maxRx else 2.00f
+                            val rM = ((kotlin.math.hypot(tx - ocx, ty - ocz) - 18f) / max(1f, scale)).coerceIn(minR, maxR)
+                            obsRx[oi] = rM
+                            obsRz[oi] = rM
+                        } else {
+                            obsAngle[oi] = kotlin.math.atan2(ty - ocz, tx - ocx)
+                        }
                         pushObstacles()
                     } else if (dragMode == 12) {
                         roomH = (zRoofStartH + (zRoofStartY - ty) / zRoofStartScaleY).coerceIn(2.0f, 18.0f)
