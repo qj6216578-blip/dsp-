@@ -1182,7 +1182,7 @@ private:
             0.179f, 0.191f, 0.203f, 0.217f, 0.229f, 0.241f, 0.257f, 0.271f
         };
         const float baseTankMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 2.35f, 33.0f, 82.0f);
-        const float modDepthMs = std::clamp(0.16f + baseTankMs * 0.0026f, 0.18f, 0.36f);
+        const float modDepthMs = 0.0f; // Pure physical static tank (zero LFO wave/phase-interference swell)
         modDepthSamples_ = modDepthMs * 0.001f * sampleRate_;
         // Adaptive pre-delay before FDN creates a natural depth gap between ER and late tail
         const float latePreDelayMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 0.45f, 8.0f, 34.0f);
