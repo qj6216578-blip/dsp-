@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -156,6 +157,7 @@ public:
 
     void setParams(const Params& p) {
         std::lock_guard<std::mutex> lk(mutex_);
+        if (paramsNearEqualLocked(params_, p)) return;
         params_ = p;
         clampParamsLocked();
         rebuildAcousticsLocked();
@@ -251,6 +253,12 @@ public:
             default: exciterLen_ = static_cast<int>(sampleRate_ * 0.140f); break; // Drum hit
         }
         exciterActive_ = true;
+    }
+
+    void getGpuTelemetry(bool& usedGpu, int& rayCount, float& gpuMs) const noexcept {
+        usedGpu = lastUsedGpu_.load(std::memory_order_relaxed);
+        rayCount = lastRayCount_.load(std::memory_order_relaxed);
+        gpuMs = lastGpuMs_.load(std::memory_order_relaxed);
     }
 
     Metrics getMetrics() const {
@@ -744,7 +752,12 @@ private:
         const float roomSpan = std::max({W, D, params_.height});
 
 #if defined(__ANDROID__)
-        {
+        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        const int64_t prevGpuMs = lastGpuDispatchMs_.load(std::memory_order_relaxed);
+        const bool allowGpuNow = (nowMs - prevGpuMs >= 110);
+        if (allowGpuNow) {
+            lastGpuDispatchMs_.store(nowMs, std::memory_order_relaxed);
             SandboxGpuRayTracer::GpuParams gp{};
             gp.width = W; gp.depth = D; gp.height = params_.height; gp.sampleRate = sampleRate_;
             gp.srcX = sx; gp.srcY = std::clamp(sy, 0.15f, params_.height - 0.15f); gp.srcZ = sz; gp.srcYaw = params_.srcYaw;
@@ -827,6 +840,9 @@ private:
         const float maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 3.8f : 2.6f), 6.0f, 110.0f);
         const int numRays = (params_.qualityMode == 1) ? 64 : 28;
         const int maxBounces = (params_.qualityMode == 1) ? 5 : 3;
+        lastUsedGpu_.store(false, std::memory_order_relaxed);
+        lastRayCount_.store(numRays, std::memory_order_relaxed);
+        lastGpuMs_.store(0.0f, std::memory_order_relaxed);
         constexpr float kGoldenAngle = 2.39996323f;
 
         for (int r = 0; r < numRays; ++r) {
@@ -1111,6 +1127,32 @@ private:
         const float ceilShapeFactor = (params_.ceilShape == 0) ? 1.0f : (params_.ceilShape == 3 ? 1.06f : 0.92f);
         pushErTapLocked(sx, -sy, sz, floorReflLow, floorReflHigh, scatterAtt, 0.82f, fromRight);
         pushErTapLocked(sx, 2.0f * H - sy, sz, ceilReflLow * ceilShapeFactor, ceilReflHigh * ceilShapeFactor, scatterAtt, 0.82f, fromRight);
+    }
+
+    static bool paramsNearEqualLocked(const Params& a, const Params& b) noexcept {
+        auto ne = [](float x, float y) { return std::fabs(x - y) > 1.0e-4f; };
+        if (ne(a.width, b.width) || ne(a.depth, b.depth) || ne(a.height, b.height)) return false;
+        if (ne(a.srcX, b.srcX) || ne(a.srcZ, b.srcZ) || ne(a.srcY, b.srcY) || ne(a.srcWidth, b.srcWidth)) return false;
+        if (ne(a.micX, b.micX) || ne(a.micZ, b.micZ) || ne(a.micY, b.micY)) return false;
+        if (ne(a.micYaw, b.micYaw) || ne(a.srcYaw, b.srcYaw)) return false;
+        if (ne(a.clutter, b.clutter) || ne(a.wet, b.wet) || ne(a.dry, b.dry)) return false;
+        if (a.sourceMode != b.sourceMode || a.micMode != b.micMode || a.qualityMode != b.qualityMode) return false;
+        if (a.wallMat != b.wallMat || a.floorMat != b.floorMat || a.ceilMat != b.ceilMat || a.ceilShape != b.ceilShape) return false;
+        if (a.polyCount != b.polyCount || a.openingCount != b.openingCount || a.customObsCount != b.customObsCount) return false;
+        for (int i = 0; i < a.polyCount && i < kMaxPolyVerts; ++i) {
+            if (ne(a.polyX[i], b.polyX[i]) || ne(a.polyZ[i], b.polyZ[i]) || a.wallMats[i] != b.wallMats[i]) return false;
+        }
+        for (int i = 0; i < a.openingCount && i < kMaxOpenings; ++i) {
+            const auto& oa = a.openings[i]; const auto& ob = b.openings[i];
+            if (oa.wallIdx != ob.wallIdx || oa.type != ob.type || oa.curtain != ob.curtain ||
+                ne(oa.t0, ob.t0) || ne(oa.t1, ob.t1) || ne(oa.openRatio, ob.openRatio)) return false;
+        }
+        for (int i = 0; i < a.customObsCount && i < kMaxObstacles; ++i) {
+            const auto& oa = a.customObs[i]; const auto& ob = b.customObs[i];
+            if (oa.shape != ob.shape || oa.mat != ob.mat || oa.isCeil != ob.isCeil ||
+                ne(oa.x, ob.x) || ne(oa.z, ob.z) || ne(oa.rx, ob.rx) || ne(oa.rz, ob.rz) || ne(oa.angle, ob.angle)) return false;
+        }
+        return true;
     }
 
     void rebuildAcousticsLocked() {
@@ -1666,6 +1708,7 @@ private:
     std::atomic<bool>  lastUsedGpu_{ false };
     std::atomic<int>   lastRayCount_{ 0 };
     std::atomic<float> lastGpuMs_{ 0.0f };
+    std::atomic<int64_t> lastGpuDispatchMs_{ 0 };
 #if defined(__ANDROID__)
     SandboxGpuRayTracer gpuTracer_;
 #endif

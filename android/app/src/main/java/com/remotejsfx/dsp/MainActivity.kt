@@ -67,6 +67,7 @@ class MainActivity : AppCompatActivity() {
     external fun sandboxTriggerTest(exciterType: Int)
     external fun sandboxPullAudio(dst: FloatArray): Int
     external fun sandboxGetMetrics(): FloatArray?
+    external fun sandboxGetGpuStatus(): FloatArray?
     external fun sandboxTakeAudioLevels(): FloatArray?
     external fun sandboxPollRemoteParams(lastSeq: Long): FloatArray?
     external fun updateSystemTelemetry(
@@ -255,16 +256,30 @@ class MainActivity : AppCompatActivity() {
                     linkTag, totalDspPct, latencyMs, instances
                 )
 
+                val gpuArr = try { sandboxGetGpuStatus() } catch (_: Throwable) { null }
+                val gpuTag = if (gpuArr != null && gpuArr.size >= 3) {
+                    val used = gpuArr[0] > 0.5f
+                    val rays = gpuArr[1].toInt()
+                    val gMs = gpuArr[2]
+                    when {
+                        used -> String.format(Locale.US, "GPU 已启用 (%d射线 %.1fms)", rays, gMs)
+                        rays > 0 -> String.format(Locale.US, "CPU 回退 (%d射线)", rays)
+                        else -> "GPU 待命"
+                    }
+                } else {
+                    "GPU 未知"
+                }
+
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v6.4 | %s  |  总 DSP %.1f%%  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v6.4 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
                         connected -> "多路复用已连接"
                         else -> "等待电脑连接 (19876)"
                     },
-                    totalDspPct, bigCores, littleCores, headroom, currentThermal,
+                    totalDspPct, gpuTag, bigCores, littleCores, headroom, currentThermal,
                     if (sustainedActive) "开" else "待机", packets
                 )
             }

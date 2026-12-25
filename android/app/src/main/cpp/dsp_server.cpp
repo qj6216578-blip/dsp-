@@ -1383,6 +1383,27 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxGetMetrics(JNIEnv* env, jobject) {
 }
 
 extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_remotejsfx_dsp_MainActivity_sandboxGetGpuStatus(JNIEnv* env, jobject) {
+    bool usedGpu = false;
+    int rayCount = 0;
+    float gpuMs = 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(gSandboxMapMutex);
+        const uint32_t lastId = gLastSandboxInstanceId.load(std::memory_order_relaxed);
+        auto it = (lastId != 0) ? gSandboxInstances.find(lastId) : gSandboxInstances.end();
+        if (it != gSandboxInstances.end() && it->second) {
+            it->second->getGpuTelemetry(usedGpu, rayCount, gpuMs);
+        } else {
+            getOrCreateSandboxLocked(0).getGpuTelemetry(usedGpu, rayCount, gpuMs);
+        }
+    }
+    float out[3] = { usedGpu ? 1.0f : 0.0f, static_cast<float>(rayCount), gpuMs };
+    jfloatArray arr = env->NewFloatArray(3);
+    env->SetFloatArrayRegion(arr, 0, 3, out);
+    return arr;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
 Java_com_remotejsfx_dsp_MainActivity_sandboxPollRemoteParams(JNIEnv* env, jobject, jlong lastSeq) {
     const int64_t curSeq = gRemoteSandboxSeq.load(std::memory_order_acquire);
     if (curSeq <= lastSeq) return nullptr;
