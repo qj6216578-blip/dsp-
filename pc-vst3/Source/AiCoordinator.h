@@ -596,9 +596,9 @@ private:
         int64_t      lastIdleRttDecayMs      = 0;
         float        baselineRttMs           = 0.0f; // BBR RTprop
         float        ewmaBandwidthMBs        = 0.0f;
-        float        maxGoodBW               = 22.0f; // BBR verified healthy BtlBw
+        float        maxGoodBW               = 26.0f; // BBR verified healthy BtlBw
         float        safeLoadCeiling         = 90.0f;
-        float        safeBandwidthMBs        = 22.0f;
+        float        safeBandwidthMBs        = 26.0f;
         float        safeThermalCeiling      = 0.88f;
         float        peakLoadBeforeTrip      = 0.0f;
         float        peakBwBeforeTrip        = 0.0f;
@@ -631,7 +631,7 @@ private:
         int64_t      lastSkipLogMs           = 0;
     };
 
-    static float defaultBaseBw(bool isAoa) { return isAoa ? 22.0f : 18.0f; }
+    static float defaultBaseBw(bool isAoa) { return isAoa ? 26.0f : 18.0f; }
     static float softBwFloor(bool isAoa)   { return isAoa ? 19.0f : 12.0f; }
     static float maxBwCap(bool isAoa)      { return isAoa ? 80.0f : 40.0f; }
     static float effectiveBaseRtt(const PhoneEntry& dev)

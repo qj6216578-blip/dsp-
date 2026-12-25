@@ -20,7 +20,7 @@ public:
     static constexpr double kPi = 3.14159265358979323846;
     static constexpr float  kSpeedOfSound = 343.0f;
     static constexpr int    kMaxMaterials = 7;
-    static constexpr int    kFdnChannels = 16; // ECO uses 8 active, Ultra uses all 16
+    static constexpr int    kFdnChannels = 32; // ECO uses 8 active, Ultra uses all 32
     static constexpr int    kDiffStages = 6;
     static constexpr int    kMaxPolyVerts = 16;
     static constexpr int    kMaxOpenings = 8;
@@ -697,191 +697,223 @@ private:
         return false;
     }
 
-    // Unified 2D ray-traced ER bounces matching EXACT UI walls, per-wall materials, openings, and multi-shape obstacles
+    float ceilingHeightAtLocked(float x, float z) const {
+        const float H = std::max(1.5f, params_.height);
+        const float W = std::max(1.0f, params_.width);
+        const float D = std::max(1.0f, params_.depth);
+        const float nx = std::clamp(x / W, 0.0f, 1.0f);
+        const float nz = std::clamp(z / D, 0.0f, 1.0f);
+        switch (params_.ceilShape) {
+            case 1: return H * (0.85f + 0.35f * (1.0f - std::fabs(nx * 2.0f - 1.0f))); // Gable
+            case 2: return H * (0.80f + 0.40f * nz);                                   // Slope
+            case 3: {                                                                  // Vault
+                const float u = nx * 2.0f - 1.0f;
+                return H * (0.78f + 0.44f * std::sqrt(std::max(0.0f, 1.0f - u * u)));
+            }
+            default: return H;                                                         // Flat
+        }
+    }
+
+    // True 3D Fibonacci-sphere ray-traced ER bounces (walls + floor + ceiling shape + obstacles + air absorption)
     void addUnifiedRayReflectionsLocked(float sx, float sy, float sz, bool fromRight,
-                                        float wallReflLow, float wallReflHigh) {
+                                        float wallReflLow, float wallReflHigh,
+                                        float floorReflLow, float floorReflHigh,
+                                        float ceilReflLow, float ceilReflHigh) {
         const int nPoly = std::clamp(params_.polyCount, 3, kMaxPolyVerts);
         const float W = params_.width, D = params_.depth;
-        const float roomSpan = std::max(W, D);
-        const float maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 3.1f : 2.35f), 6.0f, 90.0f);
-        const int numRays = (params_.qualityMode == 1) ? 20 : 12;
-        const int maxBounces = (params_.qualityMode == 1) ? 4 : 3;
-        const float baseAim = std::atan2(std::cos(params_.srcYaw), std::sin(params_.srcYaw));
-        const float spread = static_cast<float>(56.0 * kPi / 180.0);
-        const float dy = sy - params_.micY;
+        const float roomSpan = std::max({W, D, params_.height});
+        const float maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 3.8f : 2.6f), 6.0f, 110.0f);
+        const int numRays = (params_.qualityMode == 1) ? 64 : 28;
+        const int maxBounces = (params_.qualityMode == 1) ? 5 : 3;
+        constexpr float kGoldenAngle = 2.39996323f;
 
         for (int r = 0; r < numRays; ++r) {
-            const float frac = (static_cast<float>(r) / static_cast<float>(numRays - 1)) - 0.5f;
-            const float angle = (r % 3 == 0)
-                ? baseAim + frac * static_cast<float>(2.0 * kPi)
-                : baseAim + frac * spread * 2.0f;
-            float ox = sx, oz = sz;
-            float dx = std::cos(angle), dz = std::sin(angle);
+            // Fibonacci sphere unit direction (dx, dy, dz)
+            const float yFrac = 1.0f - (2.0f * (static_cast<float>(r) + 0.5f) / static_cast<float>(numRays));
+            const float radXZ = std::sqrt(std::max(0.0f, 1.0f - yFrac * yFrac));
+            const float theta = kGoldenAngle * static_cast<float>(r) + params_.srcYaw;
+            float ox = sx, oy = std::clamp(sy, 0.15f, params_.height - 0.15f), oz = sz;
+            float dx = std::cos(theta) * radXZ;
+            float dy = yFrac;
+            float dz = std::sin(theta) * radXZ;
             float distSoFar = 0.0f;
             float att = 1.0f;
 
             for (int bounce = 0; bounce < maxBounces && distSoFar < maxDist; ++bounce) {
                 float bestT = 1e9f, bestU = 0.0f;
-                float hitNx = 0.0f, hitNz = 0.0f;
-                int hitKind = 0; // 0=wall, 1=clutter, 2=customObs
+                float hitNx = 0.0f, hitNy = 0.0f, hitNz = 0.0f;
+                int hitKind = 0; // 0=wall, 1=clutter, 2=customObs, 3=floor, 4=ceiling
                 int hitWallIdx = -1;
                 int hitObsIdx = -1;
 
-                // Walls
-                for (int i = 0; i < nPoly; ++i) {
-                    const int j = (i + 1) % nPoly;
-                    float t, u, nx, nz;
-                    if (raySegHit2D(ox, oz, dx, dz,
-                                    params_.polyX[i] * W, params_.polyZ[i] * D,
-                                    params_.polyX[j] * W, params_.polyZ[j] * D, t, u, nx, nz)) {
-                        if (t < bestT) { bestT = t; bestU = u; hitNx = nx; hitNz = nz; hitKind = 0; hitWallIdx = i; }
+                // Floor (y = 0)
+                if (dy < -1e-4f) {
+                    const float tf = -oy / dy;
+                    if (tf > 1e-3f && tf < bestT) {
+                        bestT = tf; hitNx = 0.0f; hitNy = 1.0f; hitNz = 0.0f; hitKind = 3;
+                    }
+                }
+                // Ceiling (y = ceilHeightAt(x, z))
+                if (dy > 1e-4f) {
+                    const float estCeilY = ceilingHeightAtLocked(ox, oz);
+                    const float tc = (estCeilY - oy) / dy;
+                    if (tc > 1e-3f && tc < bestT) {
+                        const float ch = ceilingHeightAtLocked(ox + dx * tc, oz + dz * tc);
+                        const float tc2 = (ch - oy) / dy;
+                        if (tc2 > 1e-3f && tc2 < bestT) {
+                            bestT = tc2; hitNx = 0.0f; hitNy = -1.0f; hitNz = 0.0f; hitKind = 4;
+                        }
                     }
                 }
 
-                // Custom multi-shape obstacles (circle / rect / triangle)
-                if (params_.customObsCount > 0) {
-                    for (int oi = 0; oi < params_.customObsCount; ++oi) {
-                        const auto& ob = params_.customObs[oi];
-                        if (ob.isCeil) continue; // Ceiling lamps affect vertical path, not horizontal rays
-                        if (ob.shape == 0) {
-                            const float rad = std::max(0.12f, 0.5f * (ob.rx + ob.rz));
-                            const float lx = ox - ob.x, lz = oz - ob.z;
-                            const float b = lx * dx + lz * dz;
-                            const float c = lx * lx + lz * lz - rad * rad;
-                            const float disc = b * b - c;
-                            if (disc > 0.0f) {
-                                const float t = -b - std::sqrt(disc);
-                                if (t > 1e-3f && t < bestT) {
-                                    bestT = t;
-                                    const float hx = ox + dx * t, hz = oz + dz * t;
-                                    const float inv = 1.0f / std::max(1e-4f, std::hypot(hx - ob.x, hz - ob.z));
-                                    hitNx = (hx - ob.x) * inv; hitNz = (hz - ob.z) * inv;
-                                    hitKind = 2; hitObsIdx = oi;
-                                }
-                            }
-                        } else {
-                            const float ca = std::cos(ob.angle), sa = std::sin(ob.angle);
-                            auto xf = [&](float lx, float lz, float& wx, float& wz) {
-                                wx = ob.x + lx * ca - lz * sa;
-                                wz = ob.z + lx * sa + lz * ca;
-                            };
-                            float vx[4], vz[4];
-                            const int nV = (ob.shape == 1) ? 4 : 3;
-                            if (ob.shape == 1) {
-                                xf(-ob.rx, -ob.rz, vx[0], vz[0]);
-                                xf( ob.rx, -ob.rz, vx[1], vz[1]);
-                                xf( ob.rx,  ob.rz, vx[2], vz[2]);
-                                xf(-ob.rx,  ob.rz, vx[3], vz[3]);
-                            } else {
-                                xf(0.0f, -ob.rz, vx[0], vz[0]);
-                                xf( ob.rx,  ob.rz, vx[1], vz[1]);
-                                xf(-ob.rx,  ob.rz, vx[2], vz[2]);
-                            }
-                            for (int e = 0; e < nV; ++e) {
-                                const int e2 = (e + 1) % nV;
-                                float t, u, nx, nz;
-                                if (raySegHit2D(ox, oz, dx, dz, vx[e], vz[e], vx[e2], vz[e2], t, u, nx, nz)) {
-                                    if (t < bestT) { bestT = t; bestU = u; hitNx = nx; hitNz = nz; hitKind = 2; hitObsIdx = oi; }
-                                }
+                // 3D walls extruded vertically along polygon edges
+                const float horizLen = std::hypot(dx, dz);
+                if (horizLen > 1e-4f) {
+                    const float invH = 1.0f / horizLen;
+                    const float hdx = dx * invH, hdz = dz * invH;
+                    for (int i = 0; i < nPoly; ++i) {
+                        const int j = (i + 1) % nPoly;
+                        float t2d, u, nx, nz;
+                        if (raySegHit2D(ox, oz, hdx, hdz,
+                                        params_.polyX[i] * W, params_.polyZ[i] * D,
+                                        params_.polyX[j] * W, params_.polyZ[j] * D, t2d, u, nx, nz)) {
+                            const float t3d = t2d * invH;
+                            if (t3d < bestT) {
+                                bestT = t3d; bestU = u;
+                                hitNx = nx; hitNy = 0.0f; hitNz = nz;
+                                hitKind = 0; hitWallIdx = i;
                             }
                         }
                     }
-                } else {
-                    for (const auto& ob : clutterObjs_) {
-                        const float cx = ob.x * W, cz = ob.z * D, rad = ob.rM;
-                        const float lx = ox - cx, lz = oz - cz;
-                        const float b = lx * dx + lz * dz;
-                        const float c = lx * lx + lz * lz - rad * rad;
-                        const float disc = b * b - c;
-                        if (disc <= 0.0f) continue;
-                        const float t = -b - std::sqrt(disc);
-                        if (t > 1e-3f && t < bestT) {
-                            bestT = t;
-                            const float hx = ox + dx * t, hz = oz + dz * t;
-                            const float inv = 1.0f / std::max(1e-4f, std::hypot(hx - cx, hz - cz));
-                            hitNx = (hx - cx) * inv; hitNz = (hz - cz) * inv;
-                            hitKind = 1;
+
+                    // Custom multi-shape obstacles (vertical prism/cylinder approximation)
+                    if (params_.customObsCount > 0) {
+                        for (int oi = 0; oi < params_.customObsCount; ++oi) {
+                            const auto& ob = params_.customObs[oi];
+                            if (ob.isCeil) continue;
+                            float t2d = 1e9f, nx = 0.0f, nz = 0.0f;
+                            bool hit = false;
+                            if (ob.shape == 0) {
+                                const float rad = std::max(0.12f, 0.5f * (ob.rx + ob.rz));
+                                const float lx = ox - ob.x, lz = oz - ob.z;
+                                const float b = lx * hdx + lz * hdz;
+                                const float c = lx * lx + lz * lz - rad * rad;
+                                const float disc = b * b - c;
+                                if (disc >= 0.0f) {
+                                    const float tt = -b - std::sqrt(disc);
+                                    if (tt > 1e-3f) { t2d = tt; nx = (lx + hdx * tt) / rad; nz = (lz + hdz * tt) / rad; hit = true; }
+                                }
+                            } else {
+                                const float ca = std::cos(ob.angle), sa = std::sin(ob.angle);
+                                const float lx = (ox - ob.x) * ca + (oz - ob.z) * sa;
+                                const float lz = -(ox - ob.x) * sa + (oz - ob.z) * ca;
+                                const float ldx = hdx * ca + hdz * sa;
+                                const float ldz = -hdx * sa + hdz * ca;
+                                const float rx = std::max(0.08f, ob.rx), rz = std::max(0.08f, ob.rz);
+                                float tMin = -1e9f, tMax = 1e9f, lnx = 0.0f, lnz = 0.0f;
+                                if (std::fabs(ldx) > 1e-5f) {
+                                    float t1 = (-rx - lx) / ldx, t2 = (rx - lx) / ldx;
+                                    float sn = -1.0f; if (t1 > t2) { std::swap(t1, t2); sn = 1.0f; }
+                                    if (t1 > tMin) { tMin = t1; lnx = sn; lnz = 0.0f; }
+                                    tMax = std::min(tMax, t2);
+                                } else if (std::fabs(lx) > rx) { tMax = -1.0f; }
+                                if (std::fabs(ldz) > 1e-5f) {
+                                    float t1 = (-rz - lz) / ldz, t2 = (rz - lz) / ldz;
+                                    float sn = -1.0f; if (t1 > t2) { std::swap(t1, t2); sn = 1.0f; }
+                                    if (t1 > tMin) { tMin = t1; lnx = 0.0f; lnz = sn; }
+                                    tMax = std::min(tMax, t2);
+                                } else if (std::fabs(lz) > rz) { tMax = -1.0f; }
+                                if (tMax >= tMin && tMin > 1e-3f) {
+                                    t2d = tMin;
+                                    nx = lnx * ca - lnz * sa;
+                                    nz = lnx * sa + lnz * ca;
+                                    hit = true;
+                                }
+                            }
+                            if (hit) {
+                                const float t3d = t2d * invH;
+                                if (t3d < bestT) {
+                                    bestT = t3d; hitNx = nx; hitNy = 0.0f; hitNz = nz;
+                                    hitKind = 2; hitObsIdx = oi;
+                                }
+                            }
                         }
                     }
                 }
 
                 if (bestT > 1e8f) break;
-
                 const float hx = ox + dx * bestT;
+                const float hy = std::clamp(oy + dy * bestT, 0.0f, ceilingHeightAtLocked(hx, oz + dz * bestT));
                 const float hz = oz + dz * bestT;
                 distSoFar += bestT;
 
                 float rLow = wallReflLow, rHigh = wallReflHigh, scatter = 0.14f;
-                bool escaped = false;
-
-                if (hitKind == 0 && hitWallIdx >= 0) {
-                    const auto& wm = getMaterial(params_.wallMats[hitWallIdx]);
-                    rLow = 1.0f - wm.alphaLow;
-                    rHigh = 1.0f - wm.alphaHigh;
-                    scatter = wm.scatter;
-                    for (int oi = 0; oi < params_.openingCount; ++oi) {
-                        const auto& op = params_.openings[oi];
+                if (hitKind == 3) {
+                    rLow = floorReflLow; rHigh = floorReflHigh; scatter = 0.12f;
+                } else if (hitKind == 4) {
+                    rLow = ceilReflLow; rHigh = ceilReflHigh; scatter = 0.16f;
+                } else if (hitKind == 0 && hitWallIdx >= 0 && hitWallIdx < kMaxPolyVerts) {
+                    const auto& mat = kMaterials[std::clamp(params_.wallMats[hitWallIdx], 0, kNumMaterials - 1)];
+                    rLow = std::sqrt(std::max(0.01f, 1.0f - mat.alphaLow));
+                    rHigh = std::sqrt(std::max(0.01f, 1.0f - mat.alphaHigh));
+                    for (int k = 0; k < params_.openingCount; ++k) {
+                        const auto& op = params_.openings[k];
                         if (op.wallIdx == hitWallIdx && bestU >= op.t0 && bestU <= op.t1) {
-                            if (op.type == 2) { escaped = true; break; }
-                            const float span = std::max(0.001f, op.t1 - op.t0);
-                            const float localU = (bestU - op.t0) / span;
-                            if (op.type == 1 && localU < op.openRatio) { escaped = true; break; }
-                            const float hFrac = (op.type == 1) ? 0.80f : 0.42f;
-                            // Double-pass curtain acoustic impedance over glass
                             float gReflL = 0.74f, gReflH = 0.96f;
                             if (op.curtain == 1) { gReflL = 0.68f; gReflH = 0.56f; scatter = 0.28f; }
-                            else if (op.curtain == 2) { gReflL = 0.60f; gReflH = 0.24f; scatter = 0.36f; }
-                            rLow  = rLow  * (1.0f - hFrac) + gReflL * hFrac;
-                            rHigh = rHigh * (1.0f - hFrac) + gReflH * hFrac;
+                            rLow = rLow * (1.0f - op.openRatio) + gReflL * op.openRatio;
+                            rHigh = rHigh * (1.0f - op.openRatio) + gReflH * op.openRatio;
                             break;
                         }
                     }
                 } else if (hitKind == 2 && hitObsIdx >= 0) {
-                    const auto& ob = params_.customObs[hitObsIdx];
-                    const auto& om = getMaterial(ob.mat);
-                    rLow = 1.0f - om.alphaLow;
-                    rHigh = 1.0f - om.alphaHigh;
-                    scatter = om.scatter + (ob.hasClutter ? 0.32f : 0.0f);
-                } else if (hitKind == 1) {
-                    rLow = 0.68f; rHigh = 0.42f; scatter = 0.38f;
+                    const auto& mat = kMaterials[std::clamp(params_.customObs[hitObsIdx].mat, 0, kNumMaterials - 1)];
+                    rLow = std::sqrt(std::max(0.01f, 1.0f - mat.alphaLow));
+                    rHigh = std::sqrt(std::max(0.01f, 1.0f - mat.alphaHigh));
+                    scatter = 0.22f;
                 }
-
-                if (escaped) break;
 
                 att *= rLow;
                 if (att < 0.04f) break;
 
-                const float mx = params_.micX - hx, mz = params_.micZ - hz;
-                const float dMic = std::sqrt(mx * mx + mz * mz + dy * dy);
+                const float mx = params_.micX - hx, my = params_.micY - hy, mz = params_.micZ - hz;
+                const float dMic = std::sqrt(mx * mx + my * my + mz * mz);
                 const float totalD = distSoFar + dMic;
-                if (totalD > 0.2f && totalD < 120.0f) {
+                if (totalD > 0.2f && totalD < 140.0f) {
                     float dL, dR, gL, gR, shL, shR;
                     computeEarResponseLocked(hx - params_.micX, hz - params_.micZ, totalD, dL, dR, gL, gR, shL, shR);
                     ErTap tap;
                     tap.delayL = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
                     tap.delayR = std::clamp(static_cast<int>(dR + 0.5f), 1, kMaxDelaySamples - 2);
-                    const float gainScale = ((hitKind == 0) ? 0.28f : 0.34f) / std::sqrt(static_cast<float>(numRays));
-                    tap.gainL = gL * att * gainScale;
-                    tap.gainR = gR * att * gainScale;
-                    tap.dampCoeff = std::clamp((1.0f - rHigh) * 0.72f + 0.28f + scatter * 0.14f, 0.26f, 0.92f);
+                    const float airAbs = std::exp(-0.0045f * totalD);
+                    const float gainScale = ((hitKind == 0 || hitKind == 3 || hitKind == 4) ? 0.30f : 0.36f)
+                                          / std::sqrt(static_cast<float>(numRays));
+                    tap.gainL = gL * att * airAbs * gainScale;
+                    tap.gainR = gR * att * airAbs * gainScale;
+                    const float hfAir = std::clamp(totalD * 0.0045f, 0.0f, 0.28f);
+                    tap.dampCoeff = std::clamp((1.0f - rHigh) * 0.68f + 0.24f + scatter * 0.14f + hfAir, 0.24f, 0.94f);
                     tap.shadowL = shL;
                     tap.shadowR = shR;
                     tap.fromRightSrc = fromRight;
                     erTaps_.push_back(tap);
                 }
 
-                if (dx * hitNx + dz * hitNz > 0.0f) { hitNx = -hitNx; hitNz = -hitNz; }
-                const float ndot = dx * hitNx + dz * hitNz;
+                if (dx * hitNx + dy * hitNy + dz * hitNz > 0.0f) { hitNx = -hitNx; hitNy = -hitNy; hitNz = -hitNz; }
+                const float ndot = dx * hitNx + dy * hitNy + dz * hitNz;
                 dx -= 2.0f * ndot * hitNx;
+                dy -= 2.0f * ndot * hitNy;
                 dz -= 2.0f * ndot * hitNz;
-                if (scatter > 0.16f) {
-                    const float jitter = (((r * 37 + bounce * 19) % 11) - 5) * 0.075f * scatter;
+                if (scatter > 0.14f) {
+                    const float jitter = (((r * 37 + bounce * 19) % 11) - 5) * 0.07f * scatter;
                     const float cj = std::cos(jitter), sj = std::sin(jitter);
                     const float tx = dx * cj - dz * sj;
                     const float tz = dx * sj + dz * cj;
                     dx = tx; dz = tz;
                 }
+                const float dn = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (dn > 1e-5f) { dx /= dn; dy /= dn; dz /= dn; }
                 ox = hx + hitNx * 1e-3f;
+                oy = hy + hitNy * 1e-3f;
                 oz = hz + hitNz * 1e-3f;
             }
         }
@@ -1053,11 +1085,20 @@ private:
             const float rx = std::clamp(params_.srcX + halfW, 0.2f, W - 0.2f);
             addPolygonReflectionsLocked(lx, params_.srcY, params_.srcZ, false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
             addPolygonReflectionsLocked(rx, params_.srcY, params_.srcZ, true,  wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
-            addUnifiedRayReflectionsLocked(lx, params_.srcY, params_.srcZ, false, wReflL, wReflH);
-            addUnifiedRayReflectionsLocked(rx, params_.srcY, params_.srcZ, true,  wReflL, wReflH);
+            addUnifiedRayReflectionsLocked(lx, params_.srcY, params_.srcZ, false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+            addUnifiedRayReflectionsLocked(rx, params_.srcY, params_.srcZ, true,  wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
         } else {
             addPolygonReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ, false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
-            addUnifiedRayReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ, false, wReflL, wReflH);
+            addUnifiedRayReflectionsLocked(params_.srcX, params_.srcY, params_.srcZ, false, wReflL, wReflH, fReflL, fReflH, cReflL, cReflH);
+        }
+        // Keep strongest ER taps within predictable real-time CPU budget (Ultra: 128, ECO: 64)
+        const size_t maxErTaps = (params_.qualityMode == 1) ? 128u : 64u;
+        if (erTaps_.size() > maxErTaps) {
+            std::partial_sort(erTaps_.begin(), erTaps_.begin() + static_cast<ptrdiff_t>(maxErTaps), erTaps_.end(),
+                              [](const ErTap& a, const ErTap& b) {
+                                  return (a.gainL + a.gainR) > (b.gainL + b.gainR);
+                              });
+            erTaps_.resize(maxErTaps);
         }
 
         float minErMs = 999.0f;
@@ -1066,14 +1107,18 @@ private:
             if (ms < minErMs) minErMs = ms;
         }
 
-        // Silky, warm, zero-aliasing 16-ch mutually coprime FDN tuning (ECO uses 8, Ultra uses all 16)
+        // Silky, warm, zero-aliasing 32-ch mutually coprime FDN tuning (ECO uses 8, Ultra uses all 32)
         static constexpr float kBaseRatios[kFdnChannels] = {
-            1.000f, 1.089f, 1.179f, 1.277f, 1.381f, 1.493f, 1.613f, 1.741f,
-            1.879f, 2.027f, 2.179f, 2.341f, 2.511f, 2.693f, 2.887f, 3.089f
+            1.000f, 1.043f, 1.089f, 1.133f, 1.179f, 1.229f, 1.277f, 1.329f,
+            1.381f, 1.437f, 1.493f, 1.553f, 1.613f, 1.677f, 1.741f, 1.809f,
+            1.879f, 1.951f, 2.027f, 2.103f, 2.179f, 2.259f, 2.341f, 2.423f,
+            2.511f, 2.601f, 2.693f, 2.789f, 2.887f, 2.987f, 3.089f, 3.197f
         };
         static constexpr float kLfoHz[kFdnChannels] = {
-            0.27f, 0.37f, 0.47f, 0.59f, 0.67f, 0.79f, 0.89f, 0.97f,
-            0.31f, 0.43f, 0.53f, 0.61f, 0.73f, 0.83f, 0.93f, 1.07f
+            0.23f, 0.27f, 0.31f, 0.37f, 0.41f, 0.43f, 0.47f, 0.53f,
+            0.59f, 0.61f, 0.67f, 0.71f, 0.73f, 0.79f, 0.83f, 0.89f,
+            0.93f, 0.97f, 1.01f, 1.07f, 0.29f, 0.35f, 0.45f, 0.51f,
+            0.57f, 0.63f, 0.69f, 0.77f, 0.81f, 0.87f, 0.91f, 1.03f
         };
         const float baseTankMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 2.35f, 33.0f, 82.0f);
         const float modDepthMs = std::clamp(0.55f + baseTankMs * 0.013f, 0.65f, 1.45f);
@@ -1213,10 +1258,10 @@ private:
             y[c] = yc;
             sum += yc;
         }
-        const float householder = sum * ((activeCh == 16) ? 0.125f : 0.25f);
+        const float householder = sum * ((activeCh == 32) ? 0.0625f : 0.25f);
 
         float lateL = 0.0f, lateR = 0.0f;
-        const float injScale = (activeCh == 16) ? 0.165f : 0.23f;
+        const float injScale = (activeCh == 32) ? 0.118f : 0.23f;
         for (int c = 0; c < activeCh; ++c) {
             const float inj = (c & 1) ? diffInR : diffInL;
             const float sign = (c & 2) ? -1.0f : 1.0f;
@@ -1226,7 +1271,7 @@ private:
             if (c & 1) lateR += y[c];
             else       lateL += y[c];
         }
-        const float outNorm = (activeCh == 16) ? 0.25f : 0.35f;
+        const float outNorm = (activeCh == 32) ? 0.175f : 0.35f;
         lateL *= outNorm;
         lateR *= outNorm;
 
@@ -1247,13 +1292,16 @@ private:
         }
 
         // Warm silky air roll-off on combined wet signal
-        const float rawWetL = erSumL * 0.52f + lateL;
-        const float rawWetR = erSumR * 0.52f + lateR;
+        const float rawWetL = erSumL * 0.44f + lateL * 0.88f;
+        const float rawWetR = erSumR * 0.44f + lateR * 0.88f;
         wetToneL_ = flushDenormal(wetToneL_ * wetToneCoeff_ + rawWetL * (1.0f - wetToneCoeff_));
         wetToneR_ = flushDenormal(wetToneR_ * wetToneCoeff_ + rawWetR * (1.0f - wetToneCoeff_));
 
-        outL = dSigL * params_.dry + wetToneL_ * params_.wet;
-        outR = dSigR * params_.dry + wetToneR_ * params_.wet;
+        // Scheme A: reference-distance (~3.0m) makeup gain keeps perceived loudness level
+        // while preserving true physical distance D/R variation (followed by softClip()).
+        constexpr float kMakeupGain = 2.60f;
+        outL = (dSigL * params_.dry + wetToneL_ * params_.wet) * kMakeupGain;
+        outR = (dSigR * params_.dry + wetToneR_ * params_.wet) * kMakeupGain;
     }
 
     void processFrameLocked(float inL, float inR, float& outL, float& outR) {
@@ -1329,10 +1377,10 @@ private:
             y[c] = yc;
             sum += yc;
         }
-        const float householder = sum * ((activeCh == 16) ? 0.125f : 0.25f);
+        const float householder = sum * ((activeCh == 32) ? 0.0625f : 0.25f);
 
         float lateL = 0.0f, lateR = 0.0f;
-        const float injScale = (activeCh == 16) ? 0.165f : 0.23f;
+        const float injScale = (activeCh == 32) ? 0.118f : 0.23f;
         for (int c = 0; c < activeCh; ++c) {
             const float inj = (c & 1) ? diffInR : diffInL;
             const float sign = (c & 2) ? -1.0f : 1.0f;
@@ -1342,7 +1390,7 @@ private:
             if (c & 1) lateR += y[c];
             else       lateL += y[c];
         }
-        const float outNorm = (activeCh == 16) ? 0.25f : 0.35f;
+        const float outNorm = (activeCh == 32) ? 0.175f : 0.35f;
         lateL *= outNorm;
         lateR *= outNorm;
 
@@ -1363,13 +1411,16 @@ private:
         }
 
         // Warm silky air roll-off on combined wet signal
-        const float rawWetL = erSumL * 0.52f + lateL;
-        const float rawWetR = erSumR * 0.52f + lateR;
+        const float rawWetL = erSumL * 0.44f + lateL * 0.88f;
+        const float rawWetR = erSumR * 0.44f + lateR * 0.88f;
         wetToneL_ = flushDenormal(wetToneL_ * wetToneCoeff_ + rawWetL * (1.0f - wetToneCoeff_));
         wetToneR_ = flushDenormal(wetToneR_ * wetToneCoeff_ + rawWetR * (1.0f - wetToneCoeff_));
 
-        outL = dSigL * params_.dry + wetToneL_ * params_.wet;
-        outR = dSigR * params_.dry + wetToneR_ * params_.wet;
+        // Scheme A: reference-distance (~3.0m) makeup gain keeps perceived loudness level
+        // while preserving true physical distance D/R variation (followed by softClip()).
+        constexpr float kMakeupGain = 2.60f;
+        outL = (dSigL * params_.dry + wetToneL_ * params_.wet) * kMakeupGain;
+        outR = (dSigR * params_.dry + wetToneR_ * params_.wet) * kMakeupGain;
     }
 
     mutable std::mutex mutex_;

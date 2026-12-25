@@ -1239,6 +1239,8 @@ class PazAnalyzerView(context: Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
     }
     private val rainbowFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private var lastRainbowL = -1f
+    private var lastRainbowR = -1f
     private val corrLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 2.2f
@@ -1381,7 +1383,7 @@ class PazAnalyzerView(context: Context) : View(context) {
                 localPhasePeak[i] = max(ph, localPhasePeak[i] - phaseDrop)
             }
         }
-        if (now - lastSpecHistMs >= 28L) {
+        if (spectrogramMode && now - lastSpecHistMs >= 28L) {
             lastSpecHistMs = now
             val dst = specHist[specHistWrite]
             System.arraycopy(localAvg, 0, dst, 0, 64)
@@ -1645,21 +1647,25 @@ class PazAnalyzerView(context: Context) : View(context) {
         buildSmoothPath(avgXs, avgYs, visibleBands, avgPath, avgFillPath, innerRect.bottom)
         buildSmoothPath(avgXs, peakYs, visibleBands, maxPath)
 
-        rainbowFillPaint.shader = LinearGradient(
-            innerRect.left, 0f, innerRect.right, 0f,
-            intArrayOf(
-                Color.parseColor("#A8A817B8"),
-                Color.parseColor("#A8C81E2E"),
-                Color.parseColor("#A8D86000"),
-                Color.parseColor("#A8B5A800"),
-                Color.parseColor("#A8009E1E"),
-                Color.parseColor("#A80098A8"),
-                Color.parseColor("#A81464D0"),
-                Color.parseColor("#A80D1C9E")
-            ),
-            floatArrayOf(0f, 0.17f, 0.30f, 0.43f, 0.56f, 0.72f, 0.87f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        if (rainbowFillPaint.shader == null || lastRainbowL != innerRect.left || lastRainbowR != innerRect.right) {
+            lastRainbowL = innerRect.left
+            lastRainbowR = innerRect.right
+            rainbowFillPaint.shader = LinearGradient(
+                innerRect.left, 0f, innerRect.right, 0f,
+                intArrayOf(
+                    Color.parseColor("#A8A817B8"),
+                    Color.parseColor("#A8C81E2E"),
+                    Color.parseColor("#A8D86000"),
+                    Color.parseColor("#A8B5A800"),
+                    Color.parseColor("#A8009E1E"),
+                    Color.parseColor("#A80098A8"),
+                    Color.parseColor("#A81464D0"),
+                    Color.parseColor("#A80D1C9E")
+                ),
+                floatArrayOf(0f, 0.17f, 0.30f, 0.43f, 0.56f, 0.72f, 0.87f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
         canvas.drawPath(avgFillPath, rainbowFillPaint)
         if (showMax) canvas.drawPath(maxPath, peakLinePaint)
         canvas.drawPath(avgPath, avgLinePaint)

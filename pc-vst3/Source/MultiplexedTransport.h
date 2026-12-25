@@ -735,6 +735,7 @@ private:
             stopReader_.store(false);
             connectionEpoch_.fetch_add(1, std::memory_order_release);
             connected_.store(true);
+            aoaTxFailStreak_.store(0, std::memory_order_relaxed);
             RJ_LOG("AOA_OK", "opened_bulk_pipes");
             RJ_LOG("CONN_TRY", "mode=AOA");
             readerThread_ = std::thread([this, cand]() { readerLoopAoa(cand); });
@@ -820,6 +821,21 @@ private:
             remoteMonitorEnabled_.store(rxBuf[0] != 0, std::memory_order_relaxed);
             remoteMonitorSeq_.fetch_add(1, std::memory_order_release);
         }
+        else if (type == MsgType::OfflineReady)
+        {
+            std::shared_ptr<OfflineWaiter> waiter;
+            {
+                std::lock_guard<std::mutex> lock(offlinePrepMutex_);
+                auto it = offlinePrepWaiters_.find(hdr.instance_id);
+                if (it != offlinePrepWaiters_.end()) waiter = it->second;
+            }
+            if (waiter)
+            {
+                std::lock_guard<std::mutex> lk(waiter->mutex);
+                waiter->result.ready = true;
+                waiter->cv.notify_one();
+            }
+        }
     }
 
     void readerLoopAoa(std::shared_ptr<MacUsbAoa> aoa)
@@ -902,9 +918,16 @@ private:
                 streamBuf.erase(streamBuf.begin(), streamBuf.begin() + static_cast<ptrdiff_t>(off));
         }
 
-        std::lock_guard<std::mutex> lock(offlineMutex_);
-        for (auto& kv : offlineWaiters_)
-            kv.second->cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(offlineMutex_);
+            for (auto& kv : offlineWaiters_)
+                kv.second->cv.notify_all();
+        }
+        {
+            std::lock_guard<std::mutex> lock(offlinePrepMutex_);
+            for (auto& kv : offlinePrepWaiters_)
+                kv.second->cv.notify_all();
+        }
     }
 
     void ensureAdbForward()
@@ -1392,10 +1415,19 @@ private:
                 {
                     if (!aoa_->writeAll(pkt.data(), static_cast<int>(pkt.size()), 2500))
                     {
-                        RJ_LOG("AOA_ERR", "stage=tx kr=" + juce::String(aoa_->lastKr()));
+                        const int streak = aoaTxFailStreak_.fetch_add(1, std::memory_order_relaxed) + 1;
+                        RJ_LOG("AOA_ERR", "stage=tx kr=" + juce::String(aoa_->lastKr()) + " streak=" + juce::String(streak));
+                        if (streak >= 3)
+                        {
+                            RJ_LOG("AOA_SWITCH", "force_reset_after_3_tx_timeouts");
+                            aoaTxFailStreak_.store(0, std::memory_order_relaxed);
+                            reconnectBackoffMs_.store(1200);
+                            aoa_->close();
+                        }
                         setLastError("aoa_tx");
                         return false;
                     }
+                    aoaTxFailStreak_.store(0, std::memory_order_relaxed);
                     addBytesCount(pkt.size());
                     return true;
                 }
@@ -1489,6 +1521,7 @@ private:
     std::unordered_map<uint64_t, std::shared_ptr<OfflineWaiter>> offlineWaiters_;
     std::mutex offlinePrepMutex_;
     std::unordered_map<uint32_t, std::shared_ptr<OfflineWaiter>> offlinePrepWaiters_;
+    std::atomic<int> aoaTxFailStreak_{0};
     std::atomic<int64_t> lastOfflineWarmupMs_{ 0 };
 
     std::mutex clientsMutex_;

@@ -18,6 +18,7 @@ class MasterMeterAnalyzer
 public:
     static constexpr int kFftOrder = 13; // 8192-point FFT (~5.86 Hz/bin at 48 kHz)
     static constexpr int kFftSize  = 1 << kFftOrder;
+    static constexpr int kFftHop   = 2048; // 75% overlap (42.67ms @ 48kHz), matches phase fan rate
 
     // 0.1 LU resolution histogram from -70.0 to +10.0 LUFS (800 bins) for global BS.1770-4 / EBU Tech 3342 gating.
     static constexpr int   kHistBins  = 800;
@@ -133,7 +134,11 @@ public:
             if (++fifoPos_ >= kFftSize)
             {
                 computeSpectrum();
-                fifoPos_ = 0;
+                constexpr int kKeep = kFftSize - kFftHop;
+                std::memmove(fftInAvg_.data(), fftInAvg_.data() + kFftHop, static_cast<size_t>(kKeep) * sizeof(float));
+                std::memmove(fftInL_.data(),   fftInL_.data()   + kFftHop, static_cast<size_t>(kKeep) * sizeof(float));
+                std::memmove(fftInR_.data(),   fftInR_.data()   + kFftHop, static_cast<size_t>(kKeep) * sizeof(float));
+                fifoPos_ = kKeep;
             }
         }
 
