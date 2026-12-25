@@ -1737,7 +1737,7 @@ class SandboxReverbView(
                 val ch = ceilHeightAt(obsZ[oi] / max(0.5f, roomD))
                 val oyTop = if (isCeil) toZy(ch) else if (obsShape[oi] == 0) toZy(ch) else toZy(min(ch * 0.65f, 2.2f))
                 val oyBot = if (isCeil) toZy(max(0.5f, ch - 0.9f)) else baseY
-                val mc = matColor(obsMat[oi] and 0x0F)
+                val mc = MAT_COLORS[(obsMat[oi] and 0x0F).coerceIn(0, MAT_COLORS.lastIndex)]
                 obsFill.color = Color.argb(if (isCeil) 95 else 140, Color.red(mc), Color.green(mc), Color.blue(mc))
                 obsStroke.color = mc
                 canvas.drawRect(ox0, oyTop, ox0 + ow, max(oyTop + 2f, oyBot), obsFill)
