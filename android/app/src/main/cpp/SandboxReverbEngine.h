@@ -1173,15 +1173,16 @@ private:
         // Non-uniform, widely spaced prime-like 16-ch FDN ratios (ECO uses 8, Ultra uses 16)
         // Eliminates uniform comb-filter clustering (boxiness) and cuts CPU load in half vs 32ch
         static constexpr float kBaseRatios[kFdnChannels] = {
-            1.000f, 1.117f, 1.249f, 1.399f, 1.571f, 1.753f, 1.973f, 2.213f,
-            2.477f, 2.749f, 3.067f, 3.413f, 3.797f, 4.219f, 4.679f, 5.189f
+            1.000f, 1.087f, 1.181f, 1.283f, 1.399f, 1.523f, 1.657f, 1.793f,
+            1.949f, 2.111f, 2.287f, 2.473f, 2.677f, 2.887f, 3.119f, 3.361f
         };
+        // Imperceptible micro-modulation (4-14s per cycle) removes metallic ringing with zero wave wobble
         static constexpr float kLfoHz[kFdnChannels] = {
-            0.19f, 0.23f, 0.29f, 0.31f, 0.37f, 0.41f, 0.43f, 0.47f,
-            0.53f, 0.59f, 0.61f, 0.67f, 0.71f, 0.73f, 0.79f, 0.83f
+            0.070f, 0.083f, 0.097f, 0.109f, 0.123f, 0.137f, 0.149f, 0.163f,
+            0.179f, 0.191f, 0.203f, 0.217f, 0.229f, 0.241f, 0.257f, 0.271f
         };
         const float baseTankMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 2.35f, 33.0f, 82.0f);
-        const float modDepthMs = std::clamp(0.42f + baseTankMs * 0.009f, 0.45f, 1.05f);
+        const float modDepthMs = std::clamp(0.16f + baseTankMs * 0.0026f, 0.18f, 0.36f);
         modDepthSamples_ = modDepthMs * 0.001f * sampleRate_;
         // Adaptive pre-delay before FDN creates a natural depth gap between ER and late tail
         const float latePreDelayMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 0.45f, 8.0f, 34.0f);
@@ -1252,7 +1253,7 @@ private:
             const float gMic = std::cos(nx * static_cast<float>(kPi) * mxN)
                              * std::cos(ny * static_cast<float>(kPi) * myN)
                              * std::cos(nz * static_cast<float>(kPi) * mzN);
-            const float mg = gSrc * gMic * 0.016f;
+            const float mg = gSrc * gMic * 0.009f;
             modeGain_[m] = (std::fabs(mg) < 1e-4f) ? 0.0f : mg;
         }
 
@@ -1355,10 +1356,10 @@ private:
             const int wi = fdnWriteIdx_[c];
             fdnBuf_[c][wi] = flushDenormal(y[c] - householder + inj * injScale * sign);
             fdnWriteIdx_[c] = (wi + 1) & kFdnMask;
-            if (c & 1) lateR += y[c];
-            else       lateL += y[c];
+            if ((c ^ (c >> 1)) & 1) lateR += (c & 2) ? -y[c] : y[c];
+            else                    lateL += (c & 2) ? -y[c] : y[c];
         }
-        const float outNorm = (activeCh == 16) ? 0.245f : 0.35f;
+        const float outNorm = (activeCh == 16) ? 0.285f : 0.35f;
         lateL *= outNorm;
         lateR *= outNorm;
 
@@ -1496,10 +1497,10 @@ private:
             const int wi = fdnWriteIdx_[c];
             fdnBuf_[c][wi] = flushDenormal(y[c] - householder + inj * injScale * sign);
             fdnWriteIdx_[c] = (wi + 1) & kFdnMask;
-            if (c & 1) lateR += y[c];
-            else       lateL += y[c];
+            if ((c ^ (c >> 1)) & 1) lateR += (c & 2) ? -y[c] : y[c];
+            else                    lateL += (c & 2) ? -y[c] : y[c];
         }
-        const float outNorm = (activeCh == 16) ? 0.245f : 0.35f;
+        const float outNorm = (activeCh == 16) ? 0.285f : 0.35f;
         lateL *= outNorm;
         lateR *= outNorm;
 
