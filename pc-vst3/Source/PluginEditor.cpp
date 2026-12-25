@@ -240,14 +240,14 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     targetHostEditor_.onReturnKey = [this] {
         remotejsfx::MultiplexedTransport::instance().setTargetHost(targetHostEditor_.getText());
         auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
-        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : (m == "aoa" ? 4 : 1)), juce::dontSendNotification);
+        modeCombo_.setSelectedId(m == "lan" ? 2 : 1, juce::dontSendNotification);
     };
     addAndMakeVisible(targetHostEditor_);
 
     applyHostButton_.onClick = [this] {
         remotejsfx::MultiplexedTransport::instance().setTargetHost(targetHostEditor_.getText());
         auto m = remotejsfx::MultiplexedTransport::instance().getTransportMode();
-        modeCombo_.setSelectedId(m == "usb" ? 2 : (m == "lan" ? 3 : (m == "aoa" ? 4 : 1)), juce::dontSendNotification);
+        modeCombo_.setSelectedId(m == "lan" ? 2 : 1, juce::dontSendNotification);
     };
     addAndMakeVisible(applyHostButton_);
 
@@ -336,9 +336,41 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
                     + " wet=" + juce::String(p.wet, 2));
             }
         }
+        processor_.setSavedSandboxParams(p);
         remotejsfx::MultiplexedTransport::instance().sendSandboxParams(processor_.getInstanceId(), p);
     };
     addChildComponent(sandboxPanel_);
+    forceReverbView_ = processor_.isSandboxEnabled();
+    {
+        remotejsfx::SandboxParamsPayload cached{};
+        if (processor_.getSavedSandboxParams(cached))
+        {
+            SandboxUiParams u{};
+            u.width = cached.width; u.depth = cached.depth; u.height = cached.height;
+            u.srcX = cached.src_x; u.srcZ = cached.src_z; u.srcY = cached.src_y; u.srcWidth = cached.src_width;
+            u.micX = cached.mic_x; u.micZ = cached.mic_z; u.micY = cached.mic_y; u.micYaw = cached.mic_yaw; u.srcYaw = cached.src_yaw;
+            u.clutter = cached.clutter; u.wet = cached.wet; u.dry = cached.dry;
+            u.sourceMode = cached.source_mode; u.micMode = cached.mic_mode;
+            u.wallMat = cached.wall_mat; u.floorMat = cached.floor_mat; u.ceilMat = cached.ceil_mat; u.ceilShape = cached.ceil_shape;
+            u.qualityMode = cached.quality_mode;
+            for (int i = 0; i < 16; ++i) u.wallMats[i] = cached.wall_mats[i];
+            u.openingCount = juce::jlimit(0, 8, (int)cached.opening_count);
+            for (int i = 0; i < u.openingCount; ++i) {
+                u.openingWall[i] = cached.opening_wall[i]; u.openingType[i] = cached.opening_type[i];
+                u.openingCurtain[i] = cached.opening_curtain[i];
+                u.openingT0[i] = cached.opening_t0[i]; u.openingT1[i] = cached.opening_t1[i]; u.openingOpen[i] = cached.opening_open[i];
+            }
+            u.obsCount = juce::jlimit(0, 12, (int)cached.obs_count);
+            for (int i = 0; i < u.obsCount; ++i) {
+                u.obsShape[i] = cached.obs_shape[i]; u.obsMat[i] = cached.obs_mat[i];
+                u.obsX[i] = cached.obs_x[i]; u.obsZ[i] = cached.obs_z[i];
+                u.obsRx[i] = cached.obs_rx[i]; u.obsRz[i] = cached.obs_rz[i]; u.obsAngle[i] = cached.obs_angle[i];
+            }
+            u.polyCount = juce::jlimit(3, 16, (int)cached.poly_count);
+            for (int i = 0; i < 16; ++i) { u.polyX[i] = cached.poly_x[i]; u.polyZ[i] = cached.poly_z[i]; }
+            sandboxPanel_.applyRemoteParams(u);
+        }
+    }
 
     setResizable(true, false);
     reloadGfxEffect();

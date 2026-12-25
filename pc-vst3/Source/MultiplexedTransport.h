@@ -413,12 +413,43 @@ public:
         notify();
     }
 
+    // Pre-roll handshake before offline export block 0.
+    // Always asks Android to reset residual DSP/reverb state for instanceId;
+    // only triggers CPU clock warmup spin (kFlagHeavyCore) once per 1.5s session across all tracks.
+    bool prepareOfflineSync(uint32_t instanceId, int timeoutMs = 1500)
+    {
+        if (!connected_.load()) return false;
+        const int64_t nowMs = juce::Time::currentTimeMillis();
+        bool wantWarmup = false;
+        {
+            int64_t prev = lastOfflineWarmupMs_.load(std::memory_order_relaxed);
+            if (nowMs - prev >= 1500)
+                wantWarmup = lastOfflineWarmupMs_.compare_exchange_strong(prev, nowMs);
+        }
+        auto waiter = std::make_shared<OfflineWaiter>();
+        {
+            std::lock_guard<std::mutex> lock(offlinePrepMutex_);
+            offlinePrepWaiters_[instanceId] = waiter;
+        }
+        const uint16_t flags = kFlagOffline | (wantWarmup ? kFlagHeavyCore : 0);
+        sendPacket(MsgType::OfflinePrepare, flags, instanceId, nullptr, 0);
+        std::unique_lock<std::mutex> lk(waiter->mutex);
+        const bool got = waiter->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
+            return waiter->result.ready || !connected_.load();
+        });
+        {
+            std::lock_guard<std::mutex> lock(offlinePrepMutex_);
+            offlinePrepWaiters_.erase(instanceId);
+        }
+        return got && waiter->result.ready;
+    }
+
     // Synchronous blocking request used exclusively for offline render (isNonRealtime() == true).
-    // Guarantees zero dropped blocks and 100% uncompressed 64-bit double processing on Android.
+    // Marks packet with kFlagOffline so Android never drops/pop_fronts it.
     bool processOfflineSync(uint32_t instanceId, uint32_t seqId, int numSamples, int numChannels,
-                            bool isHeavy, const double* sampleData, size_t sampleBytes,
-                            std::vector<uint8_t>& outBytes, int timeoutMs = 800,
-                            uint16_t extraFlags = 0)
+                            bool isHeavy, const void* sampleData, size_t sampleBytes,
+                            std::vector<uint8_t>& outBytes, int timeoutMs = 2500,
+                            uint16_t extraFlags = 0, bool isDouble = true)
     {
         if (!connected_.load()) return false;
         const uint64_t key = (static_cast<uint64_t>(instanceId) << 32) | seqId;
@@ -428,7 +459,8 @@ public:
             offlineWaiters_[key] = waiter;
         }
 
-        enqueueAudio(instanceId, seqId, numSamples, numChannels, true, isHeavy, false, sampleData, sampleBytes, extraFlags);
+        enqueueAudio(instanceId, seqId, numSamples, numChannels, isDouble, isHeavy, false,
+                     sampleData, sampleBytes, extraFlags | kFlagOffline);
 
         std::unique_lock<std::mutex> lk(waiter->mutex);
         const bool got = waiter->cv.wait_for(lk, std::chrono::milliseconds(timeoutMs), [&] {
@@ -1204,12 +1236,34 @@ private:
                 remoteMonitorEnabled_.store(rxBuf[0] != 0, std::memory_order_relaxed);
                 remoteMonitorSeq_.fetch_add(1, std::memory_order_release);
             }
+            else if (type == MsgType::OfflineReady)
+            {
+                std::shared_ptr<OfflineWaiter> waiter;
+                {
+                    std::lock_guard<std::mutex> lock(offlinePrepMutex_);
+                    auto it = offlinePrepWaiters_.find(hdr.instance_id);
+                    if (it != offlinePrepWaiters_.end()) waiter = it->second;
+                }
+                if (waiter)
+                {
+                    std::lock_guard<std::mutex> lk(waiter->mutex);
+                    waiter->result.ready = true;
+                    waiter->cv.notify_one();
+                }
+            }
         }
 
         // Wake any pending offline waiters immediately on disconnect
-        std::lock_guard<std::mutex> lock(offlineMutex_);
-        for (auto& kv : offlineWaiters_)
-            kv.second->cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lock(offlineMutex_);
+            for (auto& kv : offlineWaiters_)
+                kv.second->cv.notify_all();
+        }
+        {
+            std::lock_guard<std::mutex> lock(offlinePrepMutex_);
+            for (auto& kv : offlinePrepWaiters_)
+                kv.second->cv.notify_all();
+        }
     }
 
     void run() override
@@ -1433,6 +1487,9 @@ private:
     std::unordered_map<uint32_t, BlendEntry> blendTracks_;
     std::mutex offlineMutex_;
     std::unordered_map<uint64_t, std::shared_ptr<OfflineWaiter>> offlineWaiters_;
+    std::mutex offlinePrepMutex_;
+    std::unordered_map<uint32_t, std::shared_ptr<OfflineWaiter>> offlinePrepWaiters_;
+    std::atomic<int64_t> lastOfflineWarmupMs_{ 0 };
 
     std::mutex clientsMutex_;
     std::unordered_map<uint32_t, Client> clients_;

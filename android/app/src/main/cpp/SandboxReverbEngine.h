@@ -141,6 +141,11 @@ public:
         return enabled_.load(std::memory_order_acquire);
     }
 
+    void resetState() {
+        std::lock_guard<std::mutex> lk(mutex_);
+        clearBuffersLocked();
+    }
+
     void setParams(const Params& p) {
         std::lock_guard<std::mutex> lk(mutex_);
         params_ = p;

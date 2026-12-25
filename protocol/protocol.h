@@ -18,6 +18,7 @@ constexpr uint16_t kFlagCodecWavPack    = 1u << 6; // WavPack pure lossless 32-b
 constexpr uint16_t kFlagCodecOpus       = 1u << 7; // Opus RESTRICTED_LOWDELAY (monitoring / high track count)
 constexpr uint16_t kFlagMeterOnly       = 1u << 8; // Master Meter / Monitor mode
 constexpr uint16_t kFlagSandboxReverb   = 1u << 9; // AudioReq/AudioRes routed to SandboxReverbEngine[instance_id]
+constexpr uint16_t kFlagOffline         = 1u << 10; // Offline non-realtime render (never drop/pop_front on Android)
 
 constexpr int kMeterSpectrumBands = 64;
 constexpr int kMeterPhaseBins = 64;
@@ -48,7 +49,9 @@ enum class MsgType : uint16_t {
     MeterFrame    = 0x0A, // One-way Master Loudness / Spectrum / Phase telemetry (PC -> Android)
     MonitorAudio  = 0x0B, // One-way phone speaker monitor audio tee (PC -> Android)
     SandboxParams = 0x0C, // Per-instance SandboxReverbEngine parameters (PC <-> Android)
-    MonitorCtrl   = 0x0D  // Reverse phone-speaker monitor toggle (Android -> PC, 1 byte)
+    MonitorCtrl   = 0x0D, // Reverse phone-speaker monitor toggle (Android -> PC, 1 byte)
+    OfflinePrepare = 0x0E, // PC -> Android: clear residual DSP/reverb tail, drain stale queue, warm up CPU
+    OfflineReady   = 0x8E  // Android -> PC: offline pre-roll warmup complete
 };
 
 #pragma pack(push, 1)

@@ -617,29 +617,28 @@ class LoudnessRadarView(context: Context) : View(context) {
             val headIdx = (radarWriteIdx - 1 + radarCap) % radarCap
             val stepDeg = 360f / radarCap
             val headAngDeg = -90f + (headIdx.toFloat() / radarCap) * 360f
-            val isFull = radarFilled >= radarCap
-            val gapSlots = if (isFull) max(10, radarCap / 24) else 0 // ~15 deg erase gap ahead of needle
             val arcRect = RectF()
             radarPath.reset()
             var hasPrev = false
             var prevPx = 0f
             var prevPy = 0f
 
-            // Draw oldest -> newest so fresh samples always sit visually on top,
-            // and fade BOTH wedge fill AND trace line brightness with sweep age.
+            // Seamless phosphor persistence: oldest history fades smoothly down to 0 right as the
+            // live sweep needle arrives, with NO hard blank wedge ahead of the needle.
             for (k in 0 until radarFilled) {
                 val ageSlots = radarFilled - 1 - k
-                if (isFull && ageSlots > radarCap - gapSlots) {
-                    hasPrev = false // clean break across the erase gap right ahead of needle
-                    continue
-                }
                 val idx = (headIdx - ageSlots + radarCap) % radarCap
                 val lv = radarShortHist[idx]
                 val r = lufsToRadiusFrac(lv) * maxR
                 val angDeg = -90f + (idx.toFloat() / radarCap) * 360f
-                val age = ageSlots.toFloat() / max(1, radarCap - 1)
-                val fade = (1f - age * 0.84f).coerceIn(0.14f, 1f)
-                val alpha = (112f * fade).toInt().coerceIn(14, 120)
+                val age = (ageSlots.toFloat() / max(1, radarCap - 1)).coerceIn(0f, 1f)
+                val rem = 1f - age
+                val fade = (rem * rem * 0.72f + rem * 0.28f).coerceIn(0f, 1f)
+                val alpha = (116f * fade).toInt().coerceIn(0, 120)
+                if (alpha <= 1) {
+                    hasPrev = false
+                    continue
+                }
                 val wedgeColor = when {
                     lv > -6f -> Color.argb(alpha, 239, 68, 68)
                     lv > -14f -> Color.argb(alpha, 245, 158, 11)
@@ -654,8 +653,8 @@ class LoudnessRadarView(context: Context) : View(context) {
                 val px = cx + (cos(rad) * r).toFloat()
                 val py = cy + (sin(rad) * r).toFloat()
                 if (hasPrev) {
-                    // Fresh head line is bright & glowing; older trail dims smoothly with the fill
-                    val lineAlpha = (245f * (0.14f + 0.86f * fade * fade)).toInt().coerceIn(28, 255)
+                    // Fresh head line is bright & glowing; older trail dissolves smoothly to 0 before needle
+                    val lineAlpha = (250f * fade * fade).toInt().coerceIn(0, 255)
                     tracePaint.color = Color.argb(lineAlpha, 60, 230, 184)
                     if (fade > 0.52f) {
                         val glowAlpha = ((fade - 0.52f) / 0.48f * 78f).toInt().coerceIn(0, 82)

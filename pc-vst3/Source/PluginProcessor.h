@@ -86,6 +86,19 @@ public:
     float takeInputEnvR() { return inputEnvPeakR_.exchange(0.0f, std::memory_order_acq_rel); }
     void setSandboxEnabled(bool enabled) { sandboxEnabled_.store(enabled, std::memory_order_relaxed); }
     bool isSandboxEnabled() const { return sandboxEnabled_.load(std::memory_order_relaxed); }
+    void setSavedSandboxParams(const remotejsfx::SandboxParamsPayload& p)
+    {
+        std::lock_guard<std::mutex> lock(sandboxStateMutex_);
+        savedSandboxParams_ = p;
+        hasSavedSandboxParams_ = true;
+    }
+    bool getSavedSandboxParams(remotejsfx::SandboxParamsPayload& out) const
+    {
+        std::lock_guard<std::mutex> lock(sandboxStateMutex_);
+        if (!hasSavedSandboxParams_) return false;
+        out = savedSandboxParams_;
+        return true;
+    }
     void setPhoneMonitorEnabled(bool enabled) { phoneMonitorEnabled_.store(enabled, std::memory_order_relaxed); }
     bool isPhoneMonitorEnabled() const { return phoneMonitorEnabled_.load(std::memory_order_relaxed); }
 
@@ -146,6 +159,11 @@ private:
     std::atomic<bool> inputSilent_{ false };
     std::atomic<bool> meterOnlyMode_{ false };
     std::atomic<bool> sandboxEnabled_{ false };
+    mutable std::mutex sandboxStateMutex_;
+    remotejsfx::SandboxParamsPayload savedSandboxParams_{};
+    bool hasSavedSandboxParams_{ false };
+    int64_t lastScriptAckMs_{ 0 };
+    bool takeoverDiagLogged_{ false };
     std::atomic<bool> phoneMonitorEnabled_{ false };
     uint32_t lastRemoteMonSeq_ = 0;
     std::atomic<int> autoTrackRole_{ 0 }; // 0=Backing, 1=Vocal, 2=Master

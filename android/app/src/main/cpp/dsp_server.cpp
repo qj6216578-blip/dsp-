@@ -659,6 +659,40 @@ void handleMuxConnection(int fd) {
             auto* h = reinterpret_cast<const remotejsfx::ControlHintPayload*>(payload.data());
             gWantAdpf.store(h->adpf_enabled ? 1 : 0);
             gWantSustainedPerf.store(h->sustained_perf ? 1 : 0);
+        } else if (type == remotejsfx::MsgType::OfflinePrepare) {
+            // Purge stale queued jobs for this instance so block 0 starts clean
+            auto purgeInst = [&](std::deque<DspJob>& q) {
+                for (auto it = q.begin(); it != q.end(); ) {
+                    if (it->instanceId == hdr.instance_id) it = q.erase(it);
+                    else ++it;
+                }
+            };
+            { std::lock_guard<std::mutex> lock(gBigQMutex); purgeInst(gBigQueue); }
+            { std::lock_guard<std::mutex> lock(gLittleQMutex); purgeInst(gLittleQueue); }
+            // Reset Sandbox Reverb residual tail if present
+            {
+                std::lock_guard<std::mutex> slk(gSandboxMapMutex);
+                auto sit = gSandboxInstances.find(hdr.instance_id);
+                if (sit != gSandboxInstances.end() && sit->second)
+                    sit->second->resetState();
+            }
+            // Reset JSFX residual filter/delay state if present
+            {
+                auto inst = getOrCreateInstance(hdr.instance_id);
+                std::lock_guard<std::mutex> ilock(inst->mutex);
+                if (inst->fx) ysfx_init(inst->fx.get());
+            }
+            // Warm up CPU governor once per offline session (flagged with kFlagHeavyCore)
+            if ((hdr.flags & remotejsfx::kFlagHeavyCore) != 0) {
+                const auto tEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(90);
+                volatile float acc = 0.1234f;
+                while (std::chrono::steady_clock::now() < tEnd) {
+                    for (int k = 0; k < 2048; ++k)
+                        acc = acc * 0.99991f + 0.00017f;
+                }
+                (void)acc;
+            }
+            sendPacket(fd, remotejsfx::MsgType::OfflineReady, remotejsfx::kFlagOffline, hdr.instance_id, nullptr, 0);
         } else if (type == remotejsfx::MsgType::AudioReq && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
             const bool isSandboxRev = (hdr.flags & remotejsfx::kFlagSandboxReverb) != 0;
             auto inst = getOrCreateInstance(hdr.instance_id);
@@ -677,13 +711,22 @@ void handleMuxConnection(int fd) {
             job.payload = std::move(payload);
 
             const bool heavy = (hdr.flags & remotejsfx::kFlagHeavyCore) != 0;
+            auto pushSafe = [](std::deque<DspJob>& q, DspJob&& j) {
+                const bool isOff = (j.flags & remotejsfx::kFlagOffline) != 0;
+                if (!isOff && q.size() >= 48) {
+                    for (auto it = q.begin(); it != q.end(); ++it) {
+                        if ((it->flags & remotejsfx::kFlagOffline) == 0) { q.erase(it); break; }
+                    }
+                }
+                q.push_back(std::move(j));
+            };
             if (heavy) {
                 size_t qLen = 0;
-                { std::lock_guard<std::mutex> lock(gBigQMutex); if (gBigQueue.size() >= 48) gBigQueue.pop_front(); gBigQueue.push_back(std::move(job)); qLen = gBigQueue.size(); }
+                { std::lock_guard<std::mutex> lock(gBigQMutex); pushSafe(gBigQueue, std::move(job)); qLen = gBigQueue.size(); }
                 gBigQCV.notify_one();
                 if (qLen >= 1) gLittleQCV.notify_one();
             } else {
-                { std::lock_guard<std::mutex> lock(gLittleQMutex); if (gLittleQueue.size() >= 48) gLittleQueue.pop_front(); gLittleQueue.push_back(std::move(job)); }
+                { std::lock_guard<std::mutex> lock(gLittleQMutex); pushSafe(gLittleQueue, std::move(job)); }
                 gLittleQCV.notify_one();
             }
             payload = std::vector<uint8_t>();
@@ -714,13 +757,22 @@ void handleMuxConnection(int fd) {
                         job.payload.assign(payload.data() + off + sizeof(sh),
                                            payload.data() + off + sizeof(sh) + sh.payload_len);
                         const bool heavy = (sh.flags & remotejsfx::kFlagHeavyCore) != 0;
+                        auto pushBatchSafe = [](std::deque<DspJob>& q, DspJob&& j) {
+                            const bool isOff = (j.flags & remotejsfx::kFlagOffline) != 0;
+                            if (!isOff && q.size() >= 48) {
+                                for (auto it = q.begin(); it != q.end(); ++it) {
+                                    if ((it->flags & remotejsfx::kFlagOffline) == 0) { q.erase(it); break; }
+                                }
+                            }
+                            q.push_back(std::move(j));
+                        };
                         if (heavy) {
                             size_t qLen = 0;
-                            { std::lock_guard<std::mutex> lock(gBigQMutex); if (gBigQueue.size() >= 48) gBigQueue.pop_front(); gBigQueue.push_back(std::move(job)); qLen = gBigQueue.size(); }
+                            { std::lock_guard<std::mutex> lock(gBigQMutex); pushBatchSafe(gBigQueue, std::move(job)); qLen = gBigQueue.size(); }
                             gBigQCV.notify_one();
                             if (qLen >= 1) gLittleQCV.notify_one();
                         } else {
-                            { std::lock_guard<std::mutex> lock(gLittleQMutex); if (gLittleQueue.size() >= 48) gLittleQueue.pop_front(); gLittleQueue.push_back(std::move(job)); }
+                            { std::lock_guard<std::mutex> lock(gLittleQMutex); pushBatchSafe(gLittleQueue, std::move(job)); }
                             gLittleQCV.notify_one();
                         }
                     }

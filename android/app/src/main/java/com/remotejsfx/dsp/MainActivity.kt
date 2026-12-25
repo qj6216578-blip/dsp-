@@ -120,6 +120,9 @@ class MainActivity : AppCompatActivity() {
     private var prevAppCpuMs = 0L
     private var prevAppWallMs = 0L
     private var appCpuPct = 0.0
+    private var cachedUsbAttached = false
+    private var lastUsbCheckMs = 0L
+    private val statusDotDrawable = GradientDrawable().apply { shape = GradientDrawable.OVAL }
     private var lastBtnClickMs = 0L
     private var drawerExpanded = false
     private var activeTab = 0 // 0=Radar, 1=PAZ, 2=Sandbox
@@ -183,10 +186,15 @@ class MainActivity : AppCompatActivity() {
             if (stats.size >= 9) {
                 val running = stats[0] > 0.5
                 val connected = stats[1] > 0.5
-                val usbAttached = try {
-                    val um = getSystemService(Context.USB_SERVICE) as? UsbManager
-                    um?.accessoryList?.isNotEmpty() == true
-                } catch (_: Throwable) { false }
+                val nowWallCheck = SystemClock.elapsedRealtime()
+                if (nowWallCheck - lastUsbCheckMs >= 1000L) {
+                    lastUsbCheckMs = nowWallCheck
+                    cachedUsbAttached = try {
+                        val um = getSystemService(Context.USB_SERVICE) as? UsbManager
+                        um?.accessoryList?.isNotEmpty() == true
+                    } catch (_: Throwable) { false }
+                }
+                val usbAttached = cachedUsbAttached
                 val aoaActive = DspForegroundService.aoaConnected || usbAttached
                 val cpuLoad = stats[2]
                 val headroom = max(0.0, 100.0 - cpuLoad)
@@ -210,9 +218,9 @@ class MainActivity : AppCompatActivity() {
                     running -> Color.parseColor("#FFC107")
                     else -> Color.parseColor("#64748B")
                 }
-                statusDot.background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(dotCol)
+                statusDotDrawable.setColor(dotCol)
+                if (statusDot.background !== statusDotDrawable) {
+                    statusDot.background = statusDotDrawable
                 }
                 if (running != dspIsRunning) {
                     dspIsRunning = running
@@ -239,10 +247,11 @@ class MainActivity : AppCompatActivity() {
                     prevAppCpuMs = nowCpuMs
                     prevAppWallMs = nowWallMs
                 }
-                val totalDspPct = max(cpuLoad, appCpuPct)
+                // Report true audio DSP load (keeps idle UI/radar rendering off the DSP readout)
+                val totalDspPct = cpuLoad
                 compactBarText.text = String.format(
                     Locale.US,
-                    "%s  DSP %.1f%%  %.2fms  %dT",
+                    "%s DSP %.1f%% %.2fms %dT",
                     linkTag, totalDspPct, latencyMs, instances
                 )
 
@@ -509,8 +518,10 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(18, 18).apply { marginEnd = 14 }
         }
         compactBarText = TextView(this).apply {
-            text = "OFF  DSP 0.0%  0.00ms  0T"
-            textSize = 13f
+            text = "OFF DSP 0.0% 0.00ms 0T"
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#E6EDF3"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)

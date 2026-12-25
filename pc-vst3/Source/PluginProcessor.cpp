@@ -62,6 +62,7 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
         },
         [this](bool ok) {
             scriptConfirmedOnPhone_.store(ok);
+            if (ok) { lastScriptAckMs_ = juce::Time::currentTimeMillis(); takeoverDiagLogged_ = false; }
             RJ_LOG("SCRIPT_ACK", "inst=" + juce::String(instanceId_) + " ok=" + juce::String(ok ? 1 : 0));
             if (ok)
                 remotejsfx::GlobalScheduler::instance().reportScriptLoadGrace(
@@ -423,6 +424,17 @@ void RemoteJSFXProcessor::timerCallback()
 
     wantAndroid_.store(dec.useAndroid);
     preWarmLocal_.store(dec.preWarmLocal);
+    if (scriptConfirmedOnPhone_.load() && !activeRouteAndroid_.load() && !takeoverDiagLogged_
+        && lastScriptAckMs_ > 0 && (st.nowMs - lastScriptAckMs_) > 1200)
+    {
+        takeoverDiagLogged_ = true;
+        RJ_LOG("TAKEOVER_WAIT", "inst=" + juce::String(instanceId_)
+            + " want=" + juce::String(wantAndroid_.load() ? 1 : 0)
+            + " rxQ=" + juce::String(rxFifo_.getNumReady())
+            + " cd=" + juce::String(reSyncCooldown_)
+            + " warm=" + juce::String(warmupBlocksLeft_)
+            + " sil=" + juce::String(inputSilent_.load() ? 1 : 0));
+    }
     useDoubleTransport_.store(dec.useDoublePrecision);
     isHeavyTrack_.store(dec.coreClass == 1);
 
@@ -752,12 +764,13 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         mux.reportTrackPower(instanceId_, static_cast<remotejsfx::MultiplexedTransport::TrackRole>(rawRole), meanPwr, meterNowMs);
     }
     const bool meterOnlyFlag = meterOnlyMode_.load(std::memory_order_relaxed);
-    if (meterOnlyFlag && !isNonRealtime()) mux.markMeterOnlyActive(meterNowMs);
+    if (meterOnlyFlag && !isOffline) mux.markMeterOnlyActive(meterNowMs);
     // Strictly honor the PC '频谱/响度' checkbox: never auto-stream meters from unchecked track/reverb instances.
+    // Keep Spectrum & Loudness metering ACTIVE during offline export so full-song LUFS/TP/spectrum stay live.
     const bool doMeter = meterOnlyFlag;
-    const bool doMon   = phoneMonitorEnabled_.load(std::memory_order_relaxed)
+    const bool doMon   = !isOffline && phoneMonitorEnabled_.load(std::memory_order_relaxed)
                       && (meterOnlyFlag || !mux.isAnyMeterOnlyActive(meterNowMs));
-    if ((doMeter || doMon) && mux.isConnected() && !isNonRealtime())
+    if ((doMeter || doMon) && mux.isConnected())
     {
         if (static_cast<int>(meterL_.size()) < numSamples)
         {
@@ -865,8 +878,14 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     if (reportedLatencySamples_ != juce::jmax(0, localDelayLen_))
         updateReportedLatency();
 
-    // --- OFFLINE RENDER: Synchronous uncompressed 64-bit double processing on Android ---
-    // Delayed by exact localDelayLen_ samples so host PDC aligns sample-accurately with backing tracks.
+    // Reset offline flag cleanly on falling edge so a second export always starts fresh!
+    if (!isOffline && offlineWasActive_)
+        offlineWasActive_ = false;
+
+    // --- OFFLINE RENDER: Strictly locked on Android (NO fall-through to online/PC!) ---
+    // Sends OFFLINE_PREPARE before block 0 to clear residual tail & warm up CPU.
+    // Sandbox Reverb uses 32-bit float (matches internal engine, half AOA packet size).
+    // Regular JSFX uses uncompressed 64-bit double.
     if (isOffline && connReady)
     {
         if (!offlineWasActive_)
@@ -875,22 +894,58 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 std::fill(offlineDelayBuf_[static_cast<size_t>(ch)].begin(), offlineDelayBuf_[static_cast<size_t>(ch)].end(), 0.0);
             offlineDelayWritePos_ = 0;
             offlineWasActive_ = true;
+            const bool prepOk = mux.prepareOfflineSync(instanceId_, 1500);
+            RJ_LOG("OFFLINE_PREP", "inst=" + juce::String(instanceId_) + " ok=" + juce::String(prepOk ? 1 : 0));
         }
+        const bool sendDouble = !isReverbMode;
         const size_t cnt = static_cast<size_t>(numSamples * useCh);
-        if (txPackD_.size() < cnt) txPackD_.resize(cnt);
-        for (int i = 0; i < numSamples; ++i)
-            for (int ch = 0; ch < useCh; ++ch)
-                txPackD_[static_cast<size_t>(i * useCh + ch)] = localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)];
+        const void* txPtr = nullptr;
+        size_t txBytes = 0;
+        if (sendDouble)
+        {
+            if (txPackD_.size() < cnt) txPackD_.resize(cnt);
+            for (int i = 0; i < numSamples; ++i)
+                for (int ch = 0; ch < useCh; ++ch)
+                    txPackD_[static_cast<size_t>(i * useCh + ch)] = localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)];
+            txPtr = txPackD_.data();
+            txBytes = cnt * sizeof(double);
+        }
+        else
+        {
+            if (txPackF_.size() < cnt) txPackF_.resize(cnt);
+            for (int i = 0; i < numSamples; ++i)
+                for (int ch = 0; ch < useCh; ++ch)
+                    txPackF_[static_cast<size_t>(i * useCh + ch)] = static_cast<float>(localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)]);
+            txPtr = txPackF_.data();
+            txBytes = cnt * sizeof(float);
+        }
 
         std::vector<uint8_t> syncOut;
-        if (mux.processOfflineSync(instanceId_, curSeq, numSamples, useCh,
-                                   isHeavyTrack_.load() || isReverbMode,
-                                   txPackD_.data(), cnt * sizeof(double), syncOut, 800,
-                                   isReverbMode ? remotejsfx::kFlagSandboxReverb : 0))
+        bool gotOffline = false;
+        const int64_t startWaitMs = juce::Time::currentTimeMillis();
+        int retryCount = 0;
+        while (!gotOffline && mux.isConnected() && (juce::Time::currentTimeMillis() - startWaitMs) < 30000)
         {
-            const auto* outD = reinterpret_cast<const double*>(syncOut.data());
-            const size_t availSamples = syncOut.size() / (sizeof(double) * 2);
+            gotOffline = mux.processOfflineSync(instanceId_, curSeq, numSamples, useCh,
+                                                isHeavyTrack_.load() || isReverbMode,
+                                                txPtr, txBytes, syncOut, 2500,
+                                                isReverbMode ? remotejsfx::kFlagSandboxReverb : 0,
+                                                sendDouble);
+            if (!gotOffline && mux.isConnected())
+            {
+                ++retryCount;
+                RJ_LOG("OFFLINE_RETRY", "inst=" + juce::String(instanceId_) + " seq=" + juce::String(curSeq)
+                    + " retry=" + juce::String(retryCount));
+            }
+        }
+
+        if (gotOffline)
+        {
+            const size_t elemSz = sendDouble ? sizeof(double) : sizeof(float);
+            const size_t availSamples = syncOut.size() / (elemSz * 2);
             const int copyN = juce::jmin(numSamples, static_cast<int>(availSamples));
+            const auto* outD = sendDouble ? reinterpret_cast<const double*>(syncOut.data()) : nullptr;
+            const auto* outF = sendDouble ? nullptr : reinterpret_cast<const float*>(syncOut.data());
             const int dStride = juce::jmax(1, localDelayLen_) + 1;
             for (int i = 0; i < numSamples; ++i)
             {
@@ -900,7 +955,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                     double inS = 0.0;
                     if (i < copyN)
                     {
-                        double s = outD[static_cast<size_t>(i * 2 + ch)];
+                        double s = sendDouble ? outD[static_cast<size_t>(i * 2 + ch)]
+                                              : static_cast<double>(outF[static_cast<size_t>(i * 2 + ch)]);
                         inS = std::isfinite(s) ? juce::jlimit(-2.0, 2.0, s) : 0.0;
                     }
                     auto& ring = offlineDelayBuf_[static_cast<size_t>(juce::jmin(ch, 1))];
@@ -909,11 +965,22 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 }
                 offlineDelayWritePos_ = (offlineDelayWritePos_ + 1) % dStride;
             }
-            useDoubleTransport_.store(true);
+            useDoubleTransport_.store(sendDouble);
             activeRouteAndroid_.store(true);
             crossfadeMix_ = 1.0f;
             return;
         }
+
+        // Safety exit only on physical disconnect or 30s hard timeout — NEVER fall through to online/PC!
+        buffer.clear();
+        activeRouteAndroid_.store(false);
+        {
+            std::lock_guard<std::mutex> lock(metaMutex_);
+            exportWarning_ = "Offline export interrupted: phone disconnected or timed out.";
+        }
+        RJ_LOG("OFFLINE_ABORT", "inst=" + juce::String(instanceId_) + " seq=" + juce::String(curSeq)
+            + " conn=" + juce::String(mux.isConnected() ? 1 : 0));
+        return;
     }
 
     // --- ONLINE REAL-TIME MIXING: 32-bit float + bit-exact lossless compression ---
@@ -1044,9 +1111,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     if (activeSend && !remoteReady && warmupBlocksLeft_ == 0 && rxPrimed_.load())
     {
         ++missStreak_;
-        if (missStreak_ >= 6)
+        if (missStreak_ >= 8)
         {
-            reSyncCooldown_ = 12; // ~0.5s at 2048/48kHz to clear Android worker queues
+            reSyncCooldown_ = 8; // gentler cooldown (~0.34s at 2048/48kHz) so cold-start hiccups recover fast
             missStreak_ = 0;
             lateHoldStreak_ = 0;
             rxPrimed_.store(false);
@@ -1189,6 +1256,15 @@ void RemoteJSFXProcessor::getStateInformation(juce::MemoryBlock& destData)
         state.setProperty("scriptPath", loadedScriptPath_, nullptr);
         state.setProperty("scriptSource", loadedScriptSource_, nullptr);
     }
+    state.setProperty("sandboxEnabled", sandboxEnabled_.load(std::memory_order_relaxed), nullptr);
+    {
+        std::lock_guard<std::mutex> lock(sandboxStateMutex_);
+        if (hasSavedSandboxParams_)
+        {
+            juce::MemoryBlock mb(&savedSandboxParams_, sizeof(savedSandboxParams_));
+            state.setProperty("sandboxParamsB64", mb.toBase64Encoding(), nullptr);
+        }
+    }
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
     copyXmlToBinary(*xml, destData);
 }
@@ -1206,6 +1282,18 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
             loadedScriptSource_ = tree.getProperty("scriptSource", "").toString();
         }
         apvts.replaceState(tree);
+        sandboxEnabled_.store(static_cast<bool>(tree.getProperty("sandboxEnabled", false)), std::memory_order_relaxed);
+        const auto b64 = tree.getProperty("sandboxParamsB64", "").toString();
+        if (b64.isNotEmpty())
+        {
+            juce::MemoryBlock mb;
+            if (mb.fromBase64Encoding(b64) && mb.getSize() == sizeof(remotejsfx::SandboxParamsPayload))
+            {
+                std::lock_guard<std::mutex> lock(sandboxStateMutex_);
+                std::memcpy(&savedSandboxParams_, mb.getData(), sizeof(remotejsfx::SandboxParamsPayload));
+                hasSavedSandboxParams_ = true;
+            }
+        }
         if (loadedScriptSource_.isNotEmpty())
         {
             juce::File f(loadedScriptPath_);
