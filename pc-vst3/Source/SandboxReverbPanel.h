@@ -2038,24 +2038,67 @@ private:
                     const float hy = juce::jlimit(0.0f, ceilAtZ(hz), oy + dy * bestT);
                     const float d1 = distSoFar + bestT;
 
-                    const juce::Colour lineCol = (b == 0) ? juce::Colour(0xfff59e0b) : juce::Colour(0xff38bdf8);
-                    // Static ray lines intentionally removed in expanded Z view — only animated particles run in space.
-
-                    // Draw animated audio-reactive glowing particles along this segment
+                    // Static ray lines intentionally removed in expanded Z view — draw unified comet-tail particles matching floorplan!
+                    const float roomSpan = juce::jmax(p.width, p.depth);
+                    const float baseTail = juce::jlimit(1.2f, 5.2f, roomSpan * 0.42f);
+                    const float d0 = distSoFar;
                     for (const auto& pl : pulses_) {
+                        const float inten = juce::jlimit(0.08f, 1.0f, pl.intensity);
+                        const float tailLen = baseTail * (0.55f + 0.65f * inten);
                         const float sHead = pl.dist;
-                        if (sHead < distSoFar || sHead > d1) continue;
-                        const float uSeg = juce::jlimit(0.0f, 1.0f, (sHead - distSoFar) / juce::jmax(0.01f, bestT));
-                        const float px = toZx(oz + (hz - oz) * uSeg);
-                        const float py = toZy(oy + (hy - oy) * uSeg);
-                        const float inten = juce::jlimit(0.15f, 1.0f, pl.intensity);
-                        const float bounceAtt = (b == 0) ? 1.0f : (b == 1 ? 0.65f : 0.42f);
-                        const float glowR = (3.5f + 3.0f * inten) * bounceAtt;
-                        const float coreR = (1.6f + 1.3f * inten) * bounceAtt;
-                        g.setColour(lineCol.withAlpha(0.36f * bounceAtt * inten));
-                        g.fillEllipse(px - glowR, py - glowR, glowR * 2.0f, glowR * 2.0f);
-                        g.setColour(lineCol.interpolatedWith(juce::Colours::white, 0.45f).withAlpha(0.92f * bounceAtt));
-                        g.fillEllipse(px - coreR, py - coreR, coreR * 2.0f, coreR * 2.0f);
+                        const float sTail = sHead - tailLen;
+                        if (sHead < d0 || sTail > d1) continue;
+
+                        const juce::Colour paleDir = pl.isR ? juce::Colour(0xfffecdd3) : juce::Colour(0xfffef08a);
+                        const juce::Colour deepDir = pl.isR ? juce::Colour(0xffe11d48) : juce::Colour(0xffd97706);
+                        const juce::Colour dirCol = paleDir.interpolatedWith(deepDir, inten);
+                        const juce::Colour refCol = juce::Colour(0xffbae6fd).interpolatedWith(juce::Colour(0xff0284c7), inten);
+                        const float distFade = std::pow(juce::jlimit(0.0f, 1.0f, 1.0f - (sHead / juce::jmax(0.1f, pl.maxDist))), 1.65f);
+                        const float alphaGain = (0.18f + 0.34f * inten) * distFade;
+                        if (alphaGain < 0.02f) continue;
+
+                        // Bounce ripple ring (matching floorplan)
+                        if (b < 3 && sHead >= d1 && sHead <= d1 + tailLen * 0.45f) {
+                            const float k = (sHead - d1) / (tailLen * 0.45f);
+                            const float rad = (2.5f + 2.0f * inten) + k * (7.0f + 7.0f * inten);
+                            g.setColour(refCol.withAlpha((1.0f - k) * 0.50f * alphaGain));
+                            g.drawEllipse(toZx(hz) - rad, toZy(hy) - rad, rad * 2.0f, rad * 2.0f, 1.0f + 0.9f * inten);
+                        }
+
+                        // 5-step tapered comet tail (matching floorplan)
+                        const float ov0 = juce::jmax(d0, sTail);
+                        const float ov1 = juce::jmin(d1, sHead);
+                        const juce::Colour baseCol = (b == 0) ? dirCol : refCol;
+                        if (ov1 > ov0 && bestT > 1e-4f) {
+                            const float bounceAtt = (b == 0) ? 1.0f : (b == 1 ? 0.52f : 0.24f);
+                            const int steps = 5;
+                            for (int st = 0; st < steps; ++st) {
+                                const float sa = ov0 + (ov1 - ov0) * (static_cast<float>(st) / steps);
+                                const float sb = ov0 + (ov1 - ov0) * (static_cast<float>(st + 1) / steps);
+                                const float fa = (sa - d0) / bestT;
+                                const float fb = (sb - d0) / bestT;
+                                const float life = juce::jlimit(0.0f, 1.0f, (sb - sTail) / tailLen);
+                                g.setColour(baseCol.withAlpha(life * life * bounceAtt * 0.85f * alphaGain));
+                                g.drawLine(toZx(oz + (hz - oz) * fa), toZy(oy + (hy - oy) * fa),
+                                           toZx(oz + (hz - oz) * fb), toZy(oy + (hy - oy) * fb),
+                                           (0.6f + 0.5f * inten) * (0.5f + 0.5f * distFade) + life * (0.7f + 0.6f * inten));
+                            }
+                        }
+
+                        // Glowing halo + bright white-tinted head core (matching floorplan)
+                        if (sHead >= d0 && sHead <= d1 && bestT > 1e-4f) {
+                            const float fh = (sHead - d0) / bestT;
+                            const float px = toZx(oz + (hz - oz) * fh);
+                            const float py = toZy(oy + (hy - oy) * fh);
+                            const float bounceAtt = (b == 0) ? 1.0f : (b == 1 ? 0.56f : 0.28f);
+                            const float szScale = (0.55f + 0.45f * distFade) * (0.65f + 0.35f * bounceAtt);
+                            const float haloR = (3.2f + 3.2f * inten) * szScale;
+                            const float coreR = (1.3f + 1.2f * inten) * szScale;
+                            g.setColour(baseCol.withAlpha(0.42f * bounceAtt * alphaGain));
+                            g.fillEllipse(px - haloR, py - haloR, haloR * 2.0f, haloR * 2.0f);
+                            g.setColour(baseCol.interpolatedWith(juce::Colours::white, 0.35f + 0.35f * (1.0f - inten)).withAlpha(0.95f * bounceAtt * alphaGain));
+                            g.fillEllipse(px - coreR, py - coreR, coreR * 2.0f, coreR * 2.0f);
+                        }
                     }
 
                     const float nd = dz * nz + dy * ny;

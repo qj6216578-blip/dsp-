@@ -168,12 +168,14 @@ public:
         const int64_t nowMs = juce::Time::currentTimeMillis();
         const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs || nowMs < dev.playbackWakeGraceUntilMs);
 
-        if (rttMs > 0.5f && rttMs < 500.0f)
+        if (rttMs > 0.5f && rttMs < 500.0f && !(inGrace && rttMs > 120.0f))
         {
+            // Clamp extreme single-block wake-up spikes so Reverb wake jitter doesn't starve ordinary plugins
+            const float effRtt = (dev.ewmaRttMs > 0.1f) ? std::min(rttMs, dev.ewmaRttMs + 40.0f) : rttMs;
             if (dev.ewmaRttMs <= 0.1f)
-                dev.ewmaRttMs = rttMs;
+                dev.ewmaRttMs = effRtt;
             else
-                dev.ewmaRttMs = dev.ewmaRttMs * 0.88f + rttMs * 0.12f;
+                dev.ewmaRttMs = dev.ewmaRttMs * 0.88f + effRtt * 0.12f;
 
             // Learn rolling minimum healthy baseline RTT (BBR RTprop), ignoring extreme fluke low outliers.
             const float minValidBase = dev.isAoaLink ? 8.0f : 5.0f;
@@ -811,6 +813,25 @@ private:
                         + " bw=" + juce::String(dev.ewmaBandwidthMBs, 1) + "/" + juce::String(dev.safeBandwidthMBs, 1) + "MB/s"
                         + " qDelay=" + juce::String(ewmaQDelay, 1) + "ms"
                         + (congDanger ? " [CONG]" : (bwDanger ? " [BW]" : " [CPU]")));
+                }
+                else if (nowMs - dev.lastSkipLogMs >= 3000)
+                {
+                    bool hasWaitingTrack = false;
+                    for (const auto& kv : tracks_)
+                        if (kv.second.port == port && kv.second.connected && !kv.second.targetAndroid && !kv.second.isOfflineRender)
+                            { hasWaitingTrack = true; break; }
+                    if (hasWaitingTrack)
+                    {
+                        dev.lastSkipLogMs = nowMs;
+                        RJ_LOG("AI_SKIP", "reason=overloaded therm=" + juce::String(thermalDanger ? 1 : 0)
+                            + " mem=" + juce::String(memDanger ? 1 : 0)
+                            + " bw=" + juce::String(bwDanger ? 1 : 0)
+                            + " cong=" + juce::String(congDanger ? 1 : 0)
+                            + " load=" + juce::String(dev.ewmaLoad, 1)
+                            + " pred=" + juce::String(predictedLoad, 1)
+                            + " ceil=" + juce::String(dev.safeLoadCeiling, 1)
+                            + " qDelay=" + juce::String(ewmaQDelay, 1));
+                    }
                 }
             }
             else if (!thermalDanger && !memDanger && !congDanger

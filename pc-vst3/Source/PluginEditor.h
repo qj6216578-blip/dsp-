@@ -81,6 +81,7 @@ private:
     ysfx_config_u gfxConfig_;
     ysfx_u gfxFx_;
     bool hasGfx_{ false };
+    bool gfxMouseDragging_{ false };
     int gfxTickCounter_{ 0 };
     int targetGfxW_{ 640 };
     int targetGfxH_{ 180 };

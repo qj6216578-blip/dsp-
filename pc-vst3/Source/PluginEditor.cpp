@@ -52,9 +52,9 @@ void RemoteJSFXEditor::GfxCanvas::forwardMouse(const juce::MouseEvent& e, float 
 }
 
 void RemoteJSFXEditor::GfxCanvas::mouseMove(const juce::MouseEvent& e) { forwardMouse(e, 0.0f, 0.0f); }
-void RemoteJSFXEditor::GfxCanvas::mouseDown(const juce::MouseEvent& e) { grabKeyboardFocus(); forwardMouse(e, 0.0f, 0.0f); }
+void RemoteJSFXEditor::GfxCanvas::mouseDown(const juce::MouseEvent& e) { owner_.gfxMouseDragging_ = true; grabKeyboardFocus(); forwardMouse(e, 0.0f, 0.0f); }
 void RemoteJSFXEditor::GfxCanvas::mouseDrag(const juce::MouseEvent& e) { forwardMouse(e, 0.0f, 0.0f); }
-void RemoteJSFXEditor::GfxCanvas::mouseUp(const juce::MouseEvent& e)   { forwardMouse(e, 0.0f, 0.0f); }
+void RemoteJSFXEditor::GfxCanvas::mouseUp(const juce::MouseEvent& e)   { owner_.gfxMouseDragging_ = false; forwardMouse(e, 0.0f, 0.0f); }
 
 void RemoteJSFXEditor::GfxCanvas::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
 {
@@ -456,6 +456,32 @@ void RemoteJSFXEditor::reloadGfxEffect()
         }
         if (sanitized != scriptSource)
         {
+            // Temp compat file lives in tempDir, so rewrite relative filename:N,relPath entries
+            // to absolute paths pointing to the original script folder so PNG sprites load cleanly!
+            const juce::File origDir = juce::File(scriptPath).getParentDirectory();
+            if (origDir.isDirectory())
+            {
+                juce::StringArray lines = juce::StringArray::fromLines(sanitized);
+                for (int li = 0; li < lines.size(); ++li)
+                {
+                    const auto trimmed = lines[li].trimStart();
+                    if (trimmed.startsWithIgnoreCase("filename:"))
+                    {
+                        const int comma = lines[li].indexOfChar(',');
+                        if (comma > 0)
+                        {
+                            const auto rel = lines[li].substring(comma + 1).trim();
+                            if (rel.isNotEmpty() && !juce::File::isAbsolutePath(rel))
+                            {
+                                const juce::File absF = origDir.getChildFile(rel);
+                                if (absF.existsAsFile())
+                                    lines.set(li, lines[li].substring(0, comma + 1) + absF.getFullPathName());
+                            }
+                        }
+                    }
+                }
+                sanitized = lines.joinIntoString("\n");
+            }
             auto compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
                                   .getChildFile("remotejsfx_ui_compat.jsfx");
             compatFile.replaceWithText(sanitized);
@@ -731,11 +757,20 @@ void RemoteJSFXEditor::timerCallback()
 
     if (hasGfx_ && gfxFx_ && gfxCanvas_.getWidth() > 0 && gfxCanvas_.getHeight() > 0)
     {
+        std::array<ysfx_real, RemoteJSFXProcessor::kMaxSliders> preRunSliders{};
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
         {
-            ysfx_real procVal = static_cast<ysfx_real>(processor_.getSliderRawValue(i));
-            if (std::abs(ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i)) - procVal) > 1e-5)
-                ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i), procVal);
+            const ysfx_real curVal = ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i));
+            preRunSliders[static_cast<size_t>(i)] = curVal;
+            if (!gfxMouseDragging_)
+            {
+                const ysfx_real procVal = static_cast<ysfx_real>(processor_.getSliderRawValue(i));
+                if (std::abs(curVal - procVal) > 1e-5)
+                {
+                    ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i), procVal);
+                    preRunSliders[static_cast<size_t>(i)] = procVal;
+                }
+            }
         }
 
         int nSamples = 0;
@@ -792,15 +827,13 @@ void RemoteJSFXEditor::timerCallback()
         }
 
         uint64_t changed = ysfx_fetch_slider_changes(gfxFx_.get()) | ysfx_fetch_slider_automations(gfxFx_.get());
-        if (changed != 0)
+        for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
         {
-            for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
+            const ysfx_real val = ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i));
+            const bool directMoved = gfxMouseDragging_ && (std::abs(val - preRunSliders[static_cast<size_t>(i)]) > 1e-5);
+            if (((changed & (uint64_t(1) << i)) != 0) || directMoved)
             {
-                if ((changed & (uint64_t(1) << i)) != 0)
-                {
-                    ysfx_real val = ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i));
-                    processor_.setSliderRawValueFromUi(i, static_cast<float>(val));
-                }
+                processor_.setSliderRawValueFromUi(i, static_cast<float>(val));
             }
         }
 

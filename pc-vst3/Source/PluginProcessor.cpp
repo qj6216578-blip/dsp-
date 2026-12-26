@@ -1403,6 +1403,8 @@ void RemoteJSFXProcessor::getStateInformation(juce::MemoryBlock& destData)
         state.setProperty("scriptSource", loadedScriptSource_, nullptr);
     }
     state.setProperty("sandboxEnabled", sandboxEnabled_.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("meterOnlyMode", meterOnlyMode_.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("phoneMonitorEnabled", phoneMonitorEnabled_.load(std::memory_order_relaxed), nullptr);
     {
         std::lock_guard<std::mutex> lock(sandboxStateMutex_);
         if (hasSavedSandboxParams_)
@@ -1429,6 +1431,18 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
         }
         apvts.replaceState(tree);
         sandboxEnabled_.store(static_cast<bool>(tree.getProperty("sandboxEnabled", false)), std::memory_order_relaxed);
+        meterOnlyMode_.store(static_cast<bool>(tree.getProperty("meterOnlyMode", false)), std::memory_order_relaxed);
+        phoneMonitorEnabled_.store(static_cast<bool>(tree.getProperty("phoneMonitorEnabled", false)), std::memory_order_relaxed);
+        for (int i = 0; i < kMaxSliders; ++i)
+        {
+            if (auto* p = apvts.getParameter("slider_" + juce::String(i)))
+            {
+                const float norm = p->getValue();
+                pendingParamValues_[static_cast<size_t>(i)].store(norm);
+                pendingParamDirty_[static_cast<size_t>(i)].store(true);
+                localParamDirty_[static_cast<size_t>(i)].store(true);
+            }
+        }
         const auto b64 = tree.getProperty("sandboxParamsB64", "").toString();
         if (b64.isNotEmpty())
         {
