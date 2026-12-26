@@ -144,6 +144,9 @@ public:
         if (!enabled) {
             std::lock_guard<std::mutex> lk(mutex_);
             clearBuffersLocked();
+            lastUsedGpu_.store(false, std::memory_order_relaxed);
+            lastRayCount_.store(0, std::memory_order_relaxed);
+            lastGpuMs_.store(0.0f, std::memory_order_relaxed);
         }
     }
 
@@ -781,6 +784,53 @@ private:
         }
     }
 
+    // Physically realistic [yBot, yTop] meters matching PC UI kItemCatalog[12] & getItemHeightRange()
+    static void inferObstacleHeightRange(const Params::ObstacleSpec& ob, float ceilH, float& yBot, float& yTop) {
+        if (ob.isCeil) {
+            // Chandelier hanging from ceiling
+            yBot = std::max(0.5f, ceilH - 0.75f);
+            yTop = ceilH;
+            return;
+        }
+        if (ob.shape == 0) {
+            // Floor-to-ceiling structural pillar/column
+            yBot = 0.0f;
+            yTop = ceilH;
+            return;
+        }
+        const float maxR = std::max(ob.rx, ob.rz);
+        const float minR = std::min(ob.rx, ob.rz);
+        switch (ob.mat) {
+            case 0: // Concrete / metal vehicle
+                yBot = 0.0f;
+                yTop = (maxR >= 1.80f) ? 1.48f : ceilH; // Car = 1.48m sedan height
+                break;
+            case 1: // Tile / ceramic bathroom fixtures
+                if (maxR >= 0.65f && minR >= 0.32f) { yBot = 0.0f; yTop = 0.58f; } // Bathtub
+                else if (ob.rx >= 0.29f && ob.rz <= 0.33f) { yBot = 0.0f; yTop = 0.85f; } // Sink/Vanity
+                else { yBot = 0.0f; yTop = 0.72f; } // Toilet
+                break;
+            case 3: // Wood furniture (coffee table hasClutter=true, cabinet=false)
+                yBot = 0.0f;
+                yTop = ob.hasClutter ? 0.45f : 1.85f;
+                break;
+            case 4: // Glass partition vs wall-mounted TV
+                if (ob.rz < 0.045f) { yBot = 0.0f; yTop = 2.00f; } // Glass partition
+                else { yBot = 0.85f; yTop = 1.65f; } // Wall-mounted TV
+                break;
+            case 6: // Fabric/curtain-class soft furniture (bed vs sofa)
+                if (ob.rz >= 0.85f) { yBot = 0.0f; yTop = 0.58f; } // Bed
+                else { yBot = 0.0f; yTop = 0.82f; } // Sofa
+                break;
+            default:
+                yBot = 0.0f;
+                yTop = 1.10f;
+                break;
+        }
+        yTop = std::min(yTop, ceilH);
+        yBot = std::clamp(yBot, 0.0f, std::max(0.0f, yTop - 0.10f));
+    }
+
     // True 3D Fibonacci-sphere ray-traced ER bounces (walls + floor + ceiling shape + obstacles + air absorption)
     void addUnifiedRayReflectionsLocked(float sx, float sy, float sz, bool fromRight,
                                         float wallReflLow, float wallReflHigh,
@@ -841,6 +891,12 @@ private:
                 gp.obsMeta[i * 4 + 1] = static_cast<float>(ob.shape);
                 gp.obsMeta[i * 4 + 2] = static_cast<float>(ob.mat);
                 gp.obsMeta[i * 4 + 3] = ob.isCeil ? 1.0f : 0.0f;
+                float yBot = 0.0f, yTop = params_.height;
+                inferObstacleHeightRange(ob, params_.height, yBot, yTop);
+                gp.obsHeight[i * 4 + 0] = yBot;
+                gp.obsHeight[i * 4 + 1] = yTop;
+                gp.obsHeight[i * 4 + 2] = 0.0f;
+                gp.obsHeight[i * 4 + 3] = 0.0f;
             }
             for (int i = 0; i < kMaxMaterials; ++i) {
                 const auto& m = getMaterial(i);
@@ -956,56 +1012,90 @@ private:
                         }
                     }
 
-                    // Custom multi-shape obstacles (vertical prism/cylinder approximation)
-                    if (params_.customObsCount > 0) {
-                        for (int oi = 0; oi < params_.customObsCount; ++oi) {
-                            const auto& ob = params_.customObs[oi];
-                            if (ob.isCeil) continue;
-                            float t2d = 1e9f, nx = 0.0f, nz = 0.0f;
-                            bool hit = false;
-                            if (ob.shape == 0) {
-                                const float rad = std::max(0.12f, 0.5f * (ob.rx + ob.rz));
-                                const float lx = ox - ob.x, lz = oz - ob.z;
-                                const float b = lx * hdx + lz * hdz;
-                                const float c = lx * lx + lz * lz - rad * rad;
-                                const float disc = b * b - c;
+                }
+
+                // True 3D height-bounded custom obstacles (cylinder + caps, or rotated 3D OBB with [yBot, yTop])
+                if (params_.customObsCount > 0) {
+                    for (int oi = 0; oi < params_.customObsCount; ++oi) {
+                        const auto& ob = params_.customObs[oi];
+                        float yBot = 0.0f, yTop = params_.height;
+                        inferObstacleHeightRange(ob, params_.height, yBot, yTop);
+                        if (yTop <= yBot + 0.02f) continue;
+                        if (ob.shape == 0) {
+                            const float rad = std::max(0.12f, 0.5f * (ob.rx + ob.rz));
+                            const float relX = ox - ob.x, relZ = oz - ob.z;
+                            const float a = dx * dx + dz * dz;
+                            if (a > 1e-6f) {
+                                const float b = relX * dx + relZ * dz;
+                                const float c = relX * relX + relZ * relZ - rad * rad;
+                                const float disc = b * b - a * c;
                                 if (disc >= 0.0f) {
-                                    const float tt = -b - std::sqrt(disc);
-                                    if (tt > 1e-3f) { t2d = tt; nx = (lx + hdx * tt) / rad; nz = (lz + hdz * tt) / rad; hit = true; }
-                                }
-                            } else {
-                                const float ca = std::cos(ob.angle), sa = std::sin(ob.angle);
-                                const float lx = (ox - ob.x) * ca + (oz - ob.z) * sa;
-                                const float lz = -(ox - ob.x) * sa + (oz - ob.z) * ca;
-                                const float ldx = hdx * ca + hdz * sa;
-                                const float ldz = -hdx * sa + hdz * ca;
-                                const float rx = std::max(0.08f, ob.rx), rz = std::max(0.08f, ob.rz);
-                                float tMin = -1e9f, tMax = 1e9f, lnx = 0.0f, lnz = 0.0f;
-                                if (std::fabs(ldx) > 1e-5f) {
-                                    float t1 = (-rx - lx) / ldx, t2 = (rx - lx) / ldx;
-                                    float sn = -1.0f; if (t1 > t2) { std::swap(t1, t2); sn = 1.0f; }
-                                    if (t1 > tMin) { tMin = t1; lnx = sn; lnz = 0.0f; }
-                                    tMax = std::min(tMax, t2);
-                                } else if (std::fabs(lx) > rx) { tMax = -1.0f; }
-                                if (std::fabs(ldz) > 1e-5f) {
-                                    float t1 = (-rz - lz) / ldz, t2 = (rz - lz) / ldz;
-                                    float sn = -1.0f; if (t1 > t2) { std::swap(t1, t2); sn = 1.0f; }
-                                    if (t1 > tMin) { tMin = t1; lnx = 0.0f; lnz = sn; }
-                                    tMax = std::min(tMax, t2);
-                                } else if (std::fabs(lz) > rz) { tMax = -1.0f; }
-                                if (tMax >= tMin && tMin > 1e-3f) {
-                                    t2d = tMin;
-                                    nx = lnx * ca - lnz * sa;
-                                    nz = lnx * sa + lnz * ca;
-                                    hit = true;
+                                    const float t = (-b - std::sqrt(disc)) / a;
+                                    if (t > 1e-3f && t < bestT) {
+                                        const float hyHit = oy + dy * t;
+                                        if (hyHit >= yBot && hyHit <= yTop) {
+                                            bestT = t;
+                                            hitNx = (relX + dx * t) / rad;
+                                            hitNy = 0.0f;
+                                            hitNz = (relZ + dz * t) / rad;
+                                            hitKind = 2; hitObsIdx = oi;
+                                        }
+                                    }
                                 }
                             }
-                            if (hit) {
-                                const float t3d = t2d * invH;
-                                if (t3d < bestT) {
-                                    bestT = t3d; hitNx = nx; hitNy = 0.0f; hitNz = nz;
-                                    hitKind = 2; hitObsIdx = oi;
+                            if (std::fabs(dy) > 1e-4f) {
+                                const float tb = (yBot - oy) / dy;
+                                if (tb > 1e-3f && tb < bestT) {
+                                    const float hxB = ox + dx * tb - ob.x;
+                                    const float hzB = oz + dz * tb - ob.z;
+                                    if (hxB * hxB + hzB * hzB <= rad * rad) {
+                                        bestT = tb; hitNx = 0.0f; hitNy = -1.0f; hitNz = 0.0f;
+                                        hitKind = 2; hitObsIdx = oi;
+                                    }
                                 }
+                                const float tt = (yTop - oy) / dy;
+                                if (tt > 1e-3f && tt < bestT) {
+                                    const float hxT = ox + dx * tt - ob.x;
+                                    const float hzT = oz + dz * tt - ob.z;
+                                    if (hxT * hxT + hzT * hzT <= rad * rad) {
+                                        bestT = tt; hitNx = 0.0f; hitNy = 1.0f; hitNz = 0.0f;
+                                        hitKind = 2; hitObsIdx = oi;
+                                    }
+                                }
+                            }
+                        } else {
+                            const float ca = std::cos(ob.angle), sa = std::sin(ob.angle);
+                            const float relX = ox - ob.x, relZ = oz - ob.z;
+                            const float lx = relX * ca + relZ * sa;
+                            const float lz = -relX * sa + relZ * ca;
+                            const float ldx = dx * ca + dz * sa;
+                            const float ldz = -dx * sa + dz * ca;
+                            const float rx = std::max(0.08f, ob.rx), rz = std::max(0.08f, ob.rz);
+                            float tMin = -1e9f, tMax = 1e9f, lnx = 0.0f, lny = 0.0f, lnz = 0.0f;
+                            if (std::fabs(ldx) > 1e-5f) {
+                                float t1 = (-rx - lx) / ldx, t2 = (rx - lx) / ldx;
+                                float sn = -1.0f; if (t1 > t2) { std::swap(t1, t2); sn = 1.0f; }
+                                if (t1 > tMin) { tMin = t1; lnx = sn; lny = 0.0f; lnz = 0.0f; }
+                                tMax = std::min(tMax, t2);
+                            } else if (std::fabs(lx) > rx) { tMax = -1.0f; }
+                            if (std::fabs(dy) > 1e-5f) {
+                                float t1 = (yBot - oy) / dy, t2 = (yTop - oy) / dy;
+                                float sn = -1.0f; if (t1 > t2) { std::swap(t1, t2); sn = 1.0f; }
+                                if (t1 > tMin) { tMin = t1; lnx = 0.0f; lny = sn; lnz = 0.0f; }
+                                tMax = std::min(tMax, t2);
+                            } else if (oy < yBot || oy > yTop) { tMax = -1.0f; }
+                            if (std::fabs(ldz) > 1e-5f) {
+                                float t1 = (-rz - lz) / ldz, t2 = (rz - lz) / ldz;
+                                float sn = -1.0f; if (t1 > t2) { std::swap(t1, t2); sn = 1.0f; }
+                                if (t1 > tMin) { tMin = t1; lnx = 0.0f; lny = 0.0f; lnz = sn; }
+                                tMax = std::min(tMax, t2);
+                            } else if (std::fabs(lz) > rz) { tMax = -1.0f; }
+                            if (tMax >= tMin && tMin > 1e-3f && tMin < bestT) {
+                                bestT = tMin;
+                                hitNx = lnx * ca - lnz * sa;
+                                hitNy = lny;
+                                hitNz = lnx * sa + lnz * ca;
+                                hitKind = 2; hitObsIdx = oi;
                             }
                         }
                     }

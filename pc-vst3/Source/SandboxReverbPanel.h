@@ -297,15 +297,15 @@ public:
         canvas_->setBounds(area);
 
         auto r1 = cadBar.removeFromTop(24);
-        selWallMatBtn_.setBounds(r1.removeFromLeft(96)); r1.removeFromLeft(4);
-        addWinBtn_.setBounds(r1.removeFromLeft(48)); r1.removeFromLeft(3);
-        addGlassDoorBtn_.setBounds(r1.removeFromLeft(66)); r1.removeFromLeft(3);
-        addDoorwayBtn_.setBounds(r1.removeFromLeft(52)); r1.removeFromLeft(3);
-        curtainBtn_.setBounds(r1.removeFromLeft(68)); r1.removeFromLeft(3);
-        openRatioBtn_.setBounds(r1.removeFromLeft(68)); r1.removeFromLeft(3);
-        delOpeningBtn_.setBounds(r1.removeFromLeft(56)); r1.removeFromLeft(4);
-        delObsBtn_.setBounds(r1.removeFromLeft(56)); r1.removeFromLeft(4);
-        resetSceneBtn_.setBounds(r1.removeFromLeft(48));
+        selWallMatBtn_.setBounds(r1.removeFromLeft(88)); r1.removeFromLeft(3);
+        addWinBtn_.setBounds(r1.removeFromLeft(42)); r1.removeFromLeft(2);
+        addGlassDoorBtn_.setBounds(r1.removeFromLeft(58)); r1.removeFromLeft(2);
+        addDoorwayBtn_.setBounds(r1.removeFromLeft(48)); r1.removeFromLeft(2);
+        curtainBtn_.setBounds(r1.removeFromLeft(58)); r1.removeFromLeft(2);
+        openRatioBtn_.setBounds(r1.removeFromLeft(58)); r1.removeFromLeft(2);
+        delOpeningBtn_.setBounds(r1.removeFromLeft(50)); r1.removeFromLeft(2);
+        delObsBtn_.setBounds(r1.removeFromLeft(50)); r1.removeFromLeft(2);
+        resetSceneBtn_.setBounds(r1.removeFromLeft(46));
         cadBar.removeFromTop(3);
         const int nItems = static_cast<int>(itemBtns_.size());
         if (nItems > 0) {
@@ -453,6 +453,35 @@ private:
         { u8"\u67F1\u5B50",     0, 0, false, false, false, false, 0.45f, 0.45f, 0.18f, 2.00f, 0.18f, 2.00f, 0x01E8 },
         { u8"\u6C7D\u8F66",     1, 0, false, false, false, false, 0.92f, 2.30f, 0.85f, 1.05f, 2.00f, 2.65f, 0x00C0 }
     };
+
+    // Physically realistic [yBot, yTop] meters per catalog item for Z-Y elevation & ray collisions
+    static void getItemHeightRange(int catIdx, bool isCeil, int shape, float ceilH, float& yBot, float& yTop) {
+        if (isCeil) {
+            yBot = juce::jmax(0.5f, ceilH - 0.75f);
+            yTop = ceilH;
+            return;
+        }
+        if (shape == 0 && catIdx != 9) { // Pillar / column spans floor to ceiling
+            yBot = 0.0f; yTop = ceilH; return;
+        }
+        switch (catIdx) {
+            case 0:  yBot = 0.0f;  yTop = 0.72f; break; // Toilet
+            case 1:  yBot = 0.0f;  yTop = 0.85f; break; // Sink/Vanity
+            case 2:  yBot = 0.0f;  yTop = 0.58f; break; // Bathtub
+            case 3:  yBot = 0.0f;  yTop = 2.00f; break; // Glass partition
+            case 4:  yBot = 0.85f; yTop = 1.65f; break; // Wall-mounted TV
+            case 5:  yBot = 0.0f;  yTop = 0.82f; break; // Sofa
+            case 6:  yBot = 0.0f;  yTop = 0.58f; break; // Bed
+            case 7:  yBot = 0.0f;  yTop = 0.45f; break; // Coffee table
+            case 8:  yBot = 0.0f;  yTop = 1.85f; break; // Cabinet
+            case 9:  yBot = juce::jmax(0.5f, ceilH - 0.75f); yTop = ceilH; break; // Chandelier
+            case 10: yBot = 0.0f;  yTop = ceilH; break; // Pillar
+            case 11: yBot = 0.0f;  yTop = 1.48f; break; // Car (realistic sedan height, not 2.2m!)
+            default: yBot = 0.0f;  yTop = 1.10f; break;
+        }
+        yTop = juce::jmin(yTop, ceilH);
+        yBot = juce::jlimit(0.0f, juce::jmax(0.0f, yTop - 0.1f), yBot);
+    }
 
     void snapObsToWallIfNeeded(int idx, bool forceWallMount, bool allowWallSnap)
     {
@@ -1867,8 +1896,10 @@ private:
             const float availW = juce::jmax(120.0f, w - padL - padR);
             const float availH = juce::jmax(100.0f, h - padT - padB);
             const float sc = juce::jmin(availW / p.depth, availH / juce::jmax(3.5f, p.height * 1.15f));
+            const float aspect = p.depth / juce::jmax(1.0f, p.height);
+            const float yExag = (aspect > 5.0f) ? juce::jmin(2.2f, aspect / 4.2f) : 1.0f;
             const float rw = p.depth * sc;
-            const float rh = p.height * sc;
+            const float rh = juce::jmin(availH * 0.72f, p.height * sc * yExag);
             zRect_.setBounds(padL + (availW - rw) * 0.5f, padT + (availH - rh) * 0.55f, rw, rh);
 
             g.setColour(juce::Colour(0x1694a3b8));
@@ -1916,8 +1947,10 @@ private:
                 const float ox1 = toZx(p.obsZ[oi] + p.obsRz[oi]);
                 const float ow = juce::jmax(4.0f, ox1 - ox0);
                 const float ch = ceilAtZ(p.obsZ[oi]);
-                const float oyTop = isCeil ? toZy(ch) : (p.obsShape[oi] == 0 ? toZy(ch) : toZy(juce::jmin(ch * 0.65f, 2.2f)));
-                const float oyBot = isCeil ? toZy(juce::jmax(0.5f, ch - 0.9f)) : by;
+                float ybM = 0.0f, ytM = 1.0f;
+                SandboxReverbPanel::getItemHeightRange(owner_.obsCat_[oi], isCeil, p.obsShape[oi], ch, ybM, ytM);
+                const float oyTop = toZy(ytM);
+                const float oyBot = toZy(ybM);
                 const juce::Colour mc = matColour(p.obsMat[oi] & 0x0F);
                 g.setColour(mc.withAlpha(0.28f));
                 g.fillRect(ox0, oyTop, ow, juce::jmax(3.0f, oyBot - oyTop));
@@ -1962,14 +1995,51 @@ private:
                             }
                         }
                     }
+                    // Exact ray-AABB collision with projected obstacles in Z-Y (no pass-through!)
+                    for (int oi = 0; oi < p.obsCount; ++oi) {
+                        const bool isCeil = (p.obsMat[oi] & 0x80u) != 0;
+                        const float zMin = p.obsZ[oi] - p.obsRz[oi];
+                        const float zMax = p.obsZ[oi] + p.obsRz[oi];
+                        const float ch = ceilAtZ(p.obsZ[oi]);
+                        float yBot = 0.0f, yTop = 1.0f;
+                        SandboxReverbPanel::getItemHeightRange(owner_.obsCat_[oi], isCeil, p.obsShape[oi], ch, yBot, yTop);
+                        float tMin = 0.0f, tMax = bestT;
+                        float hitNz = 0.0f, hitNy = 0.0f;
+                        if (std::fabs(dz) < 1e-6f) {
+                            if (oz < zMin || oz > zMax) continue;
+                        } else {
+                            const float invD = 1.0f / dz;
+                            float t1 = (zMin - oz) * invD, t2 = (zMax - oz) * invD;
+                            float n1 = -1.0f;
+                            if (t1 > t2) { std::swap(t1, t2); n1 = 1.0f; }
+                            if (t1 > tMin) { tMin = t1; hitNz = n1; hitNy = 0.0f; }
+                            tMax = std::min(tMax, t2);
+                            if (tMin > tMax) continue;
+                        }
+                        if (std::fabs(dy) < 1e-6f) {
+                            if (oy < yBot || oy > yTop) continue;
+                        } else {
+                            const float invD = 1.0f / dy;
+                            float t1 = (yBot - oy) * invD, t2 = (yTop - oy) * invD;
+                            float n1 = -1.0f;
+                            if (t1 > t2) { std::swap(t1, t2); n1 = 1.0f; }
+                            if (t1 > tMin) { tMin = t1; hitNz = 0.0f; hitNy = n1; }
+                            tMax = std::min(tMax, t2);
+                            if (tMin > tMax) continue;
+                        }
+                        if (tMin > 1e-3f && tMin < bestT) {
+                            bestT = tMin;
+                            nz = hitNz;
+                            ny = hitNy;
+                        }
+                    }
                     if (bestT > 1e5f) break;
                     const float hz = juce::jlimit(0.0f, p.depth, oz + dz * bestT);
                     const float hy = juce::jlimit(0.0f, ceilAtZ(hz), oy + dy * bestT);
                     const float d1 = distSoFar + bestT;
 
                     const juce::Colour lineCol = (b == 0) ? juce::Colour(0xfff59e0b) : juce::Colour(0xff38bdf8);
-                    g.setColour(lineCol.withAlpha(segAlpha * 0.55f));
-                    g.drawLine(toZx(oz), toZy(oy), toZx(hz), toZy(hy), (b == 0) ? 1.55f : 1.05f);
+                    // Static ray lines intentionally removed in expanded Z view — only animated particles run in space.
 
                     // Draw animated audio-reactive glowing particles along this segment
                     for (const auto& pl : pulses_) {
@@ -1996,8 +2066,7 @@ private:
                 }
             }
 
-            g.setColour(juce::Colour(0x80e2e8f0));
-            g.drawLine(sx, sy, mx, my, 1.3f);
+            // Direct S->M static line removed so only particles fly through the space.
 
             g.setColour(juce::Colour(0xfff59e0b));
             g.fillEllipse(sx - 10.0f, sy - 10.0f, 20.0f, 20.0f);
@@ -2079,8 +2148,10 @@ private:
                 const float ox1 = toZx(p.obsZ[oi] + p.obsRz[oi]);
                 const float ow = juce::jmax(3.0f, ox1 - ox0);
                 const float ch = ceilAtZ(p.obsZ[oi]);
-                const float oyTop = isCeil ? toZy(ch) : (p.obsShape[oi] == 0 ? toZy(ch) : toZy(juce::jmin(ch * 0.65f, 2.2f)));
-                const float oyBot = isCeil ? toZy(juce::jmax(0.5f, ch - 0.9f)) : baseY;
+                float ybM = 0.0f, ytM = 1.0f;
+                SandboxReverbPanel::getItemHeightRange(owner_.obsCat_[oi], isCeil, p.obsShape[oi], ch, ybM, ytM);
+                const float oyTop = toZy(ytM);
+                const float oyBot = toZy(ybM);
                 const juce::Colour mc = matColour(p.obsMat[oi] & 0x0F);
                 g.setColour(isCeil ? mc.withAlpha(0.35f) : mc.withAlpha(0.55f));
                 g.fillRect(ox0, oyTop, ow, juce::jmax(2.0f, oyBot - oyTop));
@@ -2123,6 +2194,44 @@ private:
                         } else if (dz < -1e-4f && oz > zMax) {
                             const float t = (zMax - oz) / dz, hy = oy + dy * t;
                             if (t > 1e-3f && t < bestT && hy >= 0.0f && hy <= yTop) { bestT = t; nz = 1.0f; ny = 0.0f; }
+                        }
+                    }
+                    // Exact ray-AABB collision with projected obstacles in Z-Y (no pass-through!)
+                    for (int oi = 0; oi < p.obsCount; ++oi) {
+                        const bool isCeil = (p.obsMat[oi] & 0x80u) != 0;
+                        const float zMin = p.obsZ[oi] - p.obsRz[oi];
+                        const float zMax = p.obsZ[oi] + p.obsRz[oi];
+                        const float ch = ceilAtZ(p.obsZ[oi]);
+                        float yBot = 0.0f, yTop = 1.0f;
+                        SandboxReverbPanel::getItemHeightRange(owner_.obsCat_[oi], isCeil, p.obsShape[oi], ch, yBot, yTop);
+                        float tMin = 0.0f, tMax = bestT;
+                        float hitNz = 0.0f, hitNy = 0.0f;
+                        if (std::fabs(dz) < 1e-6f) {
+                            if (oz < zMin || oz > zMax) continue;
+                        } else {
+                            const float invD = 1.0f / dz;
+                            float t1 = (zMin - oz) * invD, t2 = (zMax - oz) * invD;
+                            float n1 = -1.0f;
+                            if (t1 > t2) { std::swap(t1, t2); n1 = 1.0f; }
+                            if (t1 > tMin) { tMin = t1; hitNz = n1; hitNy = 0.0f; }
+                            tMax = std::min(tMax, t2);
+                            if (tMin > tMax) continue;
+                        }
+                        if (std::fabs(dy) < 1e-6f) {
+                            if (oy < yBot || oy > yTop) continue;
+                        } else {
+                            const float invD = 1.0f / dy;
+                            float t1 = (yBot - oy) * invD, t2 = (yTop - oy) * invD;
+                            float n1 = -1.0f;
+                            if (t1 > t2) { std::swap(t1, t2); n1 = 1.0f; }
+                            if (t1 > tMin) { tMin = t1; hitNz = 0.0f; hitNy = n1; }
+                            tMax = std::min(tMax, t2);
+                            if (tMin > tMax) continue;
+                        }
+                        if (tMin > 1e-3f && tMin < bestT) {
+                            bestT = tMin;
+                            nz = hitNz;
+                            ny = hitNy;
                         }
                     }
                     if (bestT > 1e8f) break;

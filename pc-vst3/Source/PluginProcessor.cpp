@@ -137,6 +137,8 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
     offlineWasActive_ = false;
     prevTransportPlaying_ = false;
     lastTransportSample_ = -1;
+    minValidSeq_ = 0;
+    reverbResumeFadeSamples_ = 0;
     localDelayWritePos_ = 0;
     rxFifo_.reset();
     gfxFifo_.reset();
@@ -879,6 +881,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             lateHoldStreak_ = 0;
             missStreak_ = 0;
             reSyncCooldown_ = 0;
+            minValidSeq_ = curSeq; // Discard stale pre-stop in-flight packets silently
+            reverbResumeFadeSamples_ = isTransportPlaying ? 128 : 0;
         }
     }
 
@@ -1088,6 +1092,11 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             rxFifo_.prepareToRead(1, rStart1, rSize1, rStart2, rSize2);
             if (rSize1 <= 0) { rxFifo_.finishedRead(0); break; }
             const auto& outSlot = rxSlots_[static_cast<size_t>(rStart1)];
+            if (outSlot.seqId < minValidSeq_)
+            {
+                rxFifo_.finishedRead(1);
+                continue;
+            }
             if (outSlot.seqId < targetSeq)
             {
                 lastLag = static_cast<int>(curSeq - outSlot.seqId);
@@ -1147,7 +1156,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         ++missStreak_;
         if (missStreak_ >= 8)
         {
-            reSyncCooldown_ = 8; // gentler cooldown (~0.34s at 2048/48kHz) so cold-start hiccups recover fast
+            reSyncCooldown_ = isReverbMode ? 2 : 8; // faster recovery for Reverb (~85ms vs ~340ms dead drop)
             missStreak_ = 0;
             lateHoldStreak_ = 0;
             rxPrimed_.store(false);
@@ -1185,6 +1194,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     bool prevRoute = activeRouteAndroid_.exchange(nowAndroid);
     if (prevRoute != nowAndroid)
     {
+        if (nowAndroid)
+            reverbResumeFadeSamples_ = 128; // ~2.7ms @ 48kHz anti-click fade-in on resume
         if (!nowAndroid) mux.recordDrop();
         RJ_LOG("ROUTE", "inst=" + juce::String(instanceId_)
             + (nowAndroid ? " PC->Android" : " Android->PC")
@@ -1211,6 +1222,11 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             gRemote = std::sin(mix * kPiHalf);
         }
         const int readPos = (localDelayWritePos_ + 1) % dStride;
+        const double resumeGain = (remoteReady && reverbResumeFadeSamples_ > 0)
+            ? static_cast<double>(128 - reverbResumeFadeSamples_) / 128.0
+            : 1.0;
+        if (remoteReady && reverbResumeFadeSamples_ > 0)
+            --reverbResumeFadeSamples_;
         for (int ch = 0; ch < numOut; ++ch)
         {
             // localDelayBuf_ ONLY stores PC localOutD_ (or 0.0 when running on Android OR in Reverb mode,
@@ -1223,7 +1239,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             double remoteSample = localSample;
             if (remoteReady)
             {
-                remoteSample = remoteOutD_[static_cast<size_t>(ch * numSamples + i)];
+                remoteSample = remoteOutD_[static_cast<size_t>(ch * numSamples + i)] * resumeGain;
                 remoteShadowBuf_[static_cast<size_t>(ch)][static_cast<size_t>(i)] = remoteSample;
             }
             else if (usingMicroHold)

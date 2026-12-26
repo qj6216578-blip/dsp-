@@ -200,6 +200,8 @@ private:
     int lateHoldStreak_ = 0;
     int missStreak_ = 0;
     int reSyncCooldown_ = 0;
+    uint32_t minValidSeq_ = 0;
+    int reverbResumeFadeSamples_ = 0;
     int localDelayWritePos_ = 0;
     int localDelayLen_ = 0;
     int reportedLatencySamples_ = -1;

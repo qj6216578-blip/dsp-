@@ -812,8 +812,12 @@ void handleMuxConnection(int fd) {
             {
                 std::lock_guard<std::mutex> lk(gSandboxMapMutex);
                 auto& eng = getOrCreateSandboxLocked(hdr.instance_id);
-                eng.setParams(rp);
-                eng.setEnabled(sp.enabled != 0);
+                if (sp.enabled != 0) {
+                    eng.setParams(rp);
+                    eng.setEnabled(true);
+                } else {
+                    eng.setEnabled(false);
+                }
             }
             {
                 std::lock_guard<std::mutex> rl(gRemoteSandboxMutex);

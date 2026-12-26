@@ -50,6 +50,7 @@ public:
         int   opCurtain[kMaxOpenings];
         float obsPosRxRz[kMaxObstacles * 4];     // x=x, y=z, z=rx, w=rz
         float obsMeta[kMaxObstacles * 4];        // x=angle, y=shape, z=mat, w=isCeil
+        float obsHeight[kMaxObstacles * 4];      // x=yBot, y=yTop, z=0, w=0
         float matAlphaLow[kMaxMats];
         float matAlphaHigh[kMaxMats];
         float matScatter[kMaxMats];
@@ -178,6 +179,12 @@ public:
                 gp.obsMeta[i * 4 + 2],
                 gp.obsMeta[i * 4 + 3]
             };
+            ssbo.obsHeight[i] = {
+                gp.obsHeight[i * 4 + 0],
+                gp.obsHeight[i * 4 + 1],
+                0.0f,
+                0.0f
+            };
         }
         for (int i = 0; i < kMaxMats; ++i) {
             ssbo.mats[i] = { gp.matAlphaLow[i], gp.matAlphaHigh[i], gp.matScatter[i], 0.0f };
@@ -257,6 +264,7 @@ private:
         I4 opCurtain[kMaxOpenings];
         F4 obsPos[kMaxObstacles];
         F4 obsMeta[kMaxObstacles];
+        F4 obsHeight[kMaxObstacles];
         F4 mats[kMaxMats];
     };
 
@@ -333,8 +341,9 @@ layout(std430, binding = 0) readonly buffer SceneBuf {
     vec4 openings[8]; // wallIdx, t0, t1, openRatio
     ivec4 opCurtain[8];
     vec4 obsPos[12];  // x, z, rx, rz
-    vec4 obsMeta[12]; // angle, shape, mat, isCeil
-    vec4 mats[7];     // alphaLow, alphaHigh, scatter, 0
+    vec4 obsMeta[12];   // angle, shape, mat, isCeil
+    vec4 obsHeight[12]; // yBot, yTop, 0, 0
+    vec4 mats[7];       // alphaLow, alphaHigh, scatter, 0
 };
 
 // 256 bins * 8 uint32: [0]=hits, [1]=gainL, [2]=gainR, [3]=dampSum, [4]=shLSum, [5]=shRSum, [6]=itdSumBiased, [7]=reserved
@@ -465,64 +474,101 @@ void main() {
                     }
                 }
             }
-            for (int oi = 0; oi < nObs; ++oi) {
-                if (obsMeta[oi].w > 0.5) continue; // ceiling baffle handled in late diffusion
-                vec2 op = obsPos[oi].xy;
-                vec2 orad = max(vec2(0.08), obsPos[oi].zw);
-                int shape = int(obsMeta[oi].y + 0.5);
-                if (shape == 0) {
-                    float rad = max(0.12, 0.5 * (orad.x + orad.y));
-                    vec2 l = pos.xz - op;
-                    float b = dot(l, hd);
-                    float c = dot(l, l) - rad * rad;
-                    float disc = b * b - c;
+        }
+
+        // True 3D height-bounded custom obstacles (cylinder + caps, or rotated 3D OBB with [yBot, yTop])
+        for (int oi = 0; oi < nObs; ++oi) {
+            vec2 op = obsPos[oi].xy;
+            vec2 orad = max(vec2(0.08), obsPos[oi].zw);
+            float yBot = obsHeight[oi].x;
+            float yTop = obsHeight[oi].y;
+            if (yTop <= yBot + 0.02) continue;
+            int shape = int(obsMeta[oi].y + 0.5);
+            if (shape == 0) {
+                float rad = max(0.12, 0.5 * (orad.x + orad.y));
+                vec2 rel = pos.xz - op;
+                float a = dot(dir.xz, dir.xz);
+                if (a > 1e-6) {
+                    float b = dot(rel, dir.xz);
+                    float c = dot(rel, rel) - rad * rad;
+                    float disc = b * b - a * c;
                     if (disc >= 0.0) {
-                        float tt = -b - sqrt(disc);
-                        if (tt > 1e-3) {
-                            float t3d = tt * invH;
-                            if (t3d < bestT) {
-                                vec2 n2 = normalize(l + hd * tt);
-                                bestT = t3d; hitN = vec3(n2.x, 0.0, n2.y);
+                        float t = (-b - sqrt(disc)) / a;
+                        if (t > 1e-3 && t < bestT) {
+                            float hy = pos.y + dir.y * t;
+                            if (hy >= yBot && hy <= yTop) {
+                                vec2 n2 = normalize(rel + dir.xz * t);
+                                bestT = t; hitN = vec3(n2.x, 0.0, n2.y);
                                 hitKind = 2; hitObs = oi;
                             }
                         }
                     }
-                } else {
-                    float ang = obsMeta[oi].x;
-                    float ca = cos(ang), sa = sin(ang);
-                    vec2 rel = pos.xz - op;
-                    vec2 lp = vec2(rel.x * ca + rel.y * sa, -rel.x * sa + rel.y * ca);
-                    vec2 ld = vec2(hd.x * ca + hd.y * sa, -hd.x * sa + hd.y * ca);
-                    float tMin = -1e9, tMax = 1e9;
-                    vec2 ln = vec2(0.0);
-                    if (abs(ld.x) > 1e-5) {
-                        float t1 = (-orad.x - lp.x) / ld.x;
-                        float t2 = (orad.x - lp.x) / ld.x;
-                        float sn = -1.0;
-                        if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; sn = 1.0; }
-                        if (t1 > tMin) { tMin = t1; ln = vec2(sn, 0.0); }
-                        tMax = min(tMax, t2);
-                    } else if (abs(lp.x) > orad.x) {
-                        tMax = -1.0;
-                    }
-                    if (abs(ld.y) > 1e-5) {
-                        float t1 = (-orad.y - lp.y) / ld.y;
-                        float t2 = (orad.y - lp.y) / ld.y;
-                        float sn = -1.0;
-                        if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; sn = 1.0; }
-                        if (t1 > tMin) { tMin = t1; ln = vec2(0.0, sn); }
-                        tMax = min(tMax, t2);
-                    } else if (abs(lp.y) > orad.y) {
-                        tMax = -1.0;
-                    }
-                    if (tMax >= tMin && tMin > 1e-3) {
-                        float t3d = tMin * invH;
-                        if (t3d < bestT) {
-                            vec2 wn = vec2(ln.x * ca - ln.y * sa, ln.x * sa + ln.y * ca);
-                            bestT = t3d; hitN = vec3(wn.x, 0.0, wn.y);
+                }
+                if (abs(dir.y) > 1e-4) {
+                    // Bottom cap (e.g., chandelier underside)
+                    float tb = (yBot - pos.y) / dir.y;
+                    if (tb > 1e-3 && tb < bestT) {
+                        vec2 hp = pos.xz + dir.xz * tb - op;
+                        if (dot(hp, hp) <= rad * rad) {
+                            bestT = tb; hitN = vec3(0.0, -1.0, 0.0);
                             hitKind = 2; hitObs = oi;
                         }
                     }
+                    // Top cap
+                    float tt = (yTop - pos.y) / dir.y;
+                    if (tt > 1e-3 && tt < bestT) {
+                        vec2 hp = pos.xz + dir.xz * tt - op;
+                        if (dot(hp, hp) <= rad * rad) {
+                            bestT = tt; hitN = vec3(0.0, 1.0, 0.0);
+                            hitKind = 2; hitObs = oi;
+                        }
+                    }
+                }
+            } else {
+                float ang = obsMeta[oi].x;
+                float ca = cos(ang), sa = sin(ang);
+                vec2 rel = pos.xz - op;
+                vec3 lp = vec3(rel.x * ca + rel.y * sa, pos.y, -rel.x * sa + rel.y * ca);
+                vec3 ld = vec3(dir.x * ca + dir.z * sa, dir.y, -dir.x * sa + dir.z * ca);
+                float tMin = -1e9, tMax = 1e9;
+                vec3 ln = vec3(0.0);
+                // X slab
+                if (abs(ld.x) > 1e-5) {
+                    float t1 = (-orad.x - lp.x) / ld.x;
+                    float t2 = (orad.x - lp.x) / ld.x;
+                    float sn = -1.0;
+                    if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; sn = 1.0; }
+                    if (t1 > tMin) { tMin = t1; ln = vec3(sn, 0.0, 0.0); }
+                    tMax = min(tMax, t2);
+                } else if (abs(lp.x) > orad.x) {
+                    tMax = -1.0;
+                }
+                // Y slab [yBot, yTop]
+                if (abs(ld.y) > 1e-5) {
+                    float t1 = (yBot - lp.y) / ld.y;
+                    float t2 = (yTop - lp.y) / ld.y;
+                    float sn = -1.0;
+                    if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; sn = 1.0; }
+                    if (t1 > tMin) { tMin = t1; ln = vec3(0.0, sn, 0.0); }
+                    tMax = min(tMax, t2);
+                } else if (lp.y < yBot || lp.y > yTop) {
+                    tMax = -1.0;
+                }
+                // Z slab
+                if (abs(ld.z) > 1e-5) {
+                    float t1 = (-orad.y - lp.z) / ld.z;
+                    float t2 = (orad.y - lp.z) / ld.z;
+                    float sn = -1.0;
+                    if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; sn = 1.0; }
+                    if (t1 > tMin) { tMin = t1; ln = vec3(0.0, 0.0, sn); }
+                    tMax = min(tMax, t2);
+                } else if (abs(lp.z) > orad.y) {
+                    tMax = -1.0;
+                }
+                if (tMax >= tMin && tMin > 1e-3 && tMin < bestT) {
+                    vec2 wn = vec2(ln.x * ca - ln.z * sa, ln.x * sa + ln.z * ca);
+                    bestT = tMin; hitN = vec3(wn.x, ln.y, wn.y);
+                    hitKind = 2; hitObs = oi;
                 }
             }
         }

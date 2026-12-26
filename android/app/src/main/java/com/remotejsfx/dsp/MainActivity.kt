@@ -515,6 +515,7 @@ class MainActivity : AppCompatActivity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
+        hideSystemNavBar()
         checkBlackBoxExitInfo()
 
         val root = LinearLayout(this).apply {
@@ -946,6 +947,27 @@ class MainActivity : AppCompatActivity() {
             menuBtnView.background = makeMacPillDrawable(isDarkUi)
             menuBtnView.setTextColor(textCol)
         }
+    }
+
+    private fun hideSystemNavBar() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { ctrl ->
+                ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                ctrl.hide(WindowInsets.Type.navigationBars())
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                window.decorView.systemUiVisibility or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            )
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemNavBar()
     }
 
     private fun applySystemTheme(isDark: Boolean) {
