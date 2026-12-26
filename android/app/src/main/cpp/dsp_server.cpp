@@ -297,9 +297,11 @@ void decayIfIdle() {
     const int64_t last = gLastAudioMs.load(std::memory_order_relaxed);
     if (last > 0 && nowMs - last > 400) {
         gCpuLoadPct.store(0.0);
+        gSandboxCpuLoadPct.store(0.0);
         gJitterMs.store(0.0);
         gLastLatencyMs.store(0.0);
         gWindowProcMsSum.store(0.0);
+        gWindowStartMs.store(0);
     }
 }
 

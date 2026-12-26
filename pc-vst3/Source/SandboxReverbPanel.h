@@ -223,7 +223,9 @@ public:
         openRatioBtn_.onClick = [this] { stepSelectedOpeningRatio(); };
         delOpeningBtn_.onClick = [this] { deleteOpeningOnSelectedWall(); };
         delObsBtn_.onClick = [this] { deleteSelectedObstacle(); };
-        for (auto* b : { &selWallMatBtn_, &addWinBtn_, &addGlassDoorBtn_, &addDoorwayBtn_, &curtainBtn_, &openRatioBtn_, &delOpeningBtn_, &delObsBtn_ }) {
+        resetSceneBtn_.onClick = [this] { applyPreset(activePreset_); };
+        resetSceneBtn_.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff334155));
+        for (auto* b : { &selWallMatBtn_, &addWinBtn_, &addGlassDoorBtn_, &addDoorwayBtn_, &curtainBtn_, &openRatioBtn_, &delOpeningBtn_, &delObsBtn_, &resetSceneBtn_ }) {
             addAndMakeVisible(*b);
         }
         for (int i = 0; i < kCatalogCount; ++i) {
@@ -301,8 +303,9 @@ public:
         addDoorwayBtn_.setBounds(r1.removeFromLeft(52)); r1.removeFromLeft(3);
         curtainBtn_.setBounds(r1.removeFromLeft(68)); r1.removeFromLeft(3);
         openRatioBtn_.setBounds(r1.removeFromLeft(68)); r1.removeFromLeft(3);
-        delOpeningBtn_.setBounds(r1.removeFromLeft(56)); r1.removeFromLeft(6);
-        delObsBtn_.setBounds(r1.removeFromLeft(58));
+        delOpeningBtn_.setBounds(r1.removeFromLeft(56)); r1.removeFromLeft(4);
+        delObsBtn_.setBounds(r1.removeFromLeft(56)); r1.removeFromLeft(4);
+        resetSceneBtn_.setBounds(r1.removeFromLeft(48));
         cadBar.removeFromTop(3);
         const int nItems = static_cast<int>(itemBtns_.size());
         if (nItems > 0) {
@@ -659,6 +662,10 @@ private:
         params_.floorMat = pr.floorMat;
         params_.ceilMat = pr.ceilMat;
         params_.ceilShape = pr.ceilShape;
+        polyPts_ = { { 0.0f, 0.0f }, { 1.0f, 0.0f }, { 1.0f, 1.0f }, { 0.0f, 1.0f } };
+        params_.polyCount = 4;
+        params_.srcYaw = 0.0f;
+        params_.micYaw = 0.0f;
         params_.openingCount = 0;
         params_.obsCount = 0;
         selectedObs_ = -1;
@@ -1599,10 +1606,18 @@ private:
                 {
                     const float baseAim = std::atan2(std::cos(p.srcYaw), std::sin(p.srcYaw));
                     const float spread = juce::degreesToRadians(52.0f);
-                    const float frac = (numRays > 1) ? (static_cast<float>(r) / static_cast<float>(numRays - 1) - 0.5f) : 0.0f;
-                    const float angle = (r % 4 == 0)
-                        ? baseAim + frac * juce::MathConstants<float>::twoPi
-                        : baseAim + frac * spread * 2.0f;
+                    // Symmetric ray pattern: forward fan plus evenly balanced side/rear rays
+                    float angle = baseAim;
+                    if (numRays >= 6) {
+                        static constexpr float kSymOffsets[6] = { -1.0f, -0.52f, -0.17f, 0.17f, 0.52f, 1.0f };
+                        const float o = kSymOffsets[r % 6];
+                        angle = (std::fabs(o) >= 0.99f)
+                            ? baseAim + (o > 0.0f ? 1.0f : -1.0f) * juce::degreesToRadians(128.0f)
+                            : baseAim + o * spread * 1.8f;
+                    } else {
+                        const float frac = (numRays > 1) ? (static_cast<float>(r) / static_cast<float>(numRays - 1) - 0.5f) : 0.0f;
+                        angle = baseAim + frac * spread * 2.0f;
+                    }
                     float ox = em.x, oz = em.z;
                     float dx = std::cos(angle), dz = std::sin(angle);
                     float distSoFar = 0.0f;
@@ -1612,6 +1627,8 @@ private:
                     {
                         float bestT = 1e9f;
                         float hitNx = 0.0f, hitNz = 0.0f;
+                        int hitWallIdx = -1;
+                        float hitWallU = 0.0f;
                         for (int i = 0; i < nPoly; ++i)
                         {
                             const int j = (i + 1) % nPoly;
@@ -1628,6 +1645,8 @@ private:
                             if (t > 1e-3f && t < bestT && u >= 0.0f && u <= 1.0f)
                             {
                                 bestT = t;
+                                hitWallIdx = i;
+                                hitWallU = u;
                                 const float elen = std::hypot(ex, ez);
                                 if (elen > 1e-5f) { hitNx = -ez / elen; hitNz = ex / elen; }
                             }
@@ -1765,6 +1784,26 @@ private:
                             g.fillEllipse(hx - coreR, hz - coreR, coreR * 2.0f, coreR * 2.0f);
                         }
 
+                        // Open doorway / window escape: particle exits cleanly instead of bouncing off empty air
+                        if (!hitClutter && hitWallIdx >= 0)
+                        {
+                            bool escapedOut = false;
+                            for (int k = 0; k < p.openingCount; ++k)
+                            {
+                                if (static_cast<int>(p.openingWall[k]) == hitWallIdx
+                                    && hitWallU >= p.openingT0[k] && hitWallU <= p.openingT1[k])
+                                {
+                                    const uint8_t curt = p.openingCurtain[k];
+                                    const float orat = juce::jlimit(0.0f, 1.0f, p.openingOpen[k]);
+                                    if (curt != 2 && orat * (curt == 1 ? 0.55f : 1.0f) >= 0.45f)
+                                    {
+                                        escapedOut = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (escapedOut) break;
+                        }
                         const float dot = dx * hitNx + dz * hitNz;
                         if (dot > 0.0f) { hitNx = -hitNx; hitNz = -hitNz; }
                         const float ndot = dx * hitNx + dz * hitNz;
@@ -1860,18 +1899,102 @@ private:
             const float mx = lx + juce::jlimit(0.05f, 0.95f, p.micZ / p.depth) * rw;
             const float my = by - juce::jlimit(0.05f, 0.92f, p.micY / p.height) * rh;
 
-            const float fyHitX = sx + (mx - sx) * (p.srcY / juce::jmax(0.1f, p.srcY + p.micY));
-            g.setColour(juce::Colour(0x55f59e0b));
-            g.drawLine(sx, sy, fyHitX, by, 1.6f);
-            g.setColour(juce::Colour(0x3838bdf8));
-            g.drawLine(fyHitX, by, mx, my, 1.4f);
+            // Match ceiling height model with mini PIP (0=flat, 1=gable, 2=arch)
+            auto ceilAtZ = [&](float zm) -> float {
+                const float u = juce::jlimit(0.0f, 1.0f, zm / juce::jmax(0.5f, p.depth));
+                if (p.ceilShape == 1) return p.height * (0.88f + 0.24f * (1.0f - std::fabs(u - 0.5f) * 2.0f));
+                if (p.ceilShape == 2) return p.height * (0.92f + 0.22f * std::sin(u * 3.14159265f));
+                return p.height;
+            };
+            auto toZx = [&](float zm) { return lx + juce::jlimit(0.0f, 1.0f, zm / juce::jmax(0.5f, p.depth)) * rw; };
+            auto toZy = [&](float ym) { return by - juce::jlimit(0.0f, 1.25f, ym / juce::jmax(0.5f, p.height)) * rh; };
 
-            const float cY = (p.ceilShape == 0) ? ty : (0.5f * (ty + peakY));
-            const float cyHitX = sx + (mx - sx) * ((p.height - p.srcY) / juce::jmax(0.1f, (p.height - p.srcY) + (p.height - p.micY)));
-            g.setColour(juce::Colour(0x55f59e0b));
-            g.drawLine(sx, sy, cyHitX, cY, 1.6f);
-            g.setColour(juce::Colour(0x3838bdf8));
-            g.drawLine(cyHitX, cY, mx, my, 1.4f);
+            // Draw user-added obstacles projected onto Z-Y cross section (matches mini PIP)
+            for (int oi = 0; oi < p.obsCount; ++oi) {
+                const bool isCeil = (p.obsMat[oi] & 0x80u) != 0;
+                const float ox0 = toZx(p.obsZ[oi] - p.obsRz[oi]);
+                const float ox1 = toZx(p.obsZ[oi] + p.obsRz[oi]);
+                const float ow = juce::jmax(4.0f, ox1 - ox0);
+                const float ch = ceilAtZ(p.obsZ[oi]);
+                const float oyTop = isCeil ? toZy(ch) : (p.obsShape[oi] == 0 ? toZy(ch) : toZy(juce::jmin(ch * 0.65f, 2.2f)));
+                const float oyBot = isCeil ? toZy(juce::jmax(0.5f, ch - 0.9f)) : by;
+                const juce::Colour mc = matColour(p.obsMat[oi] & 0x0F);
+                g.setColour(mc.withAlpha(0.28f));
+                g.fillRect(ox0, oyTop, ow, juce::jmax(3.0f, oyBot - oyTop));
+                g.setColour(mc.withAlpha(0.68f));
+                g.drawRect(ox0, oyTop, ow, juce::jmax(3.0f, oyBot - oyTop), 1.0f);
+            }
+
+            // Full 10-ray multi-bounce Z-Y tracing + live animated particle pulses (matching floorplan!)
+            constexpr int kNumZRays = 10;
+            constexpr int kMaxZBounces = 4;
+            const float zMaxSpan = juce::jmax(6.0f, p.depth + p.height) * 2.1f;
+            for (int r = 0; r < kNumZRays; ++r) {
+                const float frac = (static_cast<float>(r) + 0.5f) / static_cast<float>(kNumZRays);
+                const float ang = (frac - 0.5f) * 2.0f * juce::MathConstants<float>::pi;
+                float oz = juce::jlimit(0.1f, p.depth - 0.1f, p.srcZ);
+                float oy = juce::jlimit(0.1f, ceilAtZ(oz) - 0.1f, p.srcY);
+                float dz = std::cos(ang), dy = std::sin(ang);
+                float distSoFar = 0.0f;
+                float segAlpha = 0.58f;
+
+                for (int b = 0; b < kMaxZBounces && distSoFar < zMaxSpan; ++b) {
+                    float bestT = 1e9f, nz = 0.0f, ny = 0.0f;
+                    if (dz < -1e-4f) { float t = -oz / dz; if (t > 1e-3f && t < bestT) { bestT = t; nz = 1.0f; ny = 0.0f; } }
+                    if (dz >  1e-4f) { float t = (p.depth - oz) / dz; if (t > 1e-3f && t < bestT) { bestT = t; nz = -1.0f; ny = 0.0f; } }
+                    if (dy < -1e-4f) { float t = -oy / dy; if (t > 1e-3f && t < bestT) { bestT = t; nz = 0.0f; ny = 1.0f; } }
+                    // Ceiling hit (supports flat / gable / arch)
+                    if (dy > 1e-4f || p.ceilShape != 0) {
+                        const float hHere = ceilAtZ(oz);
+                        float tCeil = (dy > 1e-4f) ? (hHere - oy) / dy : 1e9f;
+                        if (tCeil > 1e-3f && tCeil < bestT) {
+                            const float hzTest = juce::jlimit(0.0f, p.depth, oz + dz * tCeil);
+                            const float hAt = ceilAtZ(hzTest);
+                            if (dy > 1e-4f) {
+                                float t2 = (hAt - oy) / dy;
+                                if (t2 > 1e-3f && t2 < bestT) {
+                                    bestT = t2;
+                                    const float dh = ceilAtZ(juce::jlimit(0.0f, p.depth, hzTest + 0.08f))
+                                                   - ceilAtZ(juce::jlimit(0.0f, p.depth, hzTest - 0.08f));
+                                    const float inv = 1.0f / std::hypot(dh, 0.16f);
+                                    nz = dh * inv; ny = -0.16f * inv;
+                                }
+                            }
+                        }
+                    }
+                    if (bestT > 1e5f) break;
+                    const float hz = juce::jlimit(0.0f, p.depth, oz + dz * bestT);
+                    const float hy = juce::jlimit(0.0f, ceilAtZ(hz), oy + dy * bestT);
+                    const float d1 = distSoFar + bestT;
+
+                    const juce::Colour lineCol = (b == 0) ? juce::Colour(0xfff59e0b) : juce::Colour(0xff38bdf8);
+                    g.setColour(lineCol.withAlpha(segAlpha * 0.55f));
+                    g.drawLine(toZx(oz), toZy(oy), toZx(hz), toZy(hy), (b == 0) ? 1.55f : 1.05f);
+
+                    // Draw animated audio-reactive glowing particles along this segment
+                    for (const auto& pl : pulses_) {
+                        const float sHead = pl.dist;
+                        if (sHead < distSoFar || sHead > d1) continue;
+                        const float uSeg = juce::jlimit(0.0f, 1.0f, (sHead - distSoFar) / juce::jmax(0.01f, bestT));
+                        const float px = toZx(oz + (hz - oz) * uSeg);
+                        const float py = toZy(oy + (hy - oy) * uSeg);
+                        const float inten = juce::jlimit(0.15f, 1.0f, pl.intensity);
+                        const float bounceAtt = (b == 0) ? 1.0f : (b == 1 ? 0.65f : 0.42f);
+                        const float glowR = (3.5f + 3.0f * inten) * bounceAtt;
+                        const float coreR = (1.6f + 1.3f * inten) * bounceAtt;
+                        g.setColour(lineCol.withAlpha(0.36f * bounceAtt * inten));
+                        g.fillEllipse(px - glowR, py - glowR, glowR * 2.0f, glowR * 2.0f);
+                        g.setColour(lineCol.interpolatedWith(juce::Colours::white, 0.45f).withAlpha(0.92f * bounceAtt));
+                        g.fillEllipse(px - coreR, py - coreR, coreR * 2.0f, coreR * 2.0f);
+                    }
+
+                    const float nd = dz * nz + dy * ny;
+                    dz -= 2.0f * nd * nz; dy -= 2.0f * nd * ny;
+                    oz = hz + nz * 1e-3f; oy = hy + ny * 1e-3f;
+                    distSoFar = d1;
+                    segAlpha *= 0.62f;
+                }
+            }
 
             g.setColour(juce::Colour(0x80e2e8f0));
             g.drawLine(sx, sy, mx, my, 1.3f);
@@ -1931,8 +2054,8 @@ private:
             path.startNewSubPath(ix, baseY);
             if (p.ceilShape == 0) { path.lineTo(ix, wallTopY); path.lineTo(ix + iw, wallTopY); }
             else if (p.ceilShape == 1) { path.lineTo(ix, wallTopY + 4); path.lineTo(ix + iw * 0.5f, peakY); path.lineTo(ix + iw, wallTopY + 4); }
-            else if (p.ceilShape == 2) { path.lineTo(ix, peakY); path.lineTo(ix + iw, wallTopY + 8); }
-            else { path.lineTo(ix, wallTopY + 8); path.quadraticTo(ix + iw * 0.5f, peakY - 5, ix + iw, wallTopY + 8); }
+            else if (p.ceilShape == 2) { path.lineTo(ix, wallTopY + 8); path.quadraticTo(ix + iw * 0.5f, peakY - 5, ix + iw, wallTopY + 8); }
+            else { path.lineTo(ix, peakY); path.lineTo(ix + iw, wallTopY + 8); }
             path.lineTo(ix + iw, baseY);
             path.closeSubPath();
             g.setColour(juce::Colour(0xff38bdf8));
@@ -1942,8 +2065,8 @@ private:
             auto ceilAtZ = [&](float zm) -> float {
                 const float u = juce::jlimit(0.0f, 1.0f, zm / juce::jmax(0.5f, p.depth));
                 if (p.ceilShape == 1) return p.height * (0.80f + 0.35f * (1.0f - std::fabs(u - 0.5f) * 2.0f));
-                if (p.ceilShape == 2) return p.height * (1.15f - 0.35f * u);
-                if (p.ceilShape == 3) return p.height * (0.82f + 0.32f * std::sin(u * 3.14159265f));
+                if (p.ceilShape == 2) return p.height * (0.82f + 0.32f * std::sin(u * 3.14159265f));
+                if (p.ceilShape == 3) return p.height * (1.15f - 0.35f * u);
                 return p.height;
             };
             auto toZx = [&](float zm) { return ix + juce::jlimit(0.0f, 1.0f, zm / juce::jmax(0.5f, p.depth)) * iw; };
@@ -2074,7 +2197,7 @@ private:
     juce::Slider clutterSlider_, wetSlider_;
     juce::TextButton qualityBtn_;
     juce::TextButton selWallMatBtn_, addWinBtn_{juce::String::fromUTF8(u8"+\u7A97")}, addGlassDoorBtn_{juce::String::fromUTF8(u8"+\u73BB\u7483\u95E8")}, addDoorwayBtn_{juce::String::fromUTF8(u8"+\u95E8\u6D1E")};
-    juce::TextButton curtainBtn_, openRatioBtn_, delOpeningBtn_{juce::String::fromUTF8(u8"\u5220\u5F00\u53E3")}, delObsBtn_{juce::String::fromUTF8(u8"\u5220\u5BB6\u5177")};
+    juce::TextButton curtainBtn_, openRatioBtn_, delOpeningBtn_{juce::String::fromUTF8(u8"\u5220\u5F00\u53E3")}, delObsBtn_{juce::String::fromUTF8(u8"\u5220\u5BB6\u5177")}, resetSceneBtn_{juce::String::fromUTF8(u8"\u590D\u539F")};
     std::vector<std::unique_ptr<juce::TextButton>> itemBtns_;
     int selectedWall_ = 0;
     int selectedObs_ = -1;
