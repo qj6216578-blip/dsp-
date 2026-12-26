@@ -152,6 +152,9 @@ private:
     std::atomic<bool> isHeavyTrack_{ false };
     std::atomic<bool> scriptSyncedOnConn_{ false };
     std::atomic<bool> scriptConfirmedOnPhone_{ false };
+    std::atomic<int> scriptRetryCount_{ 0 };
+    std::atomic<int64_t> nextScriptRetryMs_{ 0 };
+    static constexpr int kMaxScriptRetries = 3;
     uint32_t lastSyncedEpoch_ = 0;
     std::atomic<float> localCostMs_{ 0.1f };
     std::atomic<float> androidCostMs_{ 0.0f };

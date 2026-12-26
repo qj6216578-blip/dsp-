@@ -35,12 +35,9 @@ void RemoteJSFXEditor::GfxCanvas::forwardMouse(const juce::MouseEvent& e, float 
     if (!owner_.gfxFx_ || !owner_.hasGfx_)
         return;
 
-    auto scale = 1.0;
-    if (ysfx_gfx_wants_retina(owner_.gfxFx_.get()))
-    {
-        if (auto* disp = juce::Desktop::getInstance().getDisplays().getDisplayForRect(getScreenBounds()))
-            scale = disp->scale;
-    }
+    // Keep ysfx @gfx at 1:1 logical scale to prevent oversized/cropped corner rendering on macOS Retina
+    // (e.g. ReEQ.jsfx) and keep mouse hit-testing aligned with drawn pixels.
+    const double scale = 1.0;
 
     int32_t x = static_cast<int32_t>(e.position.x * scale);
     int32_t y = static_cast<int32_t>(e.position.y * scale);
@@ -422,8 +419,54 @@ void RemoteJSFXEditor::reloadGfxEffect()
     ysfx_set_sample_rate(gfxFx_.get(), sr > 0.0 ? sr : 48000.0);
     ysfx_set_block_size(gfxFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
 
-    if (ysfx_load_file(gfxFx_.get(), targetFile.getFullPathName().toRawUTF8(), 0) &&
-        ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize))
+    bool gfxOk = ysfx_load_file(gfxFx_.get(), targetFile.getFullPathName().toRawUTF8(), 0) &&
+                 ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
+    if (!gfxOk && scriptSource.contains("slider_automate"))
+    {
+        // Fallback for REAPER 6.74+ 2-arg slider_automate(mask, 1) rejected by jpcima/ysfx
+        juce::String sanitized;
+        int pos = 0;
+        const int slen = scriptSource.length();
+        while (pos < slen)
+        {
+            const int idx = scriptSource.indexOf(pos, "slider_automate");
+            if (idx < 0) { sanitized += scriptSource.substring(pos); break; }
+            sanitized += scriptSource.substring(pos, idx);
+            int p = idx + 15;
+            while (p < slen && (scriptSource[p] == ' ' || scriptSource[p] == '\t')) ++p;
+            if (p < slen && scriptSource[p] == '(')
+            {
+                int depth = 0, commaIdx = -1, closeIdx = -1;
+                for (int j = p; j < slen; ++j)
+                {
+                    const juce::juce_wchar ch = scriptSource[j];
+                    if (ch == '(') ++depth;
+                    else if (ch == ')') { --depth; if (depth == 0) { closeIdx = j; break; } }
+                    else if (ch == ',' && depth == 1 && commaIdx < 0) commaIdx = j;
+                }
+                if (closeIdx > p && commaIdx > p)
+                {
+                    sanitized += "slider_automate" + scriptSource.substring(idx + 15, commaIdx) + ")";
+                    pos = closeIdx + 1;
+                    continue;
+                }
+            }
+            sanitized += "slider_automate";
+            pos = idx + 15;
+        }
+        if (sanitized != scriptSource)
+        {
+            auto compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getChildFile("remotejsfx_ui_compat.jsfx");
+            compatFile.replaceWithText(sanitized);
+            gfxFx_.reset(ysfx_new(gfxConfig_.get()));
+            ysfx_set_sample_rate(gfxFx_.get(), sr > 0.0 ? sr : 48000.0);
+            ysfx_set_block_size(gfxFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
+            gfxOk = ysfx_load_file(gfxFx_.get(), compatFile.getFullPathName().toRawUTF8(), 0) &&
+                    ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
+        }
+    }
+    if (gfxOk)
     {
         ysfx_init(gfxFx_.get());
         hasGfx_ = ysfx_has_section(gfxFx_.get(), ysfx_section_gfx);
@@ -723,12 +766,9 @@ void RemoteJSFXEditor::timerCallback()
                 break;
         }
 
-        double scale = 1.0;
-        if (ysfx_gfx_wants_retina(gfxFx_.get()))
-        {
-            if (auto* disp = juce::Desktop::getInstance().getDisplays().getDisplayForRect(gfxCanvas_.getScreenBounds()))
-                scale = disp->scale;
-        }
+        // Render @gfx at 1:1 logical size so plugins that manage their own Retina/HiDPI layout (e.g. ReEQ)
+        // never overflow to a single corner on macOS Retina displays (also 4x lighter CPU rasterization).
+        const double scale = 1.0;
 
         int pw = juce::jmax(1, static_cast<int>(gfxCanvas_.getWidth() * scale));
         int ph = juce::jmax(1, static_cast<int>(gfxCanvas_.getHeight() * scale));

@@ -59,18 +59,43 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
             wantAndroid_.store(false);
             scriptSyncedOnConn_.store(false);
             scriptConfirmedOnPhone_.store(false);
+            scriptRetryCount_.store(0);
+            nextScriptRetryMs_.store(0);
         },
         [this](bool ok) {
             scriptConfirmedOnPhone_.store(ok);
-            if (ok) { lastScriptAckMs_ = juce::Time::currentTimeMillis(); takeoverDiagLogged_ = false; }
+            const int64_t ackNow = juce::Time::currentTimeMillis();
+            if (ok)
+            {
+                lastScriptAckMs_ = ackNow;
+                takeoverDiagLogged_ = false;
+                scriptRetryCount_.store(0);
+                nextScriptRetryMs_.store(0);
+            }
             RJ_LOG("SCRIPT_ACK", "inst=" + juce::String(instanceId_) + " ok=" + juce::String(ok ? 1 : 0));
             if (ok)
                 remotejsfx::GlobalScheduler::instance().reportScriptLoadGrace(
-                    remotejsfx::kDefaultPort, juce::Time::currentTimeMillis());
+                    remotejsfx::kDefaultPort, ackNow);
             if (!ok)
             {
-                scriptSyncedOnConn_.store(false);
-                pendingScriptSend_.store(true);
+                const int retries = scriptRetryCount_.fetch_add(1) + 1;
+                if (retries <= kMaxScriptRetries)
+                {
+                    const int64_t backoffMs = 1000LL << (retries - 1); // 1s, 2s, 4s
+                    nextScriptRetryMs_.store(ackNow + backoffMs);
+                    scriptSyncedOnConn_.store(false);
+                    scriptRetryCount_.store(0);
+    nextScriptRetryMs_.store(0);
+    pendingScriptSend_.store(true);
+                }
+                else
+                {
+                    // Stop infinite re-send loop so big JSFX packs never saturate USB/CPU
+                    scriptSyncedOnConn_.store(true);
+                    pendingScriptSend_.store(false);
+                    nextScriptRetryMs_.store(0);
+                    RJ_LOG("SCRIPT_GIVEUP", "inst=" + juce::String(instanceId_) + " retries=" + juce::String(retries));
+                }
             }
         });
 
@@ -217,6 +242,45 @@ void RemoteJSFXProcessor::releaseResources()
     crossfadeMix_ = 0.0f;
 }
 
+static juce::String sanitizeJsfxForYsfx(const juce::String& src)
+{
+    // REAPER 6.74+ added 2-arg slider_automate(mask, end_touch), which jpcima/ysfx rejects at compile time.
+    // Rewrite only in-memory for ysfx compatibility without touching the user's .jsfx file on disk.
+    if (!src.contains("slider_automate")) return src;
+    juce::String out;
+    out.preallocateBytes(static_cast<size_t>(src.getNumBytesAsUTF8()) + 16);
+    int pos = 0;
+    const int len = src.length();
+    while (pos < len)
+    {
+        const int idx = src.indexOf(pos, "slider_automate");
+        if (idx < 0) { out += src.substring(pos); break; }
+        out += src.substring(pos, idx);
+        int p = idx + 15;
+        while (p < len && (src[p] == ' ' || src[p] == '\t')) ++p;
+        if (p < len && src[p] == '(')
+        {
+            int depth = 0, commaIdx = -1, closeIdx = -1;
+            for (int j = p; j < len; ++j)
+            {
+                const juce::juce_wchar ch = src[j];
+                if (ch == '(') ++depth;
+                else if (ch == ')') { --depth; if (depth == 0) { closeIdx = j; break; } }
+                else if (ch == ',' && depth == 1 && commaIdx < 0) commaIdx = j;
+            }
+            if (closeIdx > p && commaIdx > p)
+            {
+                out += "slider_automate" + src.substring(idx + 15, commaIdx) + ")";
+                pos = closeIdx + 1;
+                continue;
+            }
+        }
+        out += "slider_automate";
+        pos = idx + 15;
+    }
+    return out;
+}
+
 void RemoteJSFXProcessor::reloadLocalFx()
 {
     juce::String scriptPath, scriptSource;
@@ -252,8 +316,24 @@ void RemoteJSFXProcessor::reloadLocalFx()
     ysfx_set_sample_rate(localFx_.get(), sr > 0.0 ? sr : 48000.0);
     ysfx_set_block_size(localFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
 
-    if (ysfx_load_file(localFx_.get(), targetFile.getFullPathName().toRawUTF8(), 0) &&
-        ysfx_compile(localFx_.get(), ysfx_compile_no_gfx | ysfx_compile_no_serialize))
+    bool localOk = ysfx_load_file(localFx_.get(), targetFile.getFullPathName().toRawUTF8(), 0) &&
+                   ysfx_compile(localFx_.get(), ysfx_compile_no_gfx | ysfx_compile_no_serialize);
+    if (!localOk)
+    {
+        const auto sanitized = sanitizeJsfxForYsfx(scriptSource);
+        if (sanitized != scriptSource)
+        {
+            auto compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                  .getChildFile("remotejsfx_local_compat.jsfx");
+            compatFile.replaceWithText(sanitized);
+            localFx_.reset(ysfx_new(localConfig_.get()));
+            ysfx_set_sample_rate(localFx_.get(), sr > 0.0 ? sr : 48000.0);
+            ysfx_set_block_size(localFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
+            localOk = ysfx_load_file(localFx_.get(), compatFile.getFullPathName().toRawUTF8(), 0) &&
+                      ysfx_compile(localFx_.get(), ysfx_compile_no_gfx | ysfx_compile_no_serialize);
+        }
+    }
+    if (localOk)
     {
         ysfx_init(localFx_.get());
         for (int i = 0; i < kMaxSliders; ++i)
@@ -321,15 +401,19 @@ void RemoteJSFXProcessor::syncScriptAndParams()
         lastSyncedEpoch_ = curEpoch;
         scriptSyncedOnConn_.store(false);
         scriptConfirmedOnPhone_.store(false);
+        scriptRetryCount_.store(0);
+        nextScriptRetryMs_.store(0);
     }
 
-    if (pendingScriptSend_.exchange(false) || !scriptSyncedOnConn_.load())
+    const int64_t syncNow = juce::Time::currentTimeMillis();
+    const bool retryReady = (syncNow >= nextScriptRetryMs_.load());
+    if (retryReady && (pendingScriptSend_.exchange(false) || !scriptSyncedOnConn_.load()))
     {
         juce::String scriptCopy;
         std::vector<DepFileEntry> depsCopy;
         {
             std::lock_guard<std::mutex> lock(metaMutex_);
-            scriptCopy = loadedScriptSource_;
+            scriptCopy = sanitizeJsfxForYsfx(loadedScriptSource_);
             depsCopy = depFiles_;
         }
         if (scriptCopy.isNotEmpty())
@@ -534,6 +618,10 @@ void RemoteJSFXProcessor::scanDependencies(const juce::File& scriptFile, const j
     auto tryAdd = [&](const juce::String& rel) {
         auto clean = rel.trim().unquoted();
         if (clean.isEmpty() || seen.contains(clean)) return;
+        // Android runs ysfx_compile_no_gfx; skip pure UI image sprites to save bandwidth & flash I/O
+        const auto ext = juce::File::createFileWithoutCheckingPath(clean).getFileExtension().toLowerCase();
+        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".gif" || ext == ".webp" || ext == ".svg")
+            return;
         auto candidate = baseDir.getChildFile(clean);
         if (candidate.existsAsFile() && candidate.getSize() < 8 * 1024 * 1024)
         {
@@ -880,7 +968,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             localDelayWritePos_ = 0;
             crossfadeMix_ = 0.0f;
             rxPrimed_.store(false);
-            warmupBlocksLeft_ = isTransportPlaying ? (isReverbMode ? 0 : 3) : 0;
+            warmupBlocksLeft_ = isTransportPlaying ? (isReverbMode ? 2 : 3) : 0;
             lateHoldStreak_ = 0;
             missStreak_ = 0;
             reSyncCooldown_ = 0;
@@ -1179,7 +1267,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
 
     // Same-timeline micro-hold (up to 2 blocks of gentle fade to absorb brief USB/adbd jitter)
     bool usingMicroHold = false;
-    if (isTransportPlaying && !remoteReady && activeSend && reSyncCooldown_ == 0 && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < 3)
+    const int maxMicroHold = isReverbMode ? 6 : 3;
+    if (isTransportPlaying && !remoteReady && activeSend && reSyncCooldown_ == 0 && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < maxMicroHold)
     {
         usingMicroHold = true;
         ++lateHoldStreak_;
@@ -1249,9 +1338,11 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             }
             else if (usingMicroHold)
             {
-                // Gentle fade from same-timeline previous block instead of jumping 128ms back!
+                // Smoothly decay same-timeline shadow buffer in-place so consecutive hold blocks never snap back to 1.0
                 const double fade = 1.0 - (static_cast<double>(i) / static_cast<double>(juce::jmax(1, numSamples))) * 0.5;
-                remoteSample = remoteShadowBuf_[static_cast<size_t>(ch)][static_cast<size_t>(i)] * fade;
+                const double held = remoteShadowBuf_[static_cast<size_t>(ch)][static_cast<size_t>(i)] * fade;
+                remoteShadowBuf_[static_cast<size_t>(ch)][static_cast<size_t>(i)] = held;
+                remoteSample = held;
             }
 
             double out = isCrossfading

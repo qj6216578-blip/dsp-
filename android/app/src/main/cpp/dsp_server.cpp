@@ -372,7 +372,8 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
             } else if (inst.fx) {
                 const double* ins[4] = { inst.inD[0].data(), inst.inD[1].data(), inst.inD[2].data(), inst.inD[3].data() };
                 double* outs[2] = { inst.outD[0].data(), inst.outD[1].data() };
-                ysfx_process_double(inst.fx.get(), ins, outs, ch, 2, n);
+                const uint32_t procInChD = std::max<uint16_t>(ch, 2);
+                ysfx_process_double(inst.fx.get(), ins, outs, procInChD, 2, n);
             } else {
                 inst.outD[0] = inst.inD[0];
                 inst.outD[1] = inst.inD[1];
@@ -408,7 +409,8 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
             } else if (inst.fx) {
                 const float* ins[4] = { inst.inF[0].data(), inst.inF[1].data(), inst.inF[2].data(), inst.inF[3].data() };
                 float* outs[2] = { inst.outF[0].data(), inst.outF[1].data() };
-                ysfx_process_float(inst.fx.get(), ins, outs, ch, 2, n);
+                const uint32_t procInChF = std::max<uint16_t>(ch, 2);
+                ysfx_process_float(inst.fx.get(), ins, outs, procInChF, 2, n);
             } else {
                 inst.outF[0] = inst.inF[0];
                 inst.outF[1] = inst.inF[1];
@@ -472,13 +474,13 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
         const size_t rawOutLen = respPayload.size() - sizeof(remotejsfx::AudioPayloadHeader);
         const float* outF = reinterpret_cast<const float*>(rawOut);
         bool encoded = false;
-        if (isWv && remotejsfx::audio_codec::encodeWavPackLossless32f(outF, static_cast<int>(n), 2, 48000, compOut)
+        if (isWv && remotejsfx::audio_codec::encodeWavPackLossless32f(outF, static_cast<int>(n), static_cast<int>(rhdrOut->num_channels), 48000, compOut)
             && compOut.size() < rawOutLen) {
             rflags |= remotejsfx::kFlagCodecWavPack;
             encoded = true;
         } else if (isOpus) {
             auto oc = getOpusCodec(job.instanceId);
-            if (oc && oc->encode(outF, static_cast<int>(n), 2, 48000, 320000, compOut)
+            if (oc && oc->encode(outF, static_cast<int>(n), static_cast<int>(rhdrOut->num_channels), 48000, 320000, compOut)
                 && compOut.size() < rawOutLen) {
                 rflags |= remotejsfx::kFlagCodecOpus;
                 encoded = true;
