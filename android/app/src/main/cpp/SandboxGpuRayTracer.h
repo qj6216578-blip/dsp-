@@ -23,16 +23,16 @@ namespace remotejsfx {
 // - Traces up to 2048 Fibonacci-sphere rays x 8 bounces in parallel on the GPU
 //   (32x denser than the old 64-ray CPU path) with polygon walls, openings,
 //   all 4 ceiling shapes, custom 3D obstacles, dual-band absorption, stochastic
-//   scattering, and stereo ear/directivity binning into 192 temporal ER buckets.
+//   scattering, and stereo ear/directivity binning into 256 temporal ER buckets.
 // - Safe automatic fallback to CPU ray tracing if EGL/GLES 3.1 is unavailable.
 class SandboxGpuRayTracer {
 public:
-    static constexpr int kMaxPolyVerts = 16;
+    static constexpr int kMaxPolyVerts = 32;
     static constexpr int kMaxOpenings  = 8;
     static constexpr int kMaxObstacles = 12;
     static constexpr int kMaxMats      = 7;
-    static constexpr int kNumBins      = 192; // 1.2 ms resolution -> ~230 ms 3D ER response
-    static constexpr float kBinMs      = 1.2f;
+    static constexpr int kNumBins      = 256; // 0.95 ms resolution -> ~243 ms 3D ER response
+    static constexpr float kBinMs      = 0.95f;
     static constexpr float kFixedScale = 65536.0f;
 
     struct GpuParams {
@@ -329,7 +329,7 @@ layout(std430, binding = 0) readonly buffer SceneBuf {
     vec4 refl1;       // ceilL, ceilH, clutter, maxDist
     ivec4 counts;     // polyCount, openingCount, obsCount, ceilShape
     ivec4 cfg;        // micMode, numRays, maxBounces, fromRight
-    vec4 poly[16];    // x, z, wallMat, 0
+    vec4 poly[32];    // x, z, wallMat, 0
     vec4 openings[8]; // wallIdx, t0, t1, openRatio
     ivec4 opCurtain[8];
     vec4 obsPos[12];  // x, z, rx, rz
@@ -337,7 +337,7 @@ layout(std430, binding = 0) readonly buffer SceneBuf {
     vec4 mats[7];     // alphaLow, alphaHigh, scatter, 0
 };
 
-// 192 bins * 8 uint32: [0]=hits, [1]=gainL, [2]=gainR, [3]=dampSum, [4]=shLSum, [5]=shRSum, [6]=itdSumBiased, [7]=reserved
+// 256 bins * 8 uint32: [0]=hits, [1]=gainL, [2]=gainR, [3]=dampSum, [4]=shLSum, [5]=shRSum, [6]=itdSumBiased, [7]=reserved
 layout(std430, binding = 1) buffer BinBuf {
     uint bins[];
 };
@@ -345,7 +345,7 @@ layout(std430, binding = 1) buffer BinBuf {
 const float kPi = 3.14159265359;
 const float kGolden = 2.39996323;
 const float kSpeed = 343.0;
-const float kBinMs = 1.2;
+const float kBinMs = 0.95;
 const float kScale = 65536.0;
 
 uint pcg(inout uint state) {
@@ -542,16 +542,34 @@ void main() {
             rLow = sqrt(max(0.01, 1.0 - mats[mi].x));
             rHigh = sqrt(max(0.01, 1.0 - mats[mi].y));
             scat = mats[mi].z;
+            bool rayEscaped = false;
             for (int k = 0; k < nOps; ++k) {
                 if (int(openings[k].x + 0.5) == hitWall && bestU >= openings[k].y && bestU <= openings[k].z) {
-                    float grL = 0.74, grH = 0.96;
-                    if (opCurtain[k].x == 1) { grL = 0.68; grH = 0.56; scat = 0.28; }
-                    float orat = openings[k].w;
-                    rLow = mix(rLow, grL, orat);
-                    rHigh = mix(rHigh, grH, orat);
+                    float orat = clamp(openings[k].w, 0.0, 1.0);
+                    int curt = opCurtain[k].x;
+                    // Closed curtain blocks/absorbs; open door/window lets rays escape instead of bouncing
+                    if (curt == 2) {
+                        rLow = 0.85; rHigh = 0.34; scat = 0.40;
+                    } else if (orat > 0.05) {
+                        float openEscape = orat * (curt == 1 ? 0.55 : 1.0);
+                        if (openEscape >= 0.45) {
+                            rayEscaped = true;
+                        } else {
+                            // Partially open: attenuate reflection & pass through remaining energy
+                            float keep = max(0.0, 1.0 - openEscape);
+                            rLow *= keep;
+                            rHigh *= keep;
+                        }
+                    } else {
+                        float grL = 0.74, grH = 0.96;
+                        if (curt == 1) { grL = 0.68; grH = 0.56; scat = 0.28; }
+                        rLow = grL;
+                        rHigh = grH;
+                    }
                     break;
                 }
             }
+            if (rayEscaped) break;
         } else if (hitKind == 2 && hitObs >= 0) {
             int mi = clamp(int(obsMeta[hitObs].z + 0.5), 0, 6);
             rLow = sqrt(max(0.01, 1.0 - mats[mi].x));
@@ -559,7 +577,9 @@ void main() {
             scat = max(0.18, mats[mi].z);
         }
 
-        att *= rLow;
+        float rMidL = mix(rLow, rHigh, 0.33);
+        float rMidH = mix(rLow, rHigh, 0.67);
+        att *= (0.25 * rLow + 0.25 * rMidL + 0.25 * rMidH + 0.25 * rHigh);
         if (att < 0.03) break;
 
         // Stereo mic ear response & temporal ER binning
@@ -568,12 +588,12 @@ void main() {
         float totalD = distSoFar + dMic;
         float delayMs = (totalD / kSpeed) * 1000.0;
         int binIdx = int(delayMs / kBinMs);
-        if (totalD > 0.2 && binIdx >= 0 && binIdx < 192) {
+        if (totalD > 0.2 && binIdx >= 0 && binIdx < 256) {
             vec2 dir2 = normalize(toHit.xz + vec2(1e-6, 0.0));
             float fwdDot = dot(dir2, micFwd);
             float sideDot = dot(dir2, micRight);
             float pol = micPolar(fwdDot, cfg.x);
-            float airAbs = exp(-0.0045 * totalD);
+            float airAbs = exp(-0.0065 * totalD);
             float distAtt = 1.0 / (1.0 + totalD * 0.28);
             float baseScale = (hitKind == 2) ? 1.15 : 0.92;
             float gCommon = att * airAbs * distAtt * pol * baseScale;

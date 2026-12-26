@@ -812,7 +812,12 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         if (doMon)
         {
             const int sr = static_cast<int>(currentSampleRate_.load());
-            mux.sendMonitorAudio(numSamples, 2, sr > 0 ? sr : 48000, monitorInterleaved_.data());
+            // Default L+R mixed mono monitor for single-speaker phones (saves 50% bandwidth + true mono check)
+            std::vector<float> monMono(static_cast<size_t>(numSamples));
+            for (int i = 0; i < numSamples; ++i)
+                monMono[static_cast<size_t>(i)] = 0.5f * (monitorInterleaved_[static_cast<size_t>(i * 2)]
+                                                        + monitorInterleaved_[static_cast<size_t>(i * 2 + 1)]);
+            mux.sendMonitorAudio(numSamples, 1, sr > 0 ? sr : 48000, monMono.data());
         }
         if (meterOnlyFlag && scriptVersion_.load(std::memory_order_relaxed) == 0)
         {
@@ -837,6 +842,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 const auto curPosSample = pos->getTimeInSamples();
                 if (prevTransportPlaying_ && !isTransportPlaying)
                     transportResetNeeded = true;
+                else if (!prevTransportPlaying_ && isTransportPlaying)
+                    remotejsfx::GlobalScheduler::instance().reportPlaybackWakeGrace(
+                        remotejsfx::kDefaultPort, juce::Time::currentTimeMillis());
                 if (curPosSample.hasValue())
                 {
                     const int64_t sPos = *curPosSample;
@@ -1037,12 +1045,34 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     }
     if (activeSend)
     {
-        const size_t cnt = static_cast<size_t>(numSamples * useCh);
+        // Lossless exact mono detection (full 32-bit float, zero quality loss).
+        // Lets JSFX plugins checking num_ch==1 activate mono DSP mode & halves uplink bandwidth!
+        int txCh = useCh;
+        if (txCh == 2)
+        {
+            bool exactMono = true;
+            const auto& inL = localInD_[0];
+            const auto& inR = localInD_[1];
+            for (int i = 0; i < numSamples; ++i)
+            {
+                if (inL[static_cast<size_t>(i)] != inR[static_cast<size_t>(i)]) { exactMono = false; break; }
+            }
+            if (exactMono) txCh = 1;
+        }
+        const size_t cnt = static_cast<size_t>(numSamples * txCh);
         if (txPackF_.size() < cnt) txPackF_.resize(cnt);
-        for (int i = 0; i < numSamples; ++i)
-            for (int ch = 0; ch < useCh; ++ch)
-                txPackF_[static_cast<size_t>(i * useCh + ch)] = static_cast<float>(localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)]);
-        mux.enqueueAudio(instanceId_, curSeq, numSamples, useCh, false, isHeavyTrack_.load() || isReverbMode,
+        if (txCh == 1)
+        {
+            for (int i = 0; i < numSamples; ++i)
+                txPackF_[static_cast<size_t>(i)] = static_cast<float>(localInD_[0][static_cast<size_t>(i)]);
+        }
+        else
+        {
+            for (int i = 0; i < numSamples; ++i)
+                for (int ch = 0; ch < txCh; ++ch)
+                    txPackF_[static_cast<size_t>(i * txCh + ch)] = static_cast<float>(localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)]);
+        }
+        mux.enqueueAudio(instanceId_, curSeq, numSamples, txCh, false, isHeavyTrack_.load() || isReverbMode,
                          true, txPackF_.data(), cnt * sizeof(float),
                          isReverbMode ? remotejsfx::kFlagSandboxReverb : 0);
     }
@@ -1085,6 +1115,10 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 }
                 for (int i = copySamples; i < numSamples; ++i)
                     remoteOutD_[static_cast<size_t>(ch * numSamples + i)] = 0.0;
+            }
+            if (copyCh == 1)
+            {
+                std::copy_n(remoteOutD_.data(), numSamples, remoteOutD_.data() + numSamples);
             }
             rxFifo_.finishedRead(1);
             if (warmupBlocksLeft_ > 0)

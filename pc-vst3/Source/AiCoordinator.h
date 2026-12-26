@@ -82,6 +82,7 @@ public:
             dev.congestionWaves = 0;
             dev.congestionDangerUntilMs = 0;
             dev.scriptLoadGraceUntilMs = 0;
+            dev.playbackWakeGraceUntilMs = 0;
             dev.bwBackoffGraceUntilMs = 0;
             if (dev.deviceId.isNotEmpty())
                 loadProfileLocked(dev);
@@ -101,6 +102,17 @@ public:
 
     // v6.3: Event-aware grace window when scripts are compiled/loaded on Android.
     // Prevents transient compilation stalls (SCRIPT_ACK bursts) from being misclassified as BW congestion.
+    void reportPlaybackWakeGrace(int port, int64_t nowMs = juce::Time::currentTimeMillis())
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = phones_[port];
+        const int64_t until = nowMs + 1800; // 1.8s transport wake grace (absorbs CPU freq ramp & GPU warmup)
+        if (until > dev.playbackWakeGraceUntilMs)
+            dev.playbackWakeGraceUntilMs = until;
+        dev.congestionWaves = 0;
+        dev.recentResyncCount = 0;
+    }
+
     void reportScriptLoadGrace(int port, int64_t nowMs)
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -154,7 +166,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         auto& dev = phones_[port];
         const int64_t nowMs = juce::Time::currentTimeMillis();
-        const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs);
+        const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs || nowMs < dev.playbackWakeGraceUntilMs);
 
         if (rttMs > 0.5f && rttMs < 500.0f)
         {
@@ -267,7 +279,7 @@ public:
         auto& dev = phones_[port];
 
         // Ignore transient compile stalls while scripts are loading on Android.
-        if (nowMs < dev.scriptLoadGraceUntilMs)
+        if (nowMs < dev.scriptLoadGraceUntilMs || nowMs < dev.playbackWakeGraceUntilMs)
         {
             dev.recentResyncCount = 0;
             dev.congestionWaves = 0;
@@ -608,6 +620,7 @@ private:
         int64_t      bwProbeStartMs          = 0;
         int64_t      lastBaseRttRefreshMs    = 0;
         int64_t      scriptLoadGraceUntilMs  = 0;
+        int64_t      playbackWakeGraceUntilMs = 0;
         int64_t      bwBackoffGraceUntilMs   = 0;
         int64_t      lastCongestionMs        = 0;
         int64_t      congestionWindowStartMs = 0;
@@ -726,7 +739,7 @@ private:
             if (dev.ewmaLoad > dev.peakLoadBeforeTrip) dev.peakLoadBeforeTrip = dev.ewmaLoad;
             if (dev.ewmaBandwidthMBs > dev.peakBwBeforeTrip) dev.peakBwBeforeTrip = dev.ewmaBandwidthMBs;
 
-            const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs);
+            const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs || nowMs < dev.playbackWakeGraceUntilMs);
             bool hasActiveOnPhone = false;
             for (const auto& kv : tracks_)
             {

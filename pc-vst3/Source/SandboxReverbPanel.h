@@ -632,17 +632,17 @@ private:
     void applyPreset(int idx)
     {
         static const Preset kPresets[9] = {
-            { "bath",    2.6f,  3.0f,  2.5f, 1, 1, 1, 0, 0.00f, 0.65f },
-            { "bed",     4.0f,  4.8f,  2.8f, 2, 3, 2, 0, 0.00f, 0.45f },
-            { "living",  6.0f,  8.2f,  3.0f, 2, 3, 2, 0, 0.00f, 0.50f },
-            { "hall",    2.4f, 16.0f,  2.9f, 2, 1, 2, 0, 0.00f, 0.62f },
-            { "stair",   3.4f,  5.4f,  9.2f, 0, 0, 0, 2, 0.00f, 0.72f },
-            { "lobby",  18.0f, 28.0f, 10.5f, 3, 1, 2, 1, 0.00f, 0.74f },
-            { "garage",  6.5f,  7.5f,  2.8f, 0, 0, 0, 0, 0.00f, 0.68f },
-            { "park",   26.0f, 36.0f,  3.0f, 0, 0, 0, 0, 0.00f, 0.76f },
-            { "fact",   18.0f, 24.0f,  9.0f, 0, 0, 0, 1, 0.00f, 0.78f }
+            { "bath",    2.6f,  3.0f,  2.5f, 1, 1, 1, 0, 0.18f, 0.52f },
+            { "bed",     4.0f,  4.8f,  2.8f, 2, 3, 2, 0, 0.45f, 0.38f },
+            { "living",  6.0f,  8.2f,  3.0f, 2, 3, 2, 0, 0.32f, 0.46f },
+            { "hall",    2.4f, 16.0f,  2.9f, 2, 1, 2, 0, 0.12f, 0.56f },
+            { "stair",   3.4f,  5.4f,  9.2f, 0, 0, 0, 2, 0.10f, 0.66f },
+            { "lobby",  18.0f, 28.0f, 10.5f, 3, 1, 2, 1, 0.20f, 0.68f },
+            { "garage",  6.5f,  7.5f,  2.8f, 0, 0, 0, 0, 0.22f, 0.60f },
+            { "park",   26.0f, 36.0f,  3.0f, 0, 0, 0, 0, 0.28f, 0.68f },
+            { "fact",   18.0f, 24.0f,  9.0f, 0, 0, 0, 1, 0.24f, 0.72f }
         };
-        const auto& pr = kPresets[juce::jlimit(0, 5, idx)];
+        const auto& pr = kPresets[juce::jlimit(0, 8, idx)];
         activePreset_ = idx;
         params_.width = pr.w;
         params_.depth = pr.d;
@@ -675,8 +675,9 @@ private:
     void syncState()
     {
         // Lightweight UI-only Eyring estimate (no DSP audio engine on PC)
-        static constexpr float kAlphaL[6] = { 0.015f, 0.020f, 0.100f, 0.150f, 0.320f, 0.180f };
-        static constexpr float kAlphaH[6] = { 0.025f, 0.045f, 0.080f, 0.120f, 0.860f, 0.580f };
+        // Synced 1:1 with Android 7-material table
+        static constexpr float kAlphaL[7] = { 0.045f, 0.055f, 0.140f, 0.150f, 0.240f, 0.320f, 0.160f };
+        static constexpr float kAlphaH[7] = { 0.090f, 0.075f, 0.095f, 0.120f, 0.055f, 0.840f, 0.700f };
         const float W = params_.width, D = params_.depth, H = params_.height;
         const int pc = juce::jlimit(3, 16, static_cast<int>(polyPts_.size()));
         params_.polyCount = pc;

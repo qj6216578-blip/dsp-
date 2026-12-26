@@ -30,7 +30,7 @@ public:
     static constexpr int    kPreDelaySize = 4096;
     static constexpr int    kPreDelayMask = kPreDelaySize - 1;
     static constexpr int    kDiffStages = 6;
-    static constexpr int    kMaxPolyVerts = 16;
+    static constexpr int    kMaxPolyVerts = 32;
     static constexpr int    kMaxOpenings = 8;
     static constexpr int    kMaxObstacles = 12;
     static constexpr int    kMaxRoomModes = 12;
@@ -47,13 +47,13 @@ public:
 
     static const MaterialSpec& getMaterial(int idx) {
         static constexpr MaterialSpec kMats[kMaxMaterials] = {
-            { "混凝土", 0.020f, 0.050f, 0.12f }, // 0: Concrete
-            { "瓷砖",   0.015f, 0.030f, 0.08f }, // 1: Tile
-            { "石膏板", 0.120f, 0.070f, 0.18f }, // 2: Plaster / Drywall
-            { "木板",   0.150f, 0.110f, 0.25f }, // 3: Wood
-            { "玻璃",   0.260f, 0.040f, 0.04f }, // 4: Glass
-            { "吸音棉", 0.280f, 0.820f, 0.45f }, // 5: Acoustic Foam / Sofa
-            { "厚窗帘", 0.140f, 0.680f, 0.35f }, // 6: Curtain / Fabric
+            { "混凝土", 0.045f, 0.090f, 0.14f }, // 0: Concrete (realistic painted/poured)
+            { "瓷砖",   0.055f, 0.075f, 0.10f }, // 1: Tile (incl. grout/fixtures/real bathroom damping)
+            { "石膏板", 0.140f, 0.095f, 0.18f }, // 2: Plaster / Drywall
+            { "木板",   0.150f, 0.120f, 0.25f }, // 3: Wood
+            { "玻璃",   0.240f, 0.055f, 0.05f }, // 4: Glass
+            { "吸音棉", 0.320f, 0.840f, 0.48f }, // 5: Acoustic Foam / Sofa
+            { "厚窗帘", 0.160f, 0.700f, 0.36f }, // 6: Curtain / Fabric
         };
         if (idx < 0) idx = 0;
         if (idx >= kMaxMaterials) idx = kMaxMaterials - 1;
@@ -87,7 +87,7 @@ public:
         float polyX[kMaxPolyVerts] = { 0.f, 1.f, 1.f, 0.f };
         float polyZ[kMaxPolyVerts] = { 0.f, 0.f, 1.f, 1.f };
         int   qualityMode = 0; // 0=ECO (8ch FDN), 1=Ultra (16ch prime FDN + decorrelated 3D modes + deduped ray ER)
-        uint8_t wallMats[kMaxPolyVerts] = { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 };
+        uint8_t wallMats[kMaxPolyVerts] = { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 };
         struct OpeningSpec {
             uint8_t wallIdx = 0;
             uint8_t type = 0;    // 0=window, 1=sliding glass door, 2=open doorway
@@ -420,8 +420,8 @@ public:
                 }
                 float l = 0.0f, r = 0.0f;
                 processLateFromErLocked(inBufL[i], inBufR[i], dSigL, dSigR, erSumBufL[i], erSumBufR[i], l, r);
-                outL[base + i] = softClip(l);
-                outR[base + i] = softClip(r);
+                outL[base + i] = softClipAdaa(l, adaaX1L_);
+                outR[base + i] = softClipAdaa(r, adaaX1R_);
             }
             erWriteIdx_ = (wBase + n) & kMaxDelayMask;
         }
@@ -492,6 +492,35 @@ private:
         if (x > 0.95f)  return 0.95f + 0.05f * std::tanh((x - 0.95f) * 4.0f);
         if (x < -0.95f) return -0.95f + 0.05f * std::tanh((x + 0.95f) * 4.0f);
         return x;
+    }
+
+    // Antiderivative of softClip(x) for 1st-order ADAA (anti-aliased output limiting)
+    static inline float softClipAD(float x) {
+        if (!std::isfinite(x)) return 0.0f;
+        if (x > 0.95f) {
+            const float u = (x - 0.95f) * 4.0f;
+            const float logCosh = (u > 10.0f) ? (u - 0.69314718f) : std::log(std::cosh(u));
+            return 0.45125f + 0.95f * (x - 0.95f) + 0.0125f * logCosh;
+        }
+        if (x < -0.95f) {
+            const float u = (x + 0.95f) * 4.0f;
+            const float logCosh = (u < -10.0f) ? (-u - 0.69314718f) : std::log(std::cosh(u));
+            return 0.45125f - 0.95f * (x + 0.95f) + 0.0125f * logCosh;
+        }
+        return 0.5f * x * x;
+    }
+
+    inline float softClipAdaa(float x, float& x1) {
+        if (!std::isfinite(x)) { x1 = 0.0f; return 0.0f; }
+        const float dx = x - x1;
+        float y = 0.0f;
+        if (std::fabs(dx) < 1e-4f) {
+            y = softClip(0.5f * (x + x1));
+        } else {
+            y = (softClipAD(x) - softClipAD(x1)) / dx;
+        }
+        x1 = x;
+        return y;
     }
 
     float randUniformLocked() {
@@ -785,8 +814,9 @@ private:
             gp.ceilShape = params_.ceilShape;
             gp.micMode = params_.micMode;
             // High-density parallel GPU ray tracing (32x denser in Ultra vs old 64-ray CPU path)
-            gp.numRays = (params_.qualityMode == 1) ? 2048 : 512;
-            gp.maxBounces = (params_.qualityMode == 1) ? 8 : 5;
+            const bool autoStepDown = (lastGpuMs_.load(std::memory_order_relaxed) > 12.0f);
+            gp.numRays = (params_.qualityMode == 1) ? (autoStepDown ? 2048 : 4096) : 512;
+            gp.maxBounces = (params_.qualityMode == 1) ? (autoStepDown ? 8 : 10) : 5;
             gp.fromRight = fromRight ? 1 : 0;
             for (int i = 0; i < kMaxPolyVerts; ++i) {
                 gp.polyX[i] = params_.polyX[i];
@@ -999,10 +1029,22 @@ private:
                     for (int k = 0; k < params_.openingCount; ++k) {
                         const auto& op = params_.openings[k];
                         if (op.wallIdx == hitWallIdx && bestU >= op.t0 && bestU <= op.t1) {
-                            float gReflL = 0.74f, gReflH = 0.96f;
-                            if (op.curtain == 1) { gReflL = 0.68f; gReflH = 0.56f; scatter = 0.28f; }
-                            rLow = rLow * (1.0f - op.openRatio) + gReflL * op.openRatio;
-                            rHigh = rHigh * (1.0f - op.openRatio) + gReflH * op.openRatio;
+                            const float orat = std::clamp(op.openRatio, 0.0f, 1.0f);
+                            if (op.curtain == 2) {
+                                rLow = 0.85f; rHigh = 0.34f; scatter = 0.40f;
+                            } else if (orat > 0.05f) {
+                                const float openEscape = orat * (op.curtain == 1 ? 0.55f : 1.0f);
+                                if (openEscape >= 0.45f) {
+                                    att = 0.0f; // escaped out open doorway/window
+                                } else {
+                                    const float keep = 1.0f - openEscape;
+                                    rLow *= keep; rHigh *= keep;
+                                }
+                            } else {
+                                float gReflL = 0.74f, gReflH = 0.96f;
+                                if (op.curtain == 1) { gReflL = 0.68f; gReflH = 0.56f; scatter = 0.28f; }
+                                rLow = gReflL; rHigh = gReflH;
+                            }
                             break;
                         }
                     }
@@ -1332,7 +1374,7 @@ private:
             0.070f, 0.083f, 0.097f, 0.109f, 0.123f, 0.137f, 0.149f, 0.163f,
             0.179f, 0.191f, 0.203f, 0.217f, 0.229f, 0.241f, 0.257f, 0.271f
         };
-        const float baseTankMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 2.35f, 33.0f, 82.0f);
+        const float baseTankMs = std::clamp((mfp / kSpeedOfSound) * 1000.0f * 2.15f, 10.0f, 82.0f);
         const float modDepthMs = 0.0f; // Pure physical static tank (zero LFO wave/phase-interference swell)
         modDepthSamples_ = modDepthMs * 0.001f * sampleRate_;
         // Adaptive pre-delay before FDN creates a natural depth gap between ER and late tail
@@ -1340,8 +1382,8 @@ private:
         latePreDelaySamples_ = std::clamp(static_cast<int>(latePreDelayMs * 0.001f * sampleRate_), 1, kPreDelayMask - 1);
 
         for (int c = 0; c < kFdnChannels; ++c) {
-            const float lineMs = std::clamp(baseTankMs * kBaseRatios[c], 33.0f, 240.0f);
-            const int len = std::clamp(static_cast<int>(lineMs * 0.001f * sampleRate_), 600, kFdnMaxLine - 96);
+            const float lineMs = std::clamp(baseTankMs * kBaseRatios[c], 10.0f, 240.0f);
+            const int len = std::clamp(static_cast<int>(lineMs * 0.001f * sampleRate_), 240, kFdnMaxLine - 96);
             fdnLenTarget_[c] = static_cast<float>(len);
             if (!fdnLenInitDone_) fdnLen_[c] = fdnLenTarget_[c];
             lfoInc_[c] = 2.0 * kPi * static_cast<double>(kLfoHz[c]) / static_cast<double>(sampleRate_);
@@ -1707,6 +1749,7 @@ private:
     float directGainL_ = 0.8f, directGainR_ = 0.8f;
     float directShadowL_ = 0.0f, directShadowR_ = 0.0f;
     float directShStateL_ = 0.0f, directShStateR_ = 0.0f;
+    float adaaX1L_ = 0.0f, adaaX1R_ = 0.0f;
 
     std::vector<float> fdnBuf_[kFdnChannels];
     int    fdnWriteIdx_[kFdnChannels]{};

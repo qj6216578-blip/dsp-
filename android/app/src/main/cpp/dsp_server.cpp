@@ -56,7 +56,7 @@ std::atomic<uint32_t> gLastSandboxInstanceId{ 1 };
 std::atomic<int64_t>  gRemoteSandboxSeq{ 0 };
 // Multi-instance reverb registry keyed by PC track instance_id (0 = local phone audition)
 std::mutex gSandboxMapMutex;
-std::unordered_map<uint32_t, std::unique_ptr<remotejsfx::SandboxReverbEngine>> gSandboxInstances;
+std::unordered_map<uint32_t, std::shared_ptr<remotejsfx::SandboxReverbEngine>> gSandboxInstances;
 static void unpackSandboxPayload(const remotejsfx::SandboxParamsPayload& sp,
                                  remotejsfx::SandboxReverbEngine::Params& rp) {
     rp.width = sp.width; rp.depth = sp.depth; rp.height = sp.height;
@@ -69,7 +69,7 @@ static void unpackSandboxPayload(const remotejsfx::SandboxParamsPayload& sp,
     rp.ceilMat = std::clamp(static_cast<int>(sp.ceil_mat), 0, 6);
     rp.ceilShape = std::clamp(static_cast<int>(sp.ceil_shape), 0, 2);
     rp.qualityMode = std::clamp(static_cast<int>(sp.quality_mode), 0, 1);
-    if (sp.poly_count >= 3 && sp.poly_count <= remotejsfx::SandboxReverbEngine::kMaxPolyVerts) {
+    if (sp.poly_count >= 3 && sp.poly_count <= remotejsfx::kSandboxMaxWalls) {
         rp.polyCount = static_cast<int>(sp.poly_count);
         for (int i = 0; i < rp.polyCount; ++i) {
             rp.polyX[i] = std::clamp(sp.poly_x[i], -0.45f, 1.45f);
@@ -102,10 +102,13 @@ static void unpackSandboxPayload(const remotejsfx::SandboxParamsPayload& sp,
     }
 }
 
-remotejsfx::SandboxReverbEngine& getOrCreateSandboxLocked(uint32_t instanceId) {
+std::shared_ptr<remotejsfx::SandboxReverbEngine> getOrCreateSandboxPtrLocked(uint32_t instanceId) {
     auto& slot = gSandboxInstances[instanceId];
-    if (!slot) slot = std::make_unique<remotejsfx::SandboxReverbEngine>(48000.0f);
-    return *slot;
+    if (!slot) slot = std::make_shared<remotejsfx::SandboxReverbEngine>(48000.0f);
+    return slot;
+}
+remotejsfx::SandboxReverbEngine& getOrCreateSandboxLocked(uint32_t instanceId) {
+    return *getOrCreateSandboxPtrLocked(instanceId);
 }
 std::atomic<double>   gJitterMs{ 0.0 };
 std::atomic<double>   gLastLatencyMs{ 0.0 };
@@ -351,11 +354,14 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                         inst.inF[c][i] = static_cast<float>(inst.inD[c][i]);
                 }
                 {
-                    std::lock_guard<std::mutex> slk(gSandboxMapMutex);
-                    auto& eng = getOrCreateSandboxLocked(job.instanceId);
-                    eng.setEnabled(true);
-                    eng.processStereo(inst.inF[0].data(), inst.inF[1].data(),
-                                      inst.outF[0].data(), inst.outF[1].data(), static_cast<int>(n));
+                    std::shared_ptr<remotejsfx::SandboxReverbEngine> eng;
+                    {
+                        std::lock_guard<std::mutex> slk(gSandboxMapMutex);
+                        eng = getOrCreateSandboxPtrLocked(job.instanceId);
+                    }
+                    eng->setEnabled(true);
+                    eng->processStereo(inst.inF[0].data(), inst.inF[1].data(),
+                                       inst.outF[0].data(), inst.outF[1].data(), static_cast<int>(n));
                 }
                 for (int c = 0; c < 2; ++c) {
                     for (uint32_t i = 0; i < n; ++i)
@@ -387,12 +393,16 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                 for (uint16_t c = 0; c < ch; ++c) inst.inF[c][i] = inPtr[i * ch + c];
                 for (uint16_t c = ch; c < 4; ++c) inst.inF[c][i] = inst.inF[c % ch][i];
             }
-            if ((job.flags & remotejsfx::kFlagSandboxReverb) != 0) {
-                std::lock_guard<std::mutex> slk(gSandboxMapMutex);
-                auto& eng = getOrCreateSandboxLocked(job.instanceId);
-                eng.setEnabled(true);
-                eng.processStereo(inst.inF[0].data(), inst.inF[1].data(),
-                                  inst.outF[0].data(), inst.outF[1].data(), static_cast<int>(n));
+            const bool isSandboxJob = (job.flags & remotejsfx::kFlagSandboxReverb) != 0;
+            if (isSandboxJob) {
+                std::shared_ptr<remotejsfx::SandboxReverbEngine> eng;
+                {
+                    std::lock_guard<std::mutex> slk(gSandboxMapMutex);
+                    eng = getOrCreateSandboxPtrLocked(job.instanceId);
+                }
+                eng->setEnabled(true);
+                eng->processStereo(inst.inF[0].data(), inst.inF[1].data(),
+                                   inst.outF[0].data(), inst.outF[1].data(), static_cast<int>(n));
             } else if (inst.fx) {
                 const float* ins[4] = { inst.inF[0].data(), inst.inF[1].data(), inst.inF[2].data(), inst.inF[3].data() };
                 float* outs[2] = { inst.outF[0].data(), inst.outF[1].data() };
@@ -401,14 +411,27 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                 inst.outF[0] = inst.inF[0];
                 inst.outF[1] = inst.inF[1];
             }
-            respPayload.resize(sizeof(remotejsfx::AudioPayloadHeader) + n * 2 * sizeof(float));
+            // Lossless mono return: exact bit-check outL==outR (never breaks stereo-widening plugins)
+            bool outIsMono = (!isSandboxJob);
+            if (outIsMono) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    if (inst.outF[0][i] != inst.outF[1][i]) { outIsMono = false; break; }
+                }
+            }
+            const uint16_t retCh = outIsMono ? 1 : 2;
+            respPayload.resize(sizeof(remotejsfx::AudioPayloadHeader) + n * retCh * sizeof(float));
             auto* rhdr = reinterpret_cast<remotejsfx::AudioPayloadHeader*>(respPayload.data());
             *rhdr = *ahdr;
-            rhdr->num_channels = 2;
+            rhdr->num_channels = retCh;
             float* outPtr = reinterpret_cast<float*>(respPayload.data() + sizeof(*rhdr));
-            for (uint32_t i = 0; i < n; ++i) {
-                outPtr[i * 2] = inst.outF[0][i];
-                outPtr[i * 2 + 1] = inst.outF[1][i];
+            if (retCh == 1) {
+                for (uint32_t i = 0; i < n; ++i)
+                    outPtr[i] = inst.outF[0][i];
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    outPtr[i * 2] = inst.outF[0][i];
+                    outPtr[i * 2 + 1] = inst.outF[1][i];
+                }
             }
         }
     }
@@ -822,9 +845,17 @@ void handleMuxConnection(int fd) {
             const float* fPtr = reinterpret_cast<const float*>(ptr);
             std::lock_guard<std::mutex> rlock(gMonitorMutex);
             constexpr size_t kMaxRing = 48000 * 2; // 1s stereo safety cap
-            for (size_t i = 0; i < nFloats; ++i) {
-                const float s = std::isfinite(fPtr[i]) ? std::clamp(fPtr[i], -1.0f, 1.0f) : 0.0f;
-                gMonitorRing.push_back(s);
+            if (ah->num_channels == 1) {
+                for (size_t i = 0; i < nFloats; ++i) {
+                    const float s = std::isfinite(fPtr[i]) ? std::clamp(fPtr[i], -1.0f, 1.0f) : 0.0f;
+                    gMonitorRing.push_back(s);
+                    gMonitorRing.push_back(s);
+                }
+            } else {
+                for (size_t i = 0; i < nFloats; ++i) {
+                    const float s = std::isfinite(fPtr[i]) ? std::clamp(fPtr[i], -1.0f, 1.0f) : 0.0f;
+                    gMonitorRing.push_back(s);
+                }
             }
             while (gMonitorRing.size() > kMaxRing) gMonitorRing.pop_front();
         } else if (type == remotejsfx::MsgType::Unload) {
