@@ -845,8 +845,11 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                 if (prevTransportPlaying_ && !isTransportPlaying)
                     transportResetNeeded = true;
                 else if (!prevTransportPlaying_ && isTransportPlaying)
+                {
+                    transportResetNeeded = true;
                     remotejsfx::GlobalScheduler::instance().reportPlaybackWakeGrace(
                         remotejsfx::kDefaultPort, juce::Time::currentTimeMillis());
+                }
                 if (curPosSample.hasValue())
                 {
                     const int64_t sPos = *curPosSample;
@@ -882,7 +885,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             missStreak_ = 0;
             reSyncCooldown_ = 0;
             minValidSeq_ = curSeq; // Discard stale pre-stop in-flight packets silently
-            reverbResumeFadeSamples_ = isTransportPlaying ? 128 : 0;
+            reverbResumeFadeSamples_ = isTransportPlaying ? (isReverbMode ? 256 : 128) : 0;
         }
     }
 
@@ -1039,6 +1042,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     const bool activeSend = shouldSendAndroid && (reSyncCooldown_ == 0) && (!isReverbMode || isTransportPlaying);
     if (isReverbMode && !isTransportPlaying)
     {
+        minValidSeq_ = curSeq; // Keep advancing floor while paused so late pre-stop packets are silently dropped
         const int ready = rxFifo_.getNumReady();
         if (ready > 0)
         {
@@ -1195,8 +1199,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     if (prevRoute != nowAndroid)
     {
         if (nowAndroid)
-            reverbResumeFadeSamples_ = 128; // ~2.7ms @ 48kHz anti-click fade-in on resume
-        if (!nowAndroid) mux.recordDrop();
+            reverbResumeFadeSamples_ = isReverbMode ? 256 : 128; // ~5.3ms (reverb) / ~2.7ms @ 48kHz anti-click fade-in
+        if (!nowAndroid && isTransportPlaying) mux.recordDrop();
         RJ_LOG("ROUTE", "inst=" + juce::String(instanceId_)
             + (nowAndroid ? " PC->Android" : " Android->PC")
             + " drops=" + juce::String(mux.getDropCount())
@@ -1222,8 +1226,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             gRemote = std::sin(mix * kPiHalf);
         }
         const int readPos = (localDelayWritePos_ + 1) % dStride;
+        const int fadeLen = isReverbMode ? 256 : 128;
         const double resumeGain = (remoteReady && reverbResumeFadeSamples_ > 0)
-            ? static_cast<double>(128 - reverbResumeFadeSamples_) / 128.0
+            ? static_cast<double>(juce::jmax(0, fadeLen - reverbResumeFadeSamples_)) / static_cast<double>(fadeLen)
             : 1.0;
         if (remoteReady && reverbResumeFadeSamples_ > 0)
             --reverbResumeFadeSamples_;
