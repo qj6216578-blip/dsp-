@@ -74,8 +74,8 @@ public:
         float micY = 1.5f;
         float micYaw = 0.0f;
         float srcYaw = 0.0f; // 0 = facing +Z (toward mic)
-        float clutter = 0.20f;
-        float wet = 0.55f;
+        float clutter = 0.0f;
+        float wet = 1.0f;
         float dry = 0.85f;
         int   sourceMode = 0;    // 0=Mono, 1=Stereo L/R
         int   micMode = 0;       // 0=Binaural, 1=ORTF, 2=AB, 3=XY, 4=MS, 5=Mono

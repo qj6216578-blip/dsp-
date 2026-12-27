@@ -294,6 +294,7 @@ class MainActivity : AppCompatActivity() {
                         currentThermal = if (t.isNaN() || t.isInfinite()) 0.0f else t
                     } catch (_: Throwable) {}
                 }
+                refreshMemoryPressure()
                 updateSystemTelemetry(
                     currentThermal, memPressureLevel, prevCrashDetected, lastExitReasonCode, Build.MODEL ?: "Android"
                 )
@@ -484,12 +485,28 @@ class MainActivity : AppCompatActivity() {
         updateSystemTelemetry(currentThermal, memPressureLevel, prevCrashDetected, lastExitReasonCode, Build.MODEL ?: "Android")
     }
 
+    private fun refreshMemoryPressure() {
+        try {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+            val mi = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(mi)
+            val availMb = mi.availMem / (1024L * 1024L)
+            memPressureLevel = when {
+                mi.lowMemory || availMb < 512L -> 2
+                availMb < 1024L -> 1
+                else -> 0
+            }
+        } catch (_: Throwable) {
+            memPressureLevel = 0
+        }
+    }
+
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        memPressureLevel = when {
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> 2
-            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> 1
-            else -> 0
+        // Never treat TRIM_MEMORY_UI_HIDDEN (20) or background levels as critical RAM pressure
+        refreshMemoryPressure()
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL && memPressureLevel < 1) {
+            memPressureLevel = 1
         }
         updateSystemTelemetry(currentThermal, memPressureLevel, prevCrashDetected, lastExitReasonCode, Build.MODEL ?: "Android")
     }
@@ -1163,6 +1180,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshMemoryPressure()
+        updateSystemTelemetry(currentThermal, memPressureLevel, prevCrashDetected, lastExitReasonCode, Build.MODEL ?: "Android")
         handler.post(pollRunnable)
         handler.post(meterPollRunnable)
     }

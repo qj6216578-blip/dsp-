@@ -6,7 +6,7 @@ struct SandboxUiParams {
     float width = 5.5f, depth = 7.0f, height = 3.0f;
     float srcX = 2.75f, srcZ = 2.0f, srcY = 1.4f, srcWidth = 1.2f;
     float micX = 2.75f, micZ = 5.0f, micY = 1.5f, micYaw = 0.0f, srcYaw = 0.0f;
-    float clutter = 0.20f, wet = 0.55f, dry = 0.85f;
+    float clutter = 0.0f, wet = 1.0f, dry = 0.85f;
     int sourceMode = 0; // 0=Mono, 1=Stereo L/R
     int micMode = 0;    // 0=Binaural, 1=ORTF, 2=AB, 3=XY, 4=MS, 5=Mono
     int wallMat = 2, floorMat = 3, ceilMat = 2, ceilShape = 0;
@@ -688,15 +688,15 @@ private:
     void applyPreset(int idx)
     {
         static const Preset kPresets[9] = {
-            { "bath",    2.6f,  3.0f,  2.5f, 1, 1, 1, 0, 0.18f, 0.52f },
-            { "bed",     4.0f,  4.8f,  2.8f, 2, 3, 2, 0, 0.45f, 0.38f },
-            { "living",  6.0f,  8.2f,  3.0f, 2, 3, 2, 0, 0.32f, 0.46f },
-            { "hall",    2.4f, 16.0f,  2.9f, 2, 1, 2, 0, 0.12f, 0.56f },
-            { "stair",   3.4f,  5.4f,  9.2f, 0, 0, 0, 2, 0.10f, 0.66f },
-            { "lobby",  18.0f, 28.0f, 10.5f, 3, 1, 2, 1, 0.20f, 0.68f },
-            { "garage",  6.5f,  7.5f,  2.8f, 0, 0, 0, 0, 0.22f, 0.60f },
-            { "park",   26.0f, 36.0f,  3.0f, 0, 0, 0, 0, 0.28f, 0.68f },
-            { "fact",   18.0f, 24.0f,  9.0f, 0, 0, 0, 1, 0.24f, 0.72f }
+            { "bath",    2.6f,  3.0f,  2.5f, 1, 1, 1, 0, 0.0f, 1.0f },
+            { "bed",     4.0f,  4.8f,  2.8f, 2, 3, 2, 0, 0.0f, 1.0f },
+            { "living",  6.0f,  8.2f,  3.0f, 2, 3, 2, 0, 0.0f, 1.0f },
+            { "hall",    2.4f, 16.0f,  2.9f, 2, 1, 2, 0, 0.0f, 1.0f },
+            { "stair",   3.4f,  5.4f,  9.2f, 0, 0, 0, 2, 0.0f, 1.0f },
+            { "lobby",  18.0f, 28.0f, 10.5f, 3, 1, 2, 1, 0.0f, 1.0f },
+            { "garage",  6.5f,  7.5f,  2.8f, 0, 0, 0, 0, 0.0f, 1.0f },
+            { "park",   26.0f, 36.0f,  3.0f, 0, 0, 0, 0, 0.0f, 1.0f },
+            { "fact",   18.0f, 24.0f,  9.0f, 0, 0, 0, 1, 0.0f, 1.0f }
         };
         const auto& pr = kPresets[juce::jlimit(0, 8, idx)];
         activePreset_ = idx;

@@ -561,7 +561,10 @@ void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source, bool appl
 
         auto& meta = parsed[static_cast<size_t>(sliderNum - 1)];
         meta.active = true;
-        meta.defaultVal = rest.substring(0, ltIdx).trim().getFloatValue();
+        auto defStr = rest.substring(0, ltIdx).trim();
+        const int eqIdx = defStr.indexOfChar('=');
+        if (eqIdx >= 0) defStr = defStr.substring(eqIdx + 1).trim();
+        meta.defaultVal = defStr.getFloatValue();
         auto rangeStr = rest.substring(ltIdx + 1, gtIdx);
         int braceOpen = rangeStr.indexOfChar('{');
         int braceClose = rangeStr.indexOfChar('}');
