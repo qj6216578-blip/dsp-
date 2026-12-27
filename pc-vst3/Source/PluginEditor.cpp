@@ -156,19 +156,19 @@ class RemoteJsfxLookAndFeel : public juce::LookAndFeel_V4
 public:
     RemoteJsfxLookAndFeel()
     {
-        setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1c232d));
-        setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff243040));
+        setColour(juce::TextButton::buttonColourId, juce::Colour(0xff384558));
+        setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff3e4e65));
         setColour(juce::TextButton::textColourOffId, juce::Colour(0xffe2e8f0));
         setColour(juce::TextButton::textColourOnId, juce::Colour(0xffffffff));
-        setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff1a212b));
+        setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff344153));
         setColour(juce::ComboBox::textColourId, juce::Colour(0xffe2e8f0));
-        setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff2f3b4c));
-        setColour(juce::ComboBox::arrowColourId, juce::Colour(0xff94a3b8));
-        setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff141921));
+        setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff53657f));
+        setColour(juce::ComboBox::arrowColourId, juce::Colour(0xffb4c2d1));
+        setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff252e3c));
         setColour(juce::TextEditor::textColourId, juce::Colour(0xffe2e8f0));
-        setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff2a3444));
+        setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff495970));
         setColour(juce::TextEditor::focusedOutlineColourId, juce::Colour(0xff38bdf8));
-        setColour(juce::Label::textColourId, juce::Colour(0xffcbd5e1));
+        setColour(juce::Label::textColourId, juce::Colour(0xffdce4ee));
     }
 
     void drawButtonBackground(juce::Graphics& g, juce::Button& button,
@@ -180,7 +180,7 @@ public:
         else if (isHighlighted) fill = fill.brighter(0.08f);
         g.setColour(fill);
         g.fillRoundedRectangle(r, 6.0f);
-        g.setColour(isHighlighted ? juce::Colour(0xff3d4d63) : juce::Colour(0xff2e3a4a));
+        g.setColour(isHighlighted ? juce::Colour(0xff647791) : juce::Colour(0xff566882));
         g.drawRoundedRectangle(r, 6.0f, 1.0f);
     }
 
@@ -200,18 +200,18 @@ public:
             tick.startNewSubPath(box.getX() + 3.2f, box.getCentreY() + 0.3f);
             tick.lineTo(box.getX() + 5.8f, box.getBottom() - 3.6f);
             tick.lineTo(box.getRight() - 3.0f, box.getY() + 3.6f);
-            g.setColour(juce::Colour(0xff0b1220));
+            g.setColour(juce::Colour(0xff1a222d));
             g.strokePath(tick, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         }
         else
         {
-            g.setColour(juce::Colour(0xff161c24));
+            g.setColour(juce::Colour(0xff313d4f));
             g.fillRoundedRectangle(box, 3.5f);
-            g.setColour(isHighlighted ? juce::Colour(0xff526580) : juce::Colour(0xff364355));
+            g.setColour(isHighlighted ? juce::Colour(0xff788ba6) : juce::Colour(0xff60738e));
             g.drawRoundedRectangle(box, 3.5f, 1.1f);
         }
 
-        g.setColour(on ? juce::Colour(0xfff1f5f9) : juce::Colour(0xffcbd5e1));
+        g.setColour(on ? juce::Colour(0xfff1f5f9) : juce::Colour(0xffdce4ee));
         g.setFont(juce::Font(juce::FontOptions(12.5f)));
         g.drawText(button.getButtonText(),
                    static_cast<int>(box.getRight() + 5.0f), 0,
@@ -263,7 +263,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     customLaf_ = std::make_unique<RemoteJsfxLookAndFeel>();
     setLookAndFeel(customLaf_.get());
     statusLabel_.setFont(juce::Font(juce::FontOptions(12.0f)));
-    statusLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffcbd5e1));
+    statusLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffdce4ee));
     statusLabel_.setJustificationType(juce::Justification::centredLeft);
     targetHostEditor_.setFont(juce::Font(juce::FontOptions(12.0f)));
     targetHostEditor_.setJustification(juce::Justification::centredLeft);
@@ -462,8 +462,9 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
                     + " wet=" + juce::String(p.wet, 2));
             }
         }
-        processor_.setSavedSandboxParams(p);
-        remotejsfx::MultiplexedTransport::instance().sendSandboxParams(processor_.getInstanceId(), p);
+        auto& mux = remotejsfx::MultiplexedTransport::instance();
+        processor_.setSavedSandboxParams(p, mux.isConnected());
+        mux.sendSandboxParams(processor_.getInstanceId(), p);
     };
     sandboxPanel_.onPresetChanged = [this](int idx) {
         processor_.setSavedSandboxPreset(idx);
@@ -1018,24 +1019,24 @@ void RemoteJSFXEditor::timerCallback()
 void RemoteJSFXEditor::paint(juce::Graphics& g)
 {
     // Deep studio slate background
-    g.fillAll(juce::Colour(0xff10151c));
+    g.fillAll(juce::Colour(0xff27313f));
 
     // Rounded top toolbar container card
     if (!toolbarRect_.isEmpty())
     {
         auto tb = toolbarRect_.toFloat();
-        g.setColour(juce::Colour(0xff161c24));
+        g.setColour(juce::Colour(0xff313d4f));
         g.fillRoundedRectangle(tb, 8.0f);
-        g.setColour(juce::Colour(0xff273140));
+        g.setColour(juce::Colour(0xff4b5b73));
         g.drawRoundedRectangle(tb, 8.0f, 1.0f);
 
         // Inset status pill backing behind statusLabel_
         auto sb = statusLabel_.getBounds().toFloat().expanded(3.0f, 0.0f);
         if (sb.getWidth() > 24.0f)
         {
-            g.setColour(juce::Colour(0xff12171f));
+            g.setColour(juce::Colour(0xff242d3b));
             g.fillRoundedRectangle(sb, 6.0f);
-            g.setColour(juce::Colour(0xff263140));
+            g.setColour(juce::Colour(0xff445369));
             g.drawRoundedRectangle(sb, 6.0f, 1.0f);
         }
     }
@@ -1044,9 +1045,9 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
     if (!footerRect_.isEmpty())
     {
         auto fb = footerRect_.toFloat();
-        g.setColour(juce::Colour(0xff0d1117));
+        g.setColour(juce::Colour(0xff202834));
         g.fillRect(fb);
-        g.setColour(juce::Colour(0xff232c38));
+        g.setColour(juce::Colour(0xff3d4b60));
         g.drawHorizontalLine(footerRect_.getY(), fb.getX(), fb.getRight());
 
         const double sr = processor_.getSampleRate();
@@ -1054,10 +1055,10 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         const double latMs = (sr > 0.0) ? (static_cast<double>(latSamples) * 1000.0 / sr) : 0.0;
         const juce::String leftTxt = "Latency: " + juce::String(latMs, 1) + " ms    "
                                    + "32-bit float / " + juce::String(sr > 0.0 ? static_cast<int>(sr / 1000.0) : 48) + " kHz";
-        g.setColour(juce::Colour(0xff64748b));
+        g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v7.6", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v7.9", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
@@ -1066,9 +1067,9 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
     if (showWelcome && !contentRect_.isEmpty())
     {
         auto card = contentRect_.toFloat();
-        g.setColour(juce::Colour(0xff141a22));
+        g.setColour(juce::Colour(0xff2e394a));
         g.fillRoundedRectangle(card, 12.0f);
-        g.setColour(juce::Colour(0xff273242));
+        g.setColour(juce::Colour(0xff495970));
         g.drawRoundedRectangle(card, 12.0f, 1.0f);
 
         const float cx = card.getCentreX();
@@ -1076,11 +1077,11 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
 
         // Centered glowing link icon badge
         juce::Rectangle<float> badge(cx - 22.0f, topY, 44.0f, 44.0f);
-        g.setColour(juce::Colour(0xff1b232e));
+        g.setColour(juce::Colour(0xff38465a));
         g.fillRoundedRectangle(badge, 10.0f);
-        g.setColour(juce::Colour(0xff324054));
+        g.setColour(juce::Colour(0xff586c87));
         g.drawRoundedRectangle(badge, 10.0f, 1.0f);
-        drawLinkGlyph(g, badge.reduced(8.0f), juce::Colour(0xff94a3b8));
+        drawLinkGlyph(g, badge.reduced(8.0f), juce::Colour(0xffb4c2d1));
 
         // Title & subtitle
         g.setColour(juce::Colour(0xfff1f5f9));
@@ -1089,7 +1090,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
                    juce::Rectangle<float>(card.getX() + 24.0f, topY + 60.0f, card.getWidth() - 48.0f, 32.0f),
                    juce::Justification::centred, true);
 
-        g.setColour(juce::Colour(0xff94a3b8));
+        g.setColour(juce::Colour(0xffb4c2d1));
         g.setFont(juce::Font(juce::FontOptions(13.0f)));
         g.drawText(juce::String::fromUTF8("把 REAPER JSFX 效果器与混响室小模型卸载到安卓手机实时运算（全程 32-bit float 无损音质）"),
                    juce::Rectangle<float>(card.getX() + 24.0f, topY + 94.0f, card.getWidth() - 48.0f, 22.0f),
@@ -1097,11 +1098,11 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
 
         // Subtle divider hairline
         const float divY = topY + 128.0f;
-        g.setColour(juce::Colour(0xff252f3d));
+        g.setColour(juce::Colour(0xff46556b));
         g.drawLine(card.getX() + 48.0f, divY, card.getRight() - 48.0f, divY, 1.0f);
 
         // 5-line numbered guide with cyan keyword highlights
-        const juce::Colour txtCol(0xffcbd5e1);
+        const juce::Colour txtCol(0xffdce4ee);
         const juce::Colour accCol(0xff38bdf8);
         const juce::Font bodyFont(juce::FontOptions(13.0f));
         const float textW = juce::jmin(560.0f, card.getWidth() - 80.0f);

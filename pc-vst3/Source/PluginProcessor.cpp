@@ -393,6 +393,7 @@ void RemoteJSFXProcessor::syncScriptAndParams()
     {
         scriptSyncedOnConn_.store(false);
         scriptConfirmedOnPhone_.store(false);
+        sandboxParamsSyncedOnConn_.store(false, std::memory_order_relaxed);
         return;
     }
 
@@ -402,6 +403,7 @@ void RemoteJSFXProcessor::syncScriptAndParams()
         lastSyncedEpoch_ = curEpoch;
         scriptSyncedOnConn_.store(false);
         scriptConfirmedOnPhone_.store(false);
+        sandboxParamsSyncedOnConn_.store(false, std::memory_order_relaxed);
         scriptRetryCount_.store(0);
         nextScriptRetryMs_.store(0);
     }
@@ -474,6 +476,30 @@ void RemoteJSFXProcessor::syncScriptAndParams()
             p.slider_index = static_cast<uint16_t>(i);
             p.value = mappedVal;
             mux.sendPacket(remotejsfx::MsgType::SetParam, 0, instanceId_, &p, sizeof(p));
+        }
+    }
+
+    // Re-sync saved Sandbox Reverb room/settings to phone on project reload, toggle ON, or reconnect
+    // (runs on timer/message thread even when the plugin UI window is closed).
+    if (sandboxEnabled_.load(std::memory_order_relaxed)
+        && scriptVersion_.load(std::memory_order_relaxed) == 0
+        && !meterOnlyMode_.load(std::memory_order_relaxed)
+        && !sandboxParamsSyncedOnConn_.load(std::memory_order_relaxed))
+    {
+        remotejsfx::SandboxParamsPayload sp{};
+        bool have = false;
+        {
+            std::lock_guard<std::mutex> lock(sandboxStateMutex_);
+            if (hasSavedSandboxParams_)
+            {
+                sp = savedSandboxParams_;
+                have = true;
+            }
+        }
+        if (have)
+        {
+            mux.sendSandboxParams(instanceId_, sp);
+            sandboxParamsSyncedOnConn_.store(true, std::memory_order_relaxed);
         }
     }
 }
@@ -1261,7 +1287,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     if (activeSend && !remoteReady && warmupBlocksLeft_ == 0 && rxPrimed_.load())
     {
         ++missStreak_;
-        if (missStreak_ >= 8)
+        const int resyncThreshold = isReverbMode ? 12 : 8;
+        if (missStreak_ >= resyncThreshold)
         {
             reSyncCooldown_ = isReverbMode ? 2 : 8; // faster recovery for Reverb (~85ms vs ~340ms dead drop)
             missStreak_ = 0;
@@ -1280,9 +1307,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         }
     }
 
-    // Same-timeline micro-hold (up to 2 blocks of gentle fade to absorb brief USB/adbd jitter)
+    // Same-timeline micro-hold to absorb brief USB/AOA jitter without route flapping
     bool usingMicroHold = false;
-    const int maxMicroHold = isReverbMode ? 6 : 3;
+    const int maxMicroHold = isReverbMode ? 10 : 6;
     if (isTransportPlaying && !remoteReady && activeSend && reSyncCooldown_ == 0 && warmupBlocksLeft_ == 0 && rxPrimed_.load() && lateHoldStreak_ < maxMicroHold)
     {
         usingMicroHold = true;
@@ -1469,6 +1496,7 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
                 std::lock_guard<std::mutex> lock(sandboxStateMutex_);
                 std::memcpy(&savedSandboxParams_, mb.getData(), sizeof(remotejsfx::SandboxParamsPayload));
                 hasSavedSandboxParams_ = true;
+                sandboxParamsSyncedOnConn_.store(false, std::memory_order_relaxed);
             }
         }
         if (loadedScriptSource_.isNotEmpty())

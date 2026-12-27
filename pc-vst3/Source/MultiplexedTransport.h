@@ -735,7 +735,6 @@ private:
             stopReader_.store(false);
             connectionEpoch_.fetch_add(1, std::memory_order_release);
             connected_.store(true);
-            aoaTxFailStreak_.store(0, std::memory_order_relaxed);
             RJ_LOG("AOA_OK", "opened_bulk_pipes");
             RJ_LOG("CONN_TRY", "mode=AOA");
             readerThread_ = std::thread([this, cand]() { readerLoopAoa(cand); });
@@ -851,8 +850,12 @@ private:
             int n = aoa->readSome(chunk.data(), static_cast<int>(chunk.size()), 150);
             if (n < 0)
             {
-                RJ_LOG("AOA_ERR", "stage=rx kr=" + juce::String(aoa->lastKr()));
-                setLastError("aoa_rx");
+                const int kr = aoa->lastKr();
+                if (!stopReader_.load() && connected_.load())
+                {
+                    RJ_LOG("AOA_ERR", "stage=rx kr=" + juce::String(kr));
+                    setLastError("aoa_rx");
+                }
                 connected_.store(false);
                 break;
             }
@@ -1207,6 +1210,7 @@ private:
             {
                 if (!sessionVerified_.exchange(true))
                 {
+                    aoaTxFailStreak_.store(0, std::memory_order_relaxed);
                     reconnectBackoffMs_.store(300);
                     const auto ep = connectionEpoch_.load(std::memory_order_acquire);
                     GlobalScheduler::instance().setLinkKind(kDefaultPort, false);
@@ -1413,21 +1417,23 @@ private:
             auto sendRaw = [&](const std::vector<uint8_t>& pkt) -> bool {
                 if (aoa_)
                 {
-                    if (!aoa_->writeAll(pkt.data(), static_cast<int>(pkt.size()), 2500))
+                    const uint32_t txTimeoutMs = sessionVerified_.load(std::memory_order_relaxed) ? 2500u : 1000u;
+                    if (!aoa_->writeAll(pkt.data(), static_cast<int>(pkt.size()), txTimeoutMs))
                     {
                         const int streak = aoaTxFailStreak_.fetch_add(1, std::memory_order_relaxed) + 1;
                         RJ_LOG("AOA_ERR", "stage=tx kr=" + juce::String(aoa_->lastKr()) + " streak=" + juce::String(streak));
                         if (streak >= 3)
                         {
-                            RJ_LOG("AOA_SWITCH", "force_reset_after_3_tx_timeouts");
-                            aoaTxFailStreak_.store(0, std::memory_order_relaxed);
-                            reconnectBackoffMs_.store(1200);
+                            const int backoffMs = std::min(1200 + (streak - 3) * 700, 4000);
+                            RJ_LOG("AOA_SWITCH", "backoff_after_tx_timeouts ms=" + juce::String(backoffMs) + " streak=" + juce::String(streak));
+                            reconnectBackoffMs_.store(backoffMs);
                             aoa_->close();
                         }
                         setLastError("aoa_tx");
                         return false;
                     }
-                    aoaTxFailStreak_.store(0, std::memory_order_relaxed);
+                    if (sessionVerified_.load(std::memory_order_relaxed))
+                        aoaTxFailStreak_.store(0, std::memory_order_relaxed);
                     addBytesCount(pkt.size());
                     return true;
                 }

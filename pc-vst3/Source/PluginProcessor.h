@@ -84,16 +84,23 @@ public:
     uint32_t getInstanceId() const { return instanceId_; }
     float takeInputEnvL() { return inputEnvPeakL_.exchange(0.0f, std::memory_order_acq_rel); }
     float takeInputEnvR() { return inputEnvPeakR_.exchange(0.0f, std::memory_order_acq_rel); }
-    void setSandboxEnabled(bool enabled) { sandboxEnabled_.store(enabled, std::memory_order_relaxed); }
+    void setSandboxEnabled(bool enabled)
+    {
+        sandboxEnabled_.store(enabled, std::memory_order_relaxed);
+        if (enabled) sandboxParamsSyncedOnConn_.store(false, std::memory_order_relaxed);
+    }
     bool isSandboxEnabled() const { return sandboxEnabled_.load(std::memory_order_relaxed); }
     void setSavedSandboxPreset(int idx) { savedSandboxPreset_.store(idx, std::memory_order_relaxed); }
     int getSavedSandboxPreset() const { return savedSandboxPreset_.load(std::memory_order_relaxed); }
     uint32_t getStateVersion() const { return stateVersion_.load(std::memory_order_relaxed); }
-    void setSavedSandboxParams(const remotejsfx::SandboxParamsPayload& p)
+    void setSavedSandboxParams(const remotejsfx::SandboxParamsPayload& p, bool markSynced = false)
     {
-        std::lock_guard<std::mutex> lock(sandboxStateMutex_);
-        savedSandboxParams_ = p;
-        hasSavedSandboxParams_ = true;
+        {
+            std::lock_guard<std::mutex> lock(sandboxStateMutex_);
+            savedSandboxParams_ = p;
+            hasSavedSandboxParams_ = true;
+        }
+        sandboxParamsSyncedOnConn_.store(markSynced, std::memory_order_relaxed);
     }
     bool getSavedSandboxParams(remotejsfx::SandboxParamsPayload& out) const
     {
@@ -170,6 +177,7 @@ private:
     mutable std::mutex sandboxStateMutex_;
     remotejsfx::SandboxParamsPayload savedSandboxParams_{};
     bool hasSavedSandboxParams_{ false };
+    std::atomic<bool> sandboxParamsSyncedOnConn_{ false };
     int64_t lastScriptAckMs_{ 0 };
     bool takeoverDiagLogged_{ false };
     std::atomic<bool> phoneMonitorEnabled_{ false };

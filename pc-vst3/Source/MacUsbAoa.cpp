@@ -119,11 +119,13 @@ bool openBulkInterfaceOnDevice(IOUSBDeviceInterface** dev, void*& outIface, uint
                     }
                     if (foundIn != 0 && foundOut != 0)
                     {
+                        (*intf)->AbortPipe(intf, foundIn);
+                        (*intf)->AbortPipe(intf, foundOut);
                         (*intf)->ClearPipeStall(intf, foundIn);
                         (*intf)->ClearPipeStall(intf, foundOut);
                         // Drain any stale leftover bytes from a previous session (e.g. LAN->AOA switchback)
                         uint8_t drainBuf[4096];
-                        for (int d = 0; d < 8; ++d)
+                        for (int d = 0; d < 16; ++d)
                         {
                             UInt32 drainSz = sizeof(drainBuf);
                             IOReturn dkr = (*intf)->ReadPipeTO(intf, foundIn, drainBuf, &drainSz, 5, 5);
