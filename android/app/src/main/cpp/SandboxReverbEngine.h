@@ -1363,25 +1363,6 @@ private:
         const float dz = params_.srcZ - params_.micZ;
         const float directDist = std::sqrt(dx*dx + dy*dy + dz*dz);
 
-        // Tiny MLP control-rate acoustic calibration (trained on 270 real MIT IRs + physics augmentation).
-        // Runs once per scene rebuild (~0.02 ms), zero real-time audio-thread overhead.
-        remotejsfx::SandboxReverbModel::Input mlIn{};
-        mlIn.widthM = params_.width;
-        mlIn.depthM = params_.depth;
-        mlIn.heightM = params_.height;
-        mlIn.alphaLow = avgAlphaLow;
-        mlIn.alphaHigh = avgAlphaHigh;
-        mlIn.scatter = std::clamp(
-            0.6f * getMaterial(params_.wallMat).scatter +
-            0.2f * getMaterial(params_.floorMat).scatter +
-            0.2f * getMaterial(params_.ceilMat).scatter, 0.0f, 1.0f);
-        mlIn.ceilShape = params_.ceilShape;
-        mlIn.clutter = params_.clutter;
-        mlIn.obsCount = params_.customObsCount;
-        mlIn.srcMicDistM = directDist;
-        const auto mlOut = remotejsfx::SandboxReverbModel::predict(mlIn);
-        rt60Low  = std::clamp(rt60Low  * mlOut.rt60LowMul,  0.08f, 12.0f);
-        rt60High = std::clamp(rt60High * mlOut.rt60HighMul, 0.06f, 10.0f);
         float dL, dR, gL, gR, shL, shR;
         computeEarResponseLocked(dx, dz, directDist, dL, dR, gL, gR, shL, shR);
         directDelayL_ = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
@@ -1468,6 +1449,208 @@ private:
                               });
             erTaps_.resize(maxErTaps);
         }
+        // Tiny MLP v2 control-rate acoustic calibration (18->48->48->6, geometry & ray-tracing aware).
+        // Runs once per scene rebuild (~0.03 ms), AFTER erTaps_ merging/truncation so it sees true
+        // concavity, opening leakage, LOS occlusion, measured ER mean free path ratio, and ER density.
+        auto computeConcavity = [&]() -> float {
+            if (n < 4) return 0.0f;
+            struct Pt { float x, z; };
+            Pt pts[kMaxPolyVerts];
+            for (int i = 0; i < n; ++i) pts[i] = { params_.polyX[i] * W, params_.polyZ[i] * D };
+            std::sort(pts, pts + n, [](const Pt& a, const Pt& b) {
+                return (a.x < b.x) || (a.x == b.x && a.z < b.z);
+            });
+            auto cross = [](const Pt& o, const Pt& a, const Pt& b) {
+                return (a.x - o.x) * (b.z - o.z) - (a.z - o.z) * (b.x - o.x);
+            };
+            Pt hull[kMaxPolyVerts * 2];
+            int k = 0;
+            for (int i = 0; i < n; ++i) {
+                while (k >= 2 && cross(hull[k - 2], hull[k - 1], pts[i]) <= 0.0f) --k;
+                hull[k++] = pts[i];
+            }
+            for (int i = n - 2, t = k + 1; i >= 0; --i) {
+                while (k >= t && cross(hull[k - 2], hull[k - 1], pts[i]) <= 0.0f) --k;
+                hull[k++] = pts[i];
+            }
+            const int hn = std::max(0, k - 1);
+            if (hn < 3) return 0.0f;
+            float hArea2 = 0.0f;
+            for (int i = 0; i < hn; ++i) {
+                const int j = (i + 1) % hn;
+                hArea2 += (hull[i].x * hull[j].z - hull[j].x * hull[i].z);
+            }
+            const float hullArea = std::max(areaFloor, std::fabs(hArea2) * 0.5f);
+            return std::clamp(1.0f - areaFloor / hullArea, 0.0f, 1.0f);
+        };
+        const float polyConcavity = computeConcavity();
+
+        float openAreaSum = 0.0f;
+        for (int i = 0; i < params_.openingCount; ++i) {
+            const auto& op = params_.openings[i];
+            if (op.wallIdx >= n || op.curtain == 2) continue;
+            const int wi = static_cast<int>(op.wallIdx);
+            const int wj = (wi + 1) % n;
+            const float segLen = std::hypot((params_.polyX[wj] - params_.polyX[wi]) * W,
+                                            (params_.polyZ[wj] - params_.polyZ[wi]) * D);
+            const float opSpan = std::clamp(op.t1 - op.t0, 0.0f, 1.0f);
+            const float opH = (op.type == 0) ? (H * 0.55f) : (H * 0.80f);
+            const float baseOpen = (op.type == 2) ? std::max(0.25f, op.openRatio) : op.openRatio;
+            const float effOpen = std::clamp(baseOpen, 0.0f, 1.0f) * (op.curtain == 1 ? 0.55f : 1.0f);
+            openAreaSum += segLen * opSpan * opH * effOpen;
+        }
+        const float openingRatioVal = std::clamp(openAreaSum / std::max(1.0f, areaWalls), 0.0f, 1.0f);
+
+        auto isDirectOccluded = [&]() -> float {
+            const float ax = params_.srcX, az = params_.srcZ, ay = params_.srcY;
+            const float bx = params_.micX, bz = params_.micZ, by = params_.micY;
+            const float sdx = bx - ax, sdz = bz - az;
+            // 1) Concave wall self-occlusion
+            for (int i = 0; i < n; ++i) {
+                const int j = (i + 1) % n;
+                const float cx = params_.polyX[i] * W, cz = params_.polyZ[i] * D;
+                const float edx = params_.polyX[j] * W - cx, edz = params_.polyZ[j] * D - cz;
+                const float denom = sdx * edz - sdz * edx;
+                if (std::fabs(denom) < 1e-6f) continue;
+                const float t = ((cx - ax) * edz - (cz - az) * edx) / denom;
+                const float u = ((cx - ax) * sdz - (cz - az) * sdx) / denom;
+                if (t > 0.02f && t < 0.98f && u > 0.01f && u < 0.99f) return 1.0f;
+            }
+            // 2) Custom height-bounded obstacle occlusion
+            const float segLenSq = sdx * sdx + sdz * sdz;
+            if (segLenSq > 1e-4f) {
+                for (int oi = 0; oi < params_.customObsCount; ++oi) {
+                    const auto& ob = params_.customObs[oi];
+                    float yBot = 0.0f, yTop = H;
+                    inferObstacleHeightRange(ob, H, yBot, yTop);
+                    if (yTop <= yBot + 0.02f) continue;
+                    const float tClosest = std::clamp(((ob.x - ax) * sdx + (ob.z - az) * sdz) / segLenSq, 0.02f, 0.98f);
+                    const float hy = ay + (by - ay) * tClosest;
+                    if (hy < yBot || hy > yTop) continue;
+                    const float px = ax + sdx * tClosest, pz = az + sdz * tClosest;
+                    const float rad = std::max(0.12f, 0.5f * (ob.rx + ob.rz));
+                    const float ddx = px - ob.x, ddz = pz - ob.z;
+                    if (ddx * ddx + ddz * ddz <= rad * rad) return 1.0f;
+                }
+            }
+            return 0.0f;
+        };
+        const float directOccludedVal = isDirectOccluded();
+
+        const float erDensityVal = std::clamp(static_cast<float>(erTaps_.size()) / 192.0f, 0.0f, 1.0f);
+        float erMfpRatioVal = 1.0f;
+        float erSkewnessVal = 0.2f;
+        float dirEnergyAsymVal = 0.1f;
+        if (!erTaps_.empty()) {
+            double sumPathM = 0.0, sumW = 0.0, sumT = 0.0, sumEL = 0.0, sumER = 0.0;
+            for (const auto& t : erTaps_) {
+                const float avgSamp = 0.5f * static_cast<float>(t.delayL + t.delayR);
+                const float tMs = (avgSamp / sampleRate_) * 1000.0f;
+                const float eL = t.gainL * t.gainL;
+                const float eR = t.gainR * t.gainR;
+                const float wE = static_cast<double>(eL + eR) + 1e-12;
+                sumPathM += static_cast<double>(tMs * 0.001f) * static_cast<double>(kSpeedOfSound);
+                sumW += wE;
+                sumT += wE * static_cast<double>(tMs);
+                sumEL += static_cast<double>(eL);
+                sumER += static_cast<double>(eR);
+            }
+            const float meanPathM = static_cast<float>(sumPathM / static_cast<double>(erTaps_.size()));
+            erMfpRatioVal = std::clamp(meanPathM / std::max(0.5f, mfp), 0.1f, 3.0f);
+            dirEnergyAsymVal = std::clamp(static_cast<float>(std::fabs(sumEL - sumER) / std::max(1e-9, sumEL + sumER)), 0.0f, 1.0f);
+            if (erTaps_.size() >= 3 && sumW > 1e-9) {
+                const double meanT = sumT / sumW;
+                double m2 = 0.0, m3 = 0.0;
+                for (const auto& t : erTaps_) {
+                    const float avgSamp = 0.5f * static_cast<float>(t.delayL + t.delayR);
+                    const double dt = (static_cast<double>(avgSamp) / sampleRate_) * 1000.0 - meanT;
+                    const double wE = static_cast<double>(t.gainL * t.gainL + t.gainR * t.gainR) + 1e-12;
+                    m2 += wE * dt * dt;
+                    m3 += wE * dt * dt * dt;
+                }
+                const double var = m2 / sumW;
+                const double sd = std::sqrt(std::max(1e-4, var));
+                erSkewnessVal = std::clamp(static_cast<float>((m3 / sumW) / (sd * sd * sd)), -2.0f, 2.0f);
+            }
+        }
+
+        // v3 shape-discriminating polygon features: parallel wall ratio & narrowest bottleneck chord
+        float parallelPairRatioVal = 0.8f;
+        float minNeckRatioVal = 0.8f;
+        {
+            float ux[kMaxPolyVerts], uz[kMaxPolyVerts];
+            for (int i = 0; i < n; ++i) {
+                const int j = (i + 1) % n;
+                const float ex = (params_.polyX[j] - params_.polyX[i]) * W;
+                const float ez = (params_.polyZ[j] - params_.polyZ[i]) * D;
+                const float len = std::max(1e-4f, std::hypot(ex, ez));
+                ux[i] = ex / len;
+                uz[i] = ez / len;
+            }
+            int parCount = 0;
+            for (int i = 0; i < n; ++i) {
+                bool hasPar = false;
+                for (int j = 0; j < n; ++j) {
+                    if (j == i || j == (i + 1) % n || j == (i + n - 1) % n) continue;
+                    const float d = std::fabs(ux[i] * ux[j] + uz[i] * uz[j]);
+                    if (d > 0.96f) { hasPar = true; break; } // within ~16 deg of parallel
+                }
+                if (hasPar) ++parCount;
+            }
+            parallelPairRatioVal = std::clamp(static_cast<float>(parCount) / static_cast<float>(std::max(1, n)), 0.0f, 1.0f);
+
+            const float diag = std::max(1.0f, std::hypot(W, D));
+            float minChord = diag;
+            if (n >= 4) {
+                for (int i = 0; i < n; ++i) {
+                    const float ax = params_.polyX[i] * W, az = params_.polyZ[i] * D;
+                    for (int j = i + 2; j < n; ++j) {
+                        if (i == 0 && j == n - 1) continue; // adjacent wrap
+                        const float ch = std::hypot(params_.polyX[j] * W - ax, params_.polyZ[j] * D - az);
+                        if (ch > 0.25f && ch < minChord) minChord = ch;
+                    }
+                }
+                minNeckRatioVal = std::clamp(minChord / diag, 0.08f, 1.0f);
+            } else {
+                minNeckRatioVal = std::clamp(std::min(W, D) / diag, 0.2f, 1.0f);
+            }
+        }
+
+        remotejsfx::SandboxReverbModel::Input mlIn{};
+        mlIn.widthM = W;
+        mlIn.depthM = D;
+        mlIn.heightM = H;
+        mlIn.trueVolumeM3 = V;
+        mlIn.trueMfpM = mfp;
+        mlIn.alphaLow = avgAlphaLow;
+        mlIn.alphaHigh = avgAlphaHigh;
+        mlIn.scatter = std::clamp(
+            0.6f * wMat.scatter + 0.2f * fMat.scatter + 0.2f * cMat.scatter, 0.0f, 1.0f);
+        mlIn.ceilShape = params_.ceilShape;
+        mlIn.clutter = params_.clutter;
+        mlIn.obsCount = params_.customObsCount;
+        mlIn.srcMicDistM = directDist;
+        mlIn.concavity = polyConcavity;
+        mlIn.openingRatio = openingRatioVal;
+        mlIn.directOccluded = directOccludedVal;
+        mlIn.erMfpRatio = erMfpRatioVal;
+        mlIn.erDensity = erDensityVal;
+        mlIn.parallelPairRatio = parallelPairRatioVal;
+        mlIn.minNeckRatio = minNeckRatioVal;
+        mlIn.erSkewness = erSkewnessVal;
+        mlIn.dirEnergyAsym = dirEnergyAsymVal;
+        const auto mlOut = remotejsfx::SandboxReverbModel::predict(mlIn);
+        rt60Low  = std::clamp(rt60Low  * mlOut.rt60LowMul,  0.08f, 12.0f);
+        rt60High = std::clamp(rt60High * mlOut.rt60HighMul, 0.06f, 10.0f);
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_INFO, "RemoteJSFX",
+            "[SBX_MLP] v3 conc=%.2f open=%.2f occ=%.0f par=%.2f neck=%.2f skew=%+.2f asym=%.2f -> rtL=%.2f rtH=%.2f tilt=%.2f ER=%.2f diff=%+.2f diffr=%.2f ds=%.2f",
+            polyConcavity, openingRatioVal, directOccludedVal,
+            parallelPairRatioVal, minNeckRatioVal, erSkewnessVal, dirEnergyAsymVal,
+            mlOut.rt60LowMul, mlOut.rt60HighMul, mlOut.hfDampTilt,
+            mlOut.erLateGainMul, mlOut.diffusionAdd, mlOut.diffractionCut, mlOut.doubleSlope);
+#endif
+
         // 1/sqrt(tapCount) normalization keeps Ultra/ECO and GPU/CPU loudness-matched with natural depth
         erNorm_ = std::clamp(std::sqrt(24.0f / std::max(1.0f, static_cast<float>(erTaps_.size()))) * mlOut.erLateGainMul, 0.24f, 1.28f);
 
@@ -1503,8 +1686,12 @@ private:
             lfoInc_[c] = 2.0 * kPi * static_cast<double>(kLfoHz[c]) / static_cast<double>(sampleRate_);
 
             const float lineSec = static_cast<float>(len) / sampleRate_;
-            const float effRtHigh = std::min(rt60High, rt60Low * 0.62f);
-            const float gLow  = std::pow(10.0f, -3.0f * lineSec / rt60Low);
+            // v3 double-slope coupled-room decay: stagger early half (fast) vs late half (slow coupled zone)
+            const float dsSpread = mlOut.doubleSlope * 0.24f;
+            const float chRtScale = (c < (kFdnChannels / 2)) ? (1.0f - dsSpread) : (1.0f + dsSpread);
+            const float chRtLow = std::clamp(rt60Low * chRtScale, 0.08f, 12.0f);
+            const float effRtHigh = std::min(rt60High * chRtScale, chRtLow * 0.62f);
+            const float gLow  = std::pow(10.0f, -3.0f * lineSec / chRtLow);
             const float gHigh = std::pow(10.0f, -3.0f * lineSec / std::max(0.06f, effRtHigh));
             fdnGain_[c] = std::clamp(gLow, 0.08f, 0.985f);
             const float ratio = (gLow > 0.01f) ? std::clamp(gHigh / gLow, 0.08f, 0.88f) : 0.40f;
