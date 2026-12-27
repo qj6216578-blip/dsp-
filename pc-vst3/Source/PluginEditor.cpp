@@ -132,14 +132,141 @@ int32_t RemoteJSFXEditor::onShowMenu(void* userData, const char* menuSpec, int32
         }
     }
 
+    // Guard against macOS REAPER VST3 modal-loop re-entrancy & stuck modifier keys
+    if (self->menuOpen_)
+        return 0;
+    self->menuOpen_ = true;
+    self->stopTimer();
     auto screenPos = self->gfxCanvas_.localPointToGlobal(juce::Point<int>(xpos, ypos));
-    return static_cast<int32_t>(stack.front().first.showMenu(
-        juce::PopupMenu::Options().withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1))));
+    const int result = stack.front().first.showMenu(
+        juce::PopupMenu::Options()
+            .withParentComponent(&self->gfxCanvas_)
+            .withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)));
+    self->gfxMouseDragging_ = false;
+    self->gfxMouseGraceTicks_ = 0;
+    self->menuOpen_ = false;
+    self->startTimerHz(30);
+    return static_cast<int32_t>(result);
 }
+
+
+namespace {
+class RemoteJsfxLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    RemoteJsfxLookAndFeel()
+    {
+        setColour(juce::TextButton::buttonColourId, juce::Colour(0xff1c232d));
+        setColour(juce::TextButton::buttonOnColourId, juce::Colour(0xff243040));
+        setColour(juce::TextButton::textColourOffId, juce::Colour(0xffe2e8f0));
+        setColour(juce::TextButton::textColourOnId, juce::Colour(0xffffffff));
+        setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff1a212b));
+        setColour(juce::ComboBox::textColourId, juce::Colour(0xffe2e8f0));
+        setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff2f3b4c));
+        setColour(juce::ComboBox::arrowColourId, juce::Colour(0xff94a3b8));
+        setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff141921));
+        setColour(juce::TextEditor::textColourId, juce::Colour(0xffe2e8f0));
+        setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff2a3444));
+        setColour(juce::TextEditor::focusedOutlineColourId, juce::Colour(0xff38bdf8));
+        setColour(juce::Label::textColourId, juce::Colour(0xffcbd5e1));
+    }
+
+    void drawButtonBackground(juce::Graphics& g, juce::Button& button,
+                              const juce::Colour& bgColour, bool isHighlighted, bool isDown) override
+    {
+        auto r = button.getLocalBounds().toFloat().reduced(0.5f);
+        auto fill = bgColour;
+        if (isDown) fill = fill.brighter(0.14f);
+        else if (isHighlighted) fill = fill.brighter(0.08f);
+        g.setColour(fill);
+        g.fillRoundedRectangle(r, 6.0f);
+        g.setColour(isHighlighted ? juce::Colour(0xff3d4d63) : juce::Colour(0xff2e3a4a));
+        g.drawRoundedRectangle(r, 6.0f, 1.0f);
+    }
+
+    void drawToggleButton(juce::Graphics& g, juce::ToggleButton& button,
+                          bool isHighlighted, bool /*isDown*/) override
+    {
+        auto b = button.getLocalBounds().toFloat();
+        const float boxSz = 14.0f;
+        juce::Rectangle<float> box(2.0f, (b.getHeight() - boxSz) * 0.5f, boxSz, boxSz);
+        const bool on = button.getToggleState();
+
+        if (on)
+        {
+            g.setColour(juce::Colour(0xff38bdf8));
+            g.fillRoundedRectangle(box, 3.5f);
+            juce::Path tick;
+            tick.startNewSubPath(box.getX() + 3.2f, box.getCentreY() + 0.3f);
+            tick.lineTo(box.getX() + 5.8f, box.getBottom() - 3.6f);
+            tick.lineTo(box.getRight() - 3.0f, box.getY() + 3.6f);
+            g.setColour(juce::Colour(0xff0b1220));
+            g.strokePath(tick, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+        }
+        else
+        {
+            g.setColour(juce::Colour(0xff161c24));
+            g.fillRoundedRectangle(box, 3.5f);
+            g.setColour(isHighlighted ? juce::Colour(0xff526580) : juce::Colour(0xff364355));
+            g.drawRoundedRectangle(box, 3.5f, 1.1f);
+        }
+
+        g.setColour(on ? juce::Colour(0xfff1f5f9) : juce::Colour(0xffcbd5e1));
+        g.setFont(juce::Font(juce::FontOptions(12.5f)));
+        g.drawText(button.getButtonText(),
+                   static_cast<int>(box.getRight() + 5.0f), 0,
+                   static_cast<int>(b.getWidth() - box.getRight() - 6.0f), static_cast<int>(b.getHeight()),
+                   juce::Justification::centredLeft, true);
+    }
+
+    void drawComboBox(juce::Graphics& g, int width, int height, bool /*isButtonDown*/,
+                      int /*buttonX*/, int /*buttonY*/, int /*buttonW*/, int /*buttonH*/, juce::ComboBox& box) override
+    {
+        auto r = juce::Rectangle<float>(0.5f, 0.5f, static_cast<float>(width) - 1.0f, static_cast<float>(height) - 1.0f);
+        g.setColour(box.findColour(juce::ComboBox::backgroundColourId));
+        g.fillRoundedRectangle(r, 6.0f);
+        g.setColour(box.findColour(juce::ComboBox::outlineColourId));
+        g.drawRoundedRectangle(r, 6.0f, 1.0f);
+
+        juce::Path arrow;
+        const float cx = static_cast<float>(width) - 11.0f;
+        const float cy = static_cast<float>(height) * 0.5f;
+        arrow.startNewSubPath(cx - 3.5f, cy - 1.5f);
+        arrow.lineTo(cx, cy + 2.0f);
+        arrow.lineTo(cx + 3.5f, cy - 1.5f);
+        g.setColour(box.findColour(juce::ComboBox::arrowColourId));
+        g.strokePath(arrow, juce::PathStrokeType(1.4f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
+    }
+
+    void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
+    {
+        label.setBounds(8, 1, box.getWidth() - 24, box.getHeight() - 2);
+        label.setFont(juce::Font(juce::FontOptions(12.0f)));
+    }
+};
+
+static void drawLinkGlyph(juce::Graphics& g, juce::Rectangle<float> r, juce::Colour col)
+{
+    const float cx = r.getCentreX();
+    const float cy = r.getCentreY();
+    const float rad = juce::jmin(r.getWidth(), r.getHeight()) * 0.14f;
+    g.setColour(col);
+    g.drawLine(cx - rad * 2.1f, cy + rad * 2.1f, cx + rad * 2.1f, cy - rad * 2.1f, 1.6f);
+    g.drawEllipse(cx - rad * 3.1f, cy + rad * 1.1f, rad * 2.0f, rad * 2.0f, 1.5f);
+    g.drawEllipse(cx + rad * 1.1f, cy - rad * 3.1f, rad * 2.0f, rad * 2.0f, 1.5f);
+}
+} // namespace
 
 RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     : AudioProcessorEditor(&p), processor_(p)
 {
+    customLaf_ = std::make_unique<RemoteJsfxLookAndFeel>();
+    setLookAndFeel(customLaf_.get());
+    statusLabel_.setFont(juce::Font(juce::FontOptions(12.0f)));
+    statusLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffcbd5e1));
+    statusLabel_.setJustificationType(juce::Justification::centredLeft);
+    targetHostEditor_.setFont(juce::Font(juce::FontOptions(12.0f)));
+    targetHostEditor_.setJustification(juce::Justification::centredLeft);
     addAndMakeVisible(loadButton_);
     loadButton_.onClick = [this] {
         juce::Component::SafePointer<RemoteJSFXEditor> safeThis(this);
@@ -257,6 +384,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     paramViewport_.setViewedComponent(&paramContainer_, false);
     paramViewport_.setScrollBarsShown(true, false);
     addAndMakeVisible(paramViewport_);
+    // Welcome card is vector-painted cleanly in paint() with cyan keyword highlights
     addChildComponent(gfxCanvas_);
     sandboxPanel_.onSendParams = [this](const SandboxUiParams& sp) {
         remotejsfx::SandboxParamsPayload p{};
@@ -352,6 +480,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
 
 RemoteJSFXEditor::~RemoteJSFXEditor()
 {
+    setLookAndFeel(nullptr);
     processor_.setGfxCaptureEnabled(false);
 }
 
@@ -549,24 +678,18 @@ void RemoteJSFXEditor::rebuildParamRows()
         }
     }
 
-    int countLimit = anyActive ? RemoteJSFXProcessor::kMaxSliders : 8;
-    for (int i = 0; i < countLimit; ++i)
+    if (!anyActive)
+        return; // Show clean welcome guide instead of fake Slider 1..8 rows
+
+    for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
     {
         const auto& m = metas[static_cast<size_t>(i)];
-        if (anyActive && (!m.active || m.hidden))
+        if (!m.active || m.hidden)
             continue;
 
         auto row = std::make_unique<ParamRow>();
         row->sliderIndex = i;
         row->meta = m;
-        if (!anyActive)
-        {
-            row->meta.active = true;
-            row->meta.name = "Slider " + juce::String(i + 1);
-            row->meta.minVal = 0.0f;
-            row->meta.maxVal = 1.0f;
-            row->meta.step = 0.01f;
-        }
 
         row->label = std::make_unique<juce::Label>();
         row->label->setJustificationType(juce::Justification::centredRight);
@@ -636,16 +759,20 @@ void RemoteJSFXEditor::rebuildParamRows()
 void RemoteJSFXEditor::updateEditorLayoutSize()
 {
     int rowCount = static_cast<int>(paramRows_.size());
-    const bool showSandbox = forceReverbView_ || (rowCount == 0 && !hasGfx_);
-    if (showSandbox)
+    if (forceReverbView_)
     {
         setSize(880, 540);
         return;
     }
+    if (rowCount == 0 && !hasGfx_)
+    {
+        setSize(880, 440);
+        return;
+    }
     int paramHeight = (rowCount > 0) ? juce::jmin(450, rowCount * 30 + 16) : 0;
-    int w = hasGfx_ ? juce::jmax(760, targetGfxW_ + 24) : 760;
-    int h = 64 + paramHeight + (hasGfx_ ? (targetGfxH_ + 12) : 0);
-    setSize(w, juce::jmax(200, h));
+    int w = hasGfx_ ? juce::jmax(860, targetGfxW_ + 28) : 860;
+    int h = 104 + paramHeight + (hasGfx_ ? (targetGfxH_ + 12) : 0);
+    setSize(w, juce::jmax(240, h));
 }
 
 void RemoteJSFXEditor::timerCallback()
@@ -774,6 +901,9 @@ void RemoteJSFXEditor::timerCallback()
         }
     }
 
+    if (inGfxRun_ || menuOpen_)
+        return;
+
     // Focus-aware @gfx FPS throttling (30fps when focused/visible, ~10fps when unfocused)
     ++gfxTickCounter_;
     if (!isShowing())
@@ -861,7 +991,9 @@ void RemoteJSFXEditor::timerCallback()
             gc.show_menu = &RemoteJSFXEditor::onShowMenu;
 
             ysfx_gfx_setup(gfxFx_.get(), &gc);
+            inGfxRun_ = true;
             dirty = ysfx_gfx_run(gfxFx_.get());
+            inGfxRun_ = false;
         }
 
         uint64_t changed = ysfx_fetch_slider_changes(gfxFx_.get()) | ysfx_fetch_slider_automations(gfxFx_.get());
@@ -885,48 +1017,162 @@ void RemoteJSFXEditor::timerCallback()
 
 void RemoteJSFXEditor::paint(juce::Graphics& g)
 {
-    g.fillAll(juce::Colour(0xff1e222a));
+    // Deep studio slate background
+    g.fillAll(juce::Colour(0xff10151c));
+
+    // Rounded top toolbar container card
+    if (!toolbarRect_.isEmpty())
+    {
+        auto tb = toolbarRect_.toFloat();
+        g.setColour(juce::Colour(0xff161c24));
+        g.fillRoundedRectangle(tb, 8.0f);
+        g.setColour(juce::Colour(0xff273140));
+        g.drawRoundedRectangle(tb, 8.0f, 1.0f);
+
+        // Inset status pill backing behind statusLabel_
+        auto sb = statusLabel_.getBounds().toFloat().expanded(3.0f, 0.0f);
+        if (sb.getWidth() > 24.0f)
+        {
+            g.setColour(juce::Colour(0xff12171f));
+            g.fillRoundedRectangle(sb, 6.0f);
+            g.setColour(juce::Colour(0xff263140));
+            g.drawRoundedRectangle(sb, 6.0f, 1.0f);
+        }
+    }
+
+    // Bottom status bar matching preview aesthetic
+    if (!footerRect_.isEmpty())
+    {
+        auto fb = footerRect_.toFloat();
+        g.setColour(juce::Colour(0xff0d1117));
+        g.fillRect(fb);
+        g.setColour(juce::Colour(0xff232c38));
+        g.drawHorizontalLine(footerRect_.getY(), fb.getX(), fb.getRight());
+
+        const double sr = processor_.getSampleRate();
+        const int latSamples = processor_.getLatencySamples();
+        const double latMs = (sr > 0.0) ? (static_cast<double>(latSamples) * 1000.0 / sr) : 0.0;
+        const juce::String leftTxt = "Latency: " + juce::String(latMs, 1) + " ms    "
+                                   + "32-bit float / " + juce::String(sr > 0.0 ? static_cast<int>(sr / 1000.0) : 48) + " kHz";
+        g.setColour(juce::Colour(0xff64748b));
+        g.setFont(juce::Font(juce::FontOptions(11.5f)));
+        g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
+        g.drawText("v7.6", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+    }
+
+    // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
+    const int rowCount = static_cast<int>(paramRows_.size());
+    const bool showWelcome = !forceReverbView_ && (rowCount == 0 && !hasGfx_);
+    if (showWelcome && !contentRect_.isEmpty())
+    {
+        auto card = contentRect_.toFloat();
+        g.setColour(juce::Colour(0xff141a22));
+        g.fillRoundedRectangle(card, 12.0f);
+        g.setColour(juce::Colour(0xff273242));
+        g.drawRoundedRectangle(card, 12.0f, 1.0f);
+
+        const float cx = card.getCentreX();
+        const float topY = card.getY() + juce::jmax(22.0f, (card.getHeight() - 260.0f) * 0.5f);
+
+        // Centered glowing link icon badge
+        juce::Rectangle<float> badge(cx - 22.0f, topY, 44.0f, 44.0f);
+        g.setColour(juce::Colour(0xff1b232e));
+        g.fillRoundedRectangle(badge, 10.0f);
+        g.setColour(juce::Colour(0xff324054));
+        g.drawRoundedRectangle(badge, 10.0f, 1.0f);
+        drawLinkGlyph(g, badge.reduced(8.0f), juce::Colour(0xff94a3b8));
+
+        // Title & subtitle
+        g.setColour(juce::Colour(0xfff1f5f9));
+        g.setFont(juce::Font(juce::FontOptions(22.0f).withStyle("Bold")));
+        g.drawText(juce::String::fromUTF8("RemoteJSFX — 手机 DSP 运算器"),
+                   juce::Rectangle<float>(card.getX() + 24.0f, topY + 60.0f, card.getWidth() - 48.0f, 32.0f),
+                   juce::Justification::centred, true);
+
+        g.setColour(juce::Colour(0xff94a3b8));
+        g.setFont(juce::Font(juce::FontOptions(13.0f)));
+        g.drawText(juce::String::fromUTF8("把 REAPER JSFX 效果器与混响室小模型卸载到安卓手机实时运算（全程 32-bit float 无损音质）"),
+                   juce::Rectangle<float>(card.getX() + 24.0f, topY + 94.0f, card.getWidth() - 48.0f, 22.0f),
+                   juce::Justification::centred, true);
+
+        // Subtle divider hairline
+        const float divY = topY + 128.0f;
+        g.setColour(juce::Colour(0xff252f3d));
+        g.drawLine(card.getX() + 48.0f, divY, card.getRight() - 48.0f, divY, 1.0f);
+
+        // 5-line numbered guide with cyan keyword highlights
+        const juce::Colour txtCol(0xffcbd5e1);
+        const juce::Colour accCol(0xff38bdf8);
+        const juce::Font bodyFont(juce::FontOptions(13.0f));
+        const float textW = juce::jmin(560.0f, card.getWidth() - 80.0f);
+        const float startX = cx - textW * 0.5f;
+        float lineY = divY + 20.0f;
+
+        auto drawStep = [&](std::initializer_list<std::pair<const char*, bool>> segs) {
+            juce::AttributedString as;
+            as.setJustification(juce::Justification::centredLeft);
+            for (const auto& s : segs)
+                as.append(juce::String::fromUTF8(s.first), bodyFont, s.second ? accCol : txtCol);
+            juce::TextLayout tl;
+            tl.createLayout(as, textW);
+            tl.draw(g, juce::Rectangle<float>(startX, lineY, textW, 24.0f));
+            lineY += 25.0f;
+        };
+
+        drawStep({{"1. 连接手机：USB 直连自动走 ", false}, {"AOA", true}, {" 通道，或同一 Wi-Fi 填 IP 点 ", false}, {"Apply", true}});
+        drawStep({{"2. 加载效果器：点击左上角 ", false}, {"Load .jsfx", true}, {" 选择任意 JSFX 脚本", false}});
+        drawStep({{"3. 混响室小模型：勾选 ", false}, {"Reverb", true}, {" 打开房间建模，基于真实脉冲数据训练的小模型在手机端实时算出空间衰减", false}});
+        drawStep({{"4. 频谱与响度：勾选 ", false}, {"Meter", true}, {" 零延迟直通，在手机查看实时频谱与 LUFS", false}});
+        drawStep({{"5. 手机监听：勾选 ", false}, {"Spk", true}, {" 一键将音轨推流到手机扬声器试听", false}});
+    }
 }
 
 void RemoteJSFXEditor::resized()
 {
-    auto area = getLocalBounds().reduced(12);
-    auto top = area.removeFromTop(32);
-    loadButton_.setBounds(top.removeFromLeft(110));
+    auto full = getLocalBounds();
+    footerRect_ = full.removeFromBottom(26);
+
+    auto area = full.reduced(14, 12);
+    toolbarRect_ = area.removeFromTop(42);
+    auto top = toolbarRect_.reduced(8, 7);
+
+    loadButton_.setBounds(top.removeFromLeft(96));
     top.removeFromLeft(8);
     if (lockButton_.isVisible())
     {
-        lockButton_.setBounds(top.removeFromRight(105));
-        top.removeFromRight(8);
+        lockButton_.setBounds(top.removeFromRight(96));
+        top.removeFromRight(6);
     }
-    reportButton_.setBounds(top.removeFromRight(36));
-    top.removeFromRight(3);
-    reverbButton_.setBounds(top.removeFromRight(62));
-    top.removeFromRight(3);
-    spkButton_.setBounds(top.removeFromRight(46));
-    top.removeFromRight(3);
-    meterButton_.setBounds(top.removeFromRight(58));
-    top.removeFromRight(3);
-    codecCombo_.setBounds(top.removeFromRight(58));
-    top.removeFromRight(3);
-    applyHostButton_.setBounds(top.removeFromRight(44));
-    top.removeFromRight(3);
-    targetHostEditor_.setBounds(top.removeFromRight(78));
-    top.removeFromRight(3);
-    modeCombo_.setBounds(top.removeFromRight(58));
+    reportButton_.setBounds(top.removeFromRight(38));
     top.removeFromRight(6);
-    statusLabel_.setBounds(top);
+    reverbButton_.setBounds(top.removeFromRight(66));
+    top.removeFromRight(4);
+    spkButton_.setBounds(top.removeFromRight(48));
+    top.removeFromRight(4);
+    meterButton_.setBounds(top.removeFromRight(60));
+    top.removeFromRight(8);
+    codecCombo_.setBounds(top.removeFromRight(64));
+    top.removeFromRight(6);
+    applyHostButton_.setBounds(top.removeFromRight(54));
+    top.removeFromRight(4);
+    targetHostEditor_.setBounds(top.removeFromRight(82));
+    top.removeFromRight(6);
+    modeCombo_.setBounds(top.removeFromRight(66));
+    top.removeFromRight(8);
+    statusLabel_.setBounds(top.reduced(4, 0));
 
     if (warningLabel_.isVisible())
     {
-        area.removeFromTop(4);
+        area.removeFromTop(6);
         warningLabel_.setBounds(area.removeFromTop(18));
     }
 
     area.removeFromTop(10);
+    contentRect_ = area;
 
     int rowCount = static_cast<int>(paramRows_.size());
-    const bool showSandbox = forceReverbView_ || (rowCount == 0 && !hasGfx_);
+    const bool showSandbox = forceReverbView_;
+    const bool showWelcome = !showSandbox && (rowCount == 0 && !hasGfx_);
     if (showSandbox)
     {
         paramViewport_.setVisible(false);
@@ -936,6 +1182,13 @@ void RemoteJSFXEditor::resized()
         return;
     }
     sandboxPanel_.setVisible(false);
+    if (showWelcome)
+    {
+        paramViewport_.setVisible(false);
+        gfxCanvas_.setVisible(false);
+        repaint();
+        return;
+    }
     if (rowCount > 0)
     {
         paramViewport_.setVisible(true);

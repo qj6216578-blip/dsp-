@@ -229,10 +229,11 @@ public:
         addAndMakeVisible(ceilBtn_);
         addAndMakeVisible(shapeBtn_);
 
-        // Ultra-only static badge (ECO mode removed)
+        // Ultra-only locked internally (hidden from UI)
         qualityBtn_.setEnabled(false);
         qualityBtn_.setInterceptsMouseClicks(false, false);
-        addAndMakeVisible(qualityBtn_);
+        qualityBtn_.setVisible(false);
+        addChildComponent(qualityBtn_);
 
         // Bottom CAD toolbar: per-wall material, openings, scene-aware furniture
         selWallMatBtn_.onClick = [this] {
@@ -418,8 +419,7 @@ public:
             wetSlider_.setBounds(row);
         }
 
-        p.removeFromTop(6);
-        qualityBtn_.setBounds(p.removeFromTop(26));
+        qualityBtn_.setBounds(0, 0, 0, 0);
         hintLabel_.setBounds(p.removeFromBottom(34));
     }
 

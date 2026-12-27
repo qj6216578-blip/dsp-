@@ -69,6 +69,10 @@ private:
     juce::Label statusLabel_;
     juce::Label warningLabel_;
 
+    std::unique_ptr<juce::LookAndFeel> customLaf_;
+    juce::Rectangle<int> toolbarRect_;
+    juce::Rectangle<int> contentRect_;
+    juce::Rectangle<int> footerRect_;
     juce::Viewport paramViewport_;
     juce::Component paramContainer_;
     std::vector<std::unique_ptr<ParamRow>> paramRows_;
@@ -82,6 +86,8 @@ private:
     ysfx_u gfxFx_;
     bool hasGfx_{ false };
     bool gfxMouseDragging_{ false };
+    bool inGfxRun_{ false };
+    bool menuOpen_{ false };
     int gfxMouseGraceTicks_{ 0 };
     int gfxTickCounter_{ 0 };
     int targetGfxW_{ 640 };

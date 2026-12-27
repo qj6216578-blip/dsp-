@@ -916,13 +916,16 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                                                         + monitorInterleaved_[static_cast<size_t>(i * 2 + 1)]);
             mux.sendMonitorAudio(numSamples, 1, sr > 0 ? sr : 48000, monMono.data());
         }
-        if (meterOnlyFlag && scriptVersion_.load(std::memory_order_relaxed) == 0)
-        {
-            if (reportedLatencySamples_ != 0)
-                updateReportedLatency();
-            activeRouteAndroid_.store(false);
-            return;
-        }
+    }
+
+    // Meter-only pass-through MUST always bypass localDelayBuf_ with 0-sample PDC,
+    // whether the phone is connected or disconnected (fixes 256ms metronome drift!).
+    if (meterOnlyFlag && scriptVersion_.load(std::memory_order_relaxed) == 0)
+    {
+        if (reportedLatencySamples_ != 0)
+            updateReportedLatency();
+        activeRouteAndroid_.store(false);
+        return;
     }
 
     // --- Transport stop / seek detection (online only) ---
@@ -985,8 +988,13 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     }
 
     // Ensure reported PDC matches active processing mode (0 for meter-only pass-through, localDelayLen_ otherwise)
-    if (reportedLatencySamples_ != juce::jmax(0, localDelayLen_))
-        updateReportedLatency();
+    {
+        const bool zeroLat = meterOnlyMode_.load(std::memory_order_relaxed)
+                             && (scriptVersion_.load(std::memory_order_relaxed) == 0);
+        const int expectedLat = zeroLat ? 0 : juce::jmax(0, localDelayLen_);
+        if (reportedLatencySamples_ != expectedLat)
+            updateReportedLatency();
+    }
 
     // Reset offline flag cleanly on falling edge so a second export always starts fresh!
     if (!isOffline && offlineWasActive_)
