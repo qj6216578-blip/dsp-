@@ -11,6 +11,7 @@
 
 #if defined(__ANDROID__)
 #include "SandboxGpuRayTracer.h"
+#include "SandboxReverbModel.h"
 #endif
 
 namespace remotejsfx {
@@ -86,7 +87,7 @@ public:
         int   polyCount = 4;
         float polyX[kMaxPolyVerts] = { 0.f, 1.f, 1.f, 0.f };
         float polyZ[kMaxPolyVerts] = { 0.f, 0.f, 1.f, 1.f };
-        int   qualityMode = 0; // 0=ECO (8ch FDN), 1=Ultra (16ch prime FDN + decorrelated 3D modes + deduped ray ER)
+        int   qualityMode = 1; // Ultra-only (4096x10 GPU + 16ch prime FDN + decorrelated 3D modes + deduped ray ER)
         uint8_t wallMats[kMaxPolyVerts] = { 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2, 2,2,2,2 };
         struct OpeningSpec {
             uint8_t wallIdx = 0;
@@ -161,9 +162,12 @@ public:
 
     void setParams(const Params& p) {
         std::lock_guard<std::mutex> lk(mutex_);
-        if (paramsNearEqualLocked(params_, p)) return;
+        // Clamp candidate FIRST so clamped vs unclamped never triggers false GPU rebuilds.
+        Params prev = params_;
         params_ = p;
         clampParamsLocked();
+        // Wet/dry-only changes never alter room geometry or ray reflections — skip GPU rebuild completely!
+        if (paramsNearEqualLocked(prev, params_)) return;
         rebuildAcousticsLocked();
     }
 
@@ -214,7 +218,8 @@ public:
 
     void setQualityMode(int mode) {
         std::lock_guard<std::mutex> lk(mutex_);
-        const int nm = std::clamp(mode, 0, 1);
+        (void)mode;
+        const int nm = 1; // Ultra-only (ECO removed)
         if (params_.qualityMode == nm) return;
         params_.qualityMode = nm;
         lastGpuDispatchMs_.store(0, std::memory_order_relaxed);
@@ -857,16 +862,15 @@ private:
             gp.floorReflLow = floorReflLow; gp.floorReflHigh = floorReflHigh;
             gp.ceilReflLow = ceilReflLow; gp.ceilReflHigh = ceilReflHigh;
             gp.clutter = params_.clutter;
-            gp.maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 4.5f : 3.0f), 6.0f, 140.0f);
+            gp.maxDist = std::clamp(roomSpan * 4.5f, 6.0f, 140.0f);
             gp.polyCount = nPoly;
             gp.openingCount = std::clamp(params_.openingCount, 0, kMaxOpenings);
             gp.obsCount = std::clamp(params_.customObsCount, 0, kMaxObstacles);
             gp.ceilShape = params_.ceilShape;
             gp.micMode = params_.micMode;
-            // High-density parallel GPU ray tracing (32x denser in Ultra vs old 64-ray CPU path)
-            const bool autoStepDown = (lastGpuMs_.load(std::memory_order_relaxed) > 12.0f);
-            gp.numRays = (params_.qualityMode == 1) ? (autoStepDown ? 2048 : 4096) : 512;
-            gp.maxBounces = (params_.qualityMode == 1) ? (autoStepDown ? 8 : 10) : 5;
+            // Keep full Ultra 4096x10 GPU ray tracing (user-preferred acoustic density)
+            gp.numRays = 4096;
+            gp.maxBounces = 10;
             gp.fromRight = fromRight ? 1 : 0;
             for (int i = 0; i < kMaxPolyVerts; ++i) {
                 gp.polyX[i] = params_.polyX[i];
@@ -936,9 +940,9 @@ private:
         }
 #endif
 
-        const float maxDist = std::clamp(roomSpan * (params_.qualityMode == 1 ? 3.8f : 2.6f), 6.0f, 110.0f);
-        const int numRays = (params_.qualityMode == 1) ? 64 : 28;
-        const int maxBounces = (params_.qualityMode == 1) ? 5 : 3;
+        const float maxDist = std::clamp(roomSpan * 3.8f, 6.0f, 110.0f);
+        const int numRays = 64;
+        const int maxBounces = 5;
 #if defined(__ANDROID__)
         // Never overwrite GPU-active telemetry just because a drag frame was rate-limited
         if (!throttledSkip) {
@@ -1289,7 +1293,7 @@ private:
         if (ne(a.srcX, b.srcX) || ne(a.srcZ, b.srcZ) || ne(a.srcY, b.srcY) || ne(a.srcWidth, b.srcWidth)) return false;
         if (ne(a.micX, b.micX) || ne(a.micZ, b.micZ) || ne(a.micY, b.micY)) return false;
         if (ne(a.micYaw, b.micYaw) || ne(a.srcYaw, b.srcYaw)) return false;
-        if (ne(a.clutter, b.clutter) || ne(a.wet, b.wet) || ne(a.dry, b.dry)) return false;
+        if (ne(a.clutter, b.clutter)) return false;
         if (a.sourceMode != b.sourceMode || a.micMode != b.micMode || a.qualityMode != b.qualityMode) return false;
         if (a.wallMat != b.wallMat || a.floorMat != b.floorMat || a.ceilMat != b.ceilMat || a.ceilShape != b.ceilShape) return false;
         if (a.polyCount != b.polyCount || a.openingCount != b.openingCount || a.customObsCount != b.customObsCount) return false;
@@ -1350,14 +1354,34 @@ private:
             (areaWalls * wMat.alphaHigh + areaFloor * fMat.alphaHigh + areaCeil * cMat.alphaHigh) / S + clutterHigh,
             0.020f, 0.96f);
 
-        const float rt60Low  = std::clamp(0.161f * V / (-S * std::log(1.0f - avgAlphaLow)), 0.08f, 12.0f);
-        const float rt60High = std::clamp(0.161f * V / (-S * std::log(1.0f - avgAlphaHigh)), 0.06f, 10.0f);
+        float rt60Low  = std::clamp(0.161f * V / (-S * std::log(1.0f - avgAlphaLow)), 0.08f, 12.0f);
+        float rt60High = std::clamp(0.161f * V / (-S * std::log(1.0f - avgAlphaHigh)), 0.06f, 10.0f);
         const float mfp = 4.0f * V / std::max(1.0f, S);
 
         const float dx = params_.srcX - params_.micX;
         const float dy = params_.srcY - params_.micY;
         const float dz = params_.srcZ - params_.micZ;
         const float directDist = std::sqrt(dx*dx + dy*dy + dz*dz);
+
+        // Tiny MLP control-rate acoustic calibration (trained on 270 real MIT IRs + physics augmentation).
+        // Runs once per scene rebuild (~0.02 ms), zero real-time audio-thread overhead.
+        remotejsfx::SandboxReverbModel::Input mlIn{};
+        mlIn.widthM = params_.width;
+        mlIn.depthM = params_.depth;
+        mlIn.heightM = params_.height;
+        mlIn.alphaLow = avgAlphaLow;
+        mlIn.alphaHigh = avgAlphaHigh;
+        mlIn.scatter = std::clamp(
+            0.6f * getMaterial(params_.wallMat).scatter +
+            0.2f * getMaterial(params_.floorMat).scatter +
+            0.2f * getMaterial(params_.ceilMat).scatter, 0.0f, 1.0f);
+        mlIn.ceilShape = params_.ceilShape;
+        mlIn.clutter = params_.clutter;
+        mlIn.obsCount = params_.customObsCount;
+        mlIn.srcMicDistM = directDist;
+        const auto mlOut = remotejsfx::SandboxReverbModel::predict(mlIn);
+        rt60Low  = std::clamp(rt60Low  * mlOut.rt60LowMul,  0.08f, 12.0f);
+        rt60High = std::clamp(rt60High * mlOut.rt60HighMul, 0.06f, 10.0f);
         float dL, dR, gL, gR, shL, shR;
         computeEarResponseLocked(dx, dz, directDist, dL, dR, gL, gR, shL, shR);
         directDelayL_ = std::clamp(static_cast<int>(dL + 0.5f), 1, kMaxDelaySamples - 2);
@@ -1436,7 +1460,7 @@ private:
 
         // Keep strongest ER taps within predictable real-time CPU budget (Ultra: 96, ECO: 48)
         const bool usedGpu = lastUsedGpu_.load(std::memory_order_relaxed);
-        const size_t maxErTaps = (params_.qualityMode == 1) ? (usedGpu ? 192u : 96u) : (usedGpu ? 96u : 48u);
+        const size_t maxErTaps = usedGpu ? 192u : 96u;
         if (erTaps_.size() > maxErTaps) {
             std::partial_sort(erTaps_.begin(), erTaps_.begin() + static_cast<ptrdiff_t>(maxErTaps), erTaps_.end(),
                               [](const ErTap& a, const ErTap& b) {
@@ -1445,7 +1469,7 @@ private:
             erTaps_.resize(maxErTaps);
         }
         // 1/sqrt(tapCount) normalization keeps Ultra/ECO and GPU/CPU loudness-matched with natural depth
-        erNorm_ = std::clamp(std::sqrt(24.0f / std::max(1.0f, static_cast<float>(erTaps_.size()))), 0.28f, 1.0f);
+        erNorm_ = std::clamp(std::sqrt(24.0f / std::max(1.0f, static_cast<float>(erTaps_.size()))) * mlOut.erLateGainMul, 0.24f, 1.28f);
 
         float minErMs = 999.0f;
         for (const auto& t : erTaps_) {
@@ -1484,18 +1508,18 @@ private:
             const float gHigh = std::pow(10.0f, -3.0f * lineSec / std::max(0.06f, effRtHigh));
             fdnGain_[c] = std::clamp(gLow, 0.08f, 0.985f);
             const float ratio = (gLow > 0.01f) ? std::clamp(gHigh / gLow, 0.08f, 0.88f) : 0.40f;
-            fdnDamp_[c] = std::clamp(1.0f - ratio + 0.18f, 0.24f, 0.90f);
+            fdnDamp_[c] = std::clamp((1.0f - ratio + 0.18f) * mlOut.hfDampTilt, 0.22f, 0.92f);
         }
 
         // Gentle velvet diffuser gain
-        const float diffG = std::clamp(0.62f + params_.clutter * 0.10f, 0.56f, 0.72f);
+        const float diffG = std::clamp(0.62f + params_.clutter * 0.10f + mlOut.diffusionAdd, 0.50f, 0.78f);
         for (int s = 0; s < kDiffStages; ++s) {
             diffL_[s].g = diffG - s * 0.022f;
             diffR_[s].g = diffG - s * 0.022f;
         }
 
         // Warm silky wet-bus air roll-off coeff (~5.2 - 7.8 kHz depending on size & clutter)
-        const float warmFc = std::clamp(7800.0f - params_.clutter * 1800.0f - std::min(V, 1200.0f) * 1.4f, 4200.0f, 8200.0f);
+        const float warmFc = std::clamp(7800.0f - params_.clutter * 1800.0f - mlOut.diffractionCut * 1500.0f - std::min(V, 1200.0f) * 1.4f, 3600.0f, 8200.0f);
         wetToneCoeff_ = std::exp(-2.0f * static_cast<float>(kPi) * warmFc / sampleRate_);
 
         // Real 3D Low-Frequency Room Modes (40-300 Hz) for Ultra mode standing-wave realism
@@ -1605,7 +1629,7 @@ private:
             diffInR = diffR_[s].process(diffInR);
         }
 
-        const int activeCh = (params_.qualityMode == 1) ? kFdnChannels : 8;
+        const int activeCh = kFdnChannels;
         float y[kFdnChannels];
         float sum = 0.0f;
         constexpr float kPiF = static_cast<float>(kPi);
@@ -1647,7 +1671,7 @@ private:
         lateR *= outNorm;
 
         // Ultra mode: decorrelated 3D low-frequency room mode resonator bank (no mono boxiness)
-        if (params_.qualityMode == 1) {
+        if (true) { // Ultra-only 3D room modes
             const float mIn = 0.5f * (inL + ((params_.sourceMode == 1) ? inR : inL));
             float modeSumL = 0.0f, modeSumR = 0.0f;
             for (int m = 0; m < kMaxRoomModes; ++m) {
@@ -1746,7 +1770,7 @@ private:
             diffInR = diffR_[s].process(diffInR);
         }
 
-        const int activeCh = (params_.qualityMode == 1) ? kFdnChannels : 8;
+        const int activeCh = kFdnChannels;
         float y[kFdnChannels];
         float sum = 0.0f;
         constexpr float kPiF = static_cast<float>(kPi);
@@ -1788,7 +1812,7 @@ private:
         lateR *= outNorm;
 
         // Ultra mode: decorrelated 3D low-frequency room mode resonator bank (no mono boxiness)
-        if (params_.qualityMode == 1) {
+        if (true) { // Ultra-only 3D room modes
             const float mIn = 0.5f * (inL + ((params_.sourceMode == 1) ? inR : inL));
             float modeSumL = 0.0f, modeSumR = 0.0f;
             for (int m = 0; m < kMaxRoomModes; ++m) {

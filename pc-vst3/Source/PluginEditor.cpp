@@ -54,10 +54,11 @@ void RemoteJSFXEditor::GfxCanvas::forwardMouse(const juce::MouseEvent& e, float 
 void RemoteJSFXEditor::GfxCanvas::mouseMove(const juce::MouseEvent& e) { forwardMouse(e, 0.0f, 0.0f); }
 void RemoteJSFXEditor::GfxCanvas::mouseDown(const juce::MouseEvent& e) { owner_.gfxMouseDragging_ = true; grabKeyboardFocus(); forwardMouse(e, 0.0f, 0.0f); }
 void RemoteJSFXEditor::GfxCanvas::mouseDrag(const juce::MouseEvent& e) { forwardMouse(e, 0.0f, 0.0f); }
-void RemoteJSFXEditor::GfxCanvas::mouseUp(const juce::MouseEvent& e)   { owner_.gfxMouseDragging_ = false; forwardMouse(e, 0.0f, 0.0f); }
+void RemoteJSFXEditor::GfxCanvas::mouseUp(const juce::MouseEvent& e)   { owner_.gfxMouseDragging_ = false; owner_.gfxMouseGraceTicks_ = 4; forwardMouse(e, 0.0f, 0.0f); }
 
 void RemoteJSFXEditor::GfxCanvas::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel)
 {
+    owner_.gfxMouseGraceTicks_ = 4;
     forwardMouse(e, wheel.deltaY * 4.0f, wheel.deltaX * 4.0f);
 }
 
@@ -270,7 +271,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         p.ceil_mat = static_cast<uint8_t>(sp.ceilMat);
         p.ceil_shape = static_cast<uint8_t>(sp.ceilShape);
         p.enabled = 1;
-        p.quality_mode = static_cast<uint8_t>(juce::jlimit(0, 1, sp.qualityMode));
+        p.quality_mode = 1;
         for (int i = 0; i < 16; ++i) p.wall_mats[i] = static_cast<uint8_t>(juce::jlimit(0, 6, static_cast<int>(sp.wallMats[i])));
         p.opening_count = static_cast<uint8_t>(juce::jlimit(0, 8, sp.openingCount));
         for (int i = 0; i < p.opening_count; ++i) {
@@ -336,38 +337,11 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         processor_.setSavedSandboxParams(p);
         remotejsfx::MultiplexedTransport::instance().sendSandboxParams(processor_.getInstanceId(), p);
     };
+    sandboxPanel_.onPresetChanged = [this](int idx) {
+        processor_.setSavedSandboxPreset(idx);
+    };
     addChildComponent(sandboxPanel_);
-    forceReverbView_ = processor_.isSandboxEnabled();
-    {
-        remotejsfx::SandboxParamsPayload cached{};
-        if (processor_.getSavedSandboxParams(cached))
-        {
-            SandboxUiParams u{};
-            u.width = cached.width; u.depth = cached.depth; u.height = cached.height;
-            u.srcX = cached.src_x; u.srcZ = cached.src_z; u.srcY = cached.src_y; u.srcWidth = cached.src_width;
-            u.micX = cached.mic_x; u.micZ = cached.mic_z; u.micY = cached.mic_y; u.micYaw = cached.mic_yaw; u.srcYaw = cached.src_yaw;
-            u.clutter = cached.clutter; u.wet = cached.wet; u.dry = cached.dry;
-            u.sourceMode = cached.source_mode; u.micMode = cached.mic_mode;
-            u.wallMat = cached.wall_mat; u.floorMat = cached.floor_mat; u.ceilMat = cached.ceil_mat; u.ceilShape = cached.ceil_shape;
-            u.qualityMode = cached.quality_mode;
-            for (int i = 0; i < 16; ++i) u.wallMats[i] = cached.wall_mats[i];
-            u.openingCount = juce::jlimit(0, 8, (int)cached.opening_count);
-            for (int i = 0; i < u.openingCount; ++i) {
-                u.openingWall[i] = cached.opening_wall[i]; u.openingType[i] = cached.opening_type[i];
-                u.openingCurtain[i] = cached.opening_curtain[i];
-                u.openingT0[i] = cached.opening_t0[i]; u.openingT1[i] = cached.opening_t1[i]; u.openingOpen[i] = cached.opening_open[i];
-            }
-            u.obsCount = juce::jlimit(0, 12, (int)cached.obs_count);
-            for (int i = 0; i < u.obsCount; ++i) {
-                u.obsShape[i] = cached.obs_shape[i]; u.obsMat[i] = cached.obs_mat[i];
-                u.obsX[i] = cached.obs_x[i]; u.obsZ[i] = cached.obs_z[i];
-                u.obsRx[i] = cached.obs_rx[i]; u.obsRz[i] = cached.obs_rz[i]; u.obsAngle[i] = cached.obs_angle[i];
-            }
-            u.polyCount = juce::jlimit(3, 16, (int)cached.poly_count);
-            for (int i = 0; i < 16; ++i) { u.polyX[i] = cached.poly_x[i]; u.polyZ[i] = cached.poly_z[i]; }
-            sandboxPanel_.applyRemoteParams(u);
-        }
-    }
+    syncUiFromProcessorState();
 
     setResizable(true, false);
     reloadGfxEffect();
@@ -379,6 +353,48 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
 RemoteJSFXEditor::~RemoteJSFXEditor()
 {
     processor_.setGfxCaptureEnabled(false);
+}
+
+
+void RemoteJSFXEditor::syncUiFromProcessorState()
+{
+    lastStateVersion_ = processor_.getStateVersion();
+    const bool meterOn = processor_.isMeterOnlyMode();
+    const bool spkOn = processor_.isPhoneMonitorEnabled();
+    const bool revOn = processor_.isSandboxEnabled();
+    meterButton_.setToggleState(meterOn, juce::dontSendNotification);
+    spkButton_.setToggleState(spkOn, juce::dontSendNotification);
+    reverbButton_.setToggleState(revOn, juce::dontSendNotification);
+    forceReverbView_ = revOn;
+
+    remotejsfx::SandboxParamsPayload cached{};
+    if (processor_.getSavedSandboxParams(cached))
+    {
+        SandboxUiParams u{};
+        u.width = cached.width; u.depth = cached.depth; u.height = cached.height;
+        u.srcX = cached.src_x; u.srcZ = cached.src_z; u.srcY = cached.src_y; u.srcWidth = cached.src_width;
+        u.micX = cached.mic_x; u.micZ = cached.mic_z; u.micY = cached.mic_y; u.micYaw = cached.mic_yaw; u.srcYaw = cached.src_yaw;
+        u.clutter = cached.clutter; u.wet = cached.wet; u.dry = cached.dry;
+        u.sourceMode = cached.source_mode; u.micMode = cached.mic_mode;
+        u.wallMat = cached.wall_mat; u.floorMat = cached.floor_mat; u.ceilMat = cached.ceil_mat; u.ceilShape = cached.ceil_shape;
+        u.qualityMode = 1;
+        for (int i = 0; i < 16; ++i) u.wallMats[i] = cached.wall_mats[i];
+        u.openingCount = juce::jlimit(0, 8, (int)cached.opening_count);
+        for (int i = 0; i < u.openingCount; ++i) {
+            u.openingWall[i] = cached.opening_wall[i]; u.openingType[i] = cached.opening_type[i];
+            u.openingCurtain[i] = cached.opening_curtain[i];
+            u.openingT0[i] = cached.opening_t0[i]; u.openingT1[i] = cached.opening_t1[i]; u.openingOpen[i] = cached.opening_open[i];
+        }
+        u.obsCount = juce::jlimit(0, 12, (int)cached.obs_count);
+        for (int i = 0; i < u.obsCount; ++i) {
+            u.obsShape[i] = cached.obs_shape[i]; u.obsMat[i] = cached.obs_mat[i];
+            u.obsX[i] = cached.obs_x[i]; u.obsZ[i] = cached.obs_z[i];
+            u.obsRx[i] = cached.obs_rx[i]; u.obsRz[i] = cached.obs_rz[i]; u.obsAngle[i] = cached.obs_angle[i];
+        }
+        u.polyCount = juce::jlimit(3, 16, (int)cached.poly_count);
+        for (int i = 0; i < 16; ++i) { u.polyX[i] = cached.poly_x[i]; u.polyZ[i] = cached.poly_z[i]; }
+        sandboxPanel_.applyRemoteParams(u, processor_.getSavedSandboxPreset());
+    }
 }
 
 void RemoteJSFXEditor::reloadGfxEffect()
@@ -456,44 +472,43 @@ void RemoteJSFXEditor::reloadGfxEffect()
         }
         if (sanitized != scriptSource)
         {
-            // Temp compat file lives in tempDir, so rewrite relative filename:N,relPath entries
-            // to absolute paths pointing to the original script folder so PNG sprites load cleanly!
+            // Write compat file directly inside origDir so jpcima/ysfx resolves relative filename:N,*.png
+            // sprites natively against the original script directory (no spaces/absolute-path issues),
+            // then remove the temporary hidden file right after loading.
             const juce::File origDir = juce::File(scriptPath).getParentDirectory();
-            if (origDir.isDirectory())
+            juce::File compatFile = origDir.isDirectory()
+                ? origDir.getChildFile(".remotejsfx_ui_compat.jsfx")
+                : juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("remotejsfx_ui_compat.jsfx");
+            bool wroteCompat = compatFile.replaceWithText(sanitized);
+            if (!wroteCompat && origDir.isDirectory())
             {
-                juce::StringArray lines = juce::StringArray::fromLines(sanitized);
-                for (int li = 0; li < lines.size(); ++li)
-                {
-                    const auto trimmed = lines[li].trimStart();
-                    if (trimmed.startsWithIgnoreCase("filename:"))
-                    {
-                        const int comma = lines[li].indexOfChar(',');
-                        if (comma > 0)
-                        {
-                            const auto rel = lines[li].substring(comma + 1).trim();
-                            if (rel.isNotEmpty() && !juce::File::isAbsolutePath(rel))
-                            {
-                                const juce::File absF = origDir.getChildFile(rel);
-                                if (absF.existsAsFile())
-                                    lines.set(li, lines[li].substring(0, comma + 1) + absF.getFullPathName());
-                            }
-                        }
-                    }
-                }
-                sanitized = lines.joinIntoString("\n");
+                compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("remotejsfx_ui_compat.jsfx");
+                wroteCompat = compatFile.replaceWithText(sanitized);
             }
-            auto compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
-                                  .getChildFile("remotejsfx_ui_compat.jsfx");
-            compatFile.replaceWithText(sanitized);
-            gfxFx_.reset(ysfx_new(gfxConfig_.get()));
-            ysfx_set_sample_rate(gfxFx_.get(), sr > 0.0 ? sr : 48000.0);
-            ysfx_set_block_size(gfxFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
-            gfxOk = ysfx_load_file(gfxFx_.get(), compatFile.getFullPathName().toRawUTF8(), 0) &&
-                    ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
+            if (wroteCompat)
+            {
+                gfxFx_.reset(ysfx_new(gfxConfig_.get()));
+                ysfx_set_sample_rate(gfxFx_.get(), sr > 0.0 ? sr : 48000.0);
+                ysfx_set_block_size(gfxFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
+                gfxOk = ysfx_load_file(gfxFx_.get(), compatFile.getFullPathName().toRawUTF8(), 0) &&
+                        ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
+                if (gfxOk)
+                {
+                    for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
+                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
+                                              static_cast<ysfx_real>(processor_.getSliderRawValue(i)));
+                    ysfx_init(gfxFx_.get());
+                    hasGfx_ = ysfx_has_section(gfxFx_.get(), ysfx_section_gfx);
+                }
+                compatFile.deleteFile();
+            }
         }
     }
-    if (gfxOk)
+    else if (gfxOk)
     {
+        for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
+            ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
+                                  static_cast<ysfx_real>(processor_.getSliderRawValue(i)));
         ysfx_init(gfxFx_.get());
         hasGfx_ = ysfx_has_section(gfxFx_.get(), ysfx_section_gfx);
     }
@@ -652,7 +667,7 @@ void RemoteJSFXEditor::timerCallback()
         u.micX = rSp.mic_x; u.micZ = rSp.mic_z; u.micY = rSp.mic_y; u.micYaw = rSp.mic_yaw; u.srcYaw = rSp.src_yaw;
         u.clutter = rSp.clutter; u.wet = rSp.wet; u.dry = rSp.dry;
         u.sourceMode = rSp.source_mode; u.micMode = rSp.mic_mode;
-        u.qualityMode = rSp.quality_mode;
+        u.qualityMode = 1;
         for (int i = 0; i < 16; ++i) u.wallMats[i] = static_cast<uint8_t>(juce::jlimit(0, 6, static_cast<int>(rSp.wall_mats[i])));
         u.openingCount = juce::jlimit(0, 8, static_cast<int>(rSp.opening_count));
         for (int i = 0; i < u.openingCount; ++i) {
@@ -677,6 +692,23 @@ void RemoteJSFXEditor::timerCallback()
         u.polyCount = rSp.poly_count;
         for (int i = 0; i < 16; ++i) { u.polyX[i] = rSp.poly_x[i]; u.polyZ[i] = rSp.poly_z[i]; }
         sandboxPanel_.applyRemoteParams(u);
+    }
+    const bool stateChanged = (processor_.getStateVersion() != lastStateVersion_);
+    const bool meterNow = processor_.isMeterOnlyMode();
+    if (meterButton_.getToggleState() != meterNow)
+        meterButton_.setToggleState(meterNow, juce::dontSendNotification);
+    const bool spkNow = processor_.isPhoneMonitorEnabled();
+    if (spkButton_.getToggleState() != spkNow)
+        spkButton_.setToggleState(spkNow, juce::dontSendNotification);
+    const bool revNow = processor_.isSandboxEnabled();
+    if (reverbButton_.getToggleState() != revNow)
+        reverbButton_.setToggleState(revNow, juce::dontSendNotification);
+
+    if (stateChanged)
+    {
+        syncUiFromProcessorState();
+        updateEditorLayoutSize();
+        resized();
     }
     if (processor_.getScriptVersion() != lastScriptVersion_)
     {
@@ -757,15 +789,21 @@ void RemoteJSFXEditor::timerCallback()
 
     if (hasGfx_ && gfxFx_ && gfxCanvas_.getWidth() > 0 && gfxCanvas_.getHeight() > 0)
     {
+        const bool uiActive = gfxMouseDragging_ || (gfxMouseGraceTicks_ > 0);
+        if (gfxMouseGraceTicks_ > 0) --gfxMouseGraceTicks_;
+        const auto sliderMetas = processor_.getSliderMetas();
         std::array<ysfx_real, RemoteJSFXProcessor::kMaxSliders> preRunSliders{};
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
         {
             const ysfx_real curVal = ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i));
             preRunSliders[static_cast<size_t>(i)] = curVal;
-            if (!gfxMouseDragging_)
+            if (!uiActive)
             {
                 const ysfx_real procVal = static_cast<ysfx_real>(processor_.getSliderRawValue(i));
-                if (std::abs(curVal - procVal) > 1e-5)
+                const auto& sm = sliderMetas[static_cast<size_t>(i)];
+                const double range = std::max(0.0, static_cast<double>(sm.maxVal - sm.minVal));
+                const double tol = std::max(1e-4, range * 2e-4);
+                if (std::abs(curVal - procVal) > tol)
                 {
                     ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i), procVal);
                     preRunSliders[static_cast<size_t>(i)] = procVal;
@@ -830,7 +868,10 @@ void RemoteJSFXEditor::timerCallback()
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
         {
             const ysfx_real val = ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i));
-            const bool directMoved = gfxMouseDragging_ && (std::abs(val - preRunSliders[static_cast<size_t>(i)]) > 1e-5);
+            const auto& sm = sliderMetas[static_cast<size_t>(i)];
+            const double range = std::max(0.0, static_cast<double>(sm.maxVal - sm.minVal));
+            const double tol = std::max(1e-4, range * 2e-4);
+            const bool directMoved = uiActive && (std::abs(val - preRunSliders[static_cast<size_t>(i)]) > tol);
             if (((changed & (uint64_t(1) << i)) != 0) || directMoved)
             {
                 processor_.setSliderRawValueFromUi(i, static_cast<float>(val));

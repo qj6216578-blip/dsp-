@@ -82,6 +82,7 @@ private:
     ysfx_u gfxFx_;
     bool hasGfx_{ false };
     bool gfxMouseDragging_{ false };
+    int gfxMouseGraceTicks_{ 0 };
     int gfxTickCounter_{ 0 };
     int targetGfxW_{ 640 };
     int targetGfxH_{ 180 };
@@ -94,4 +95,6 @@ private:
 
     std::unique_ptr<juce::FileChooser> fileChooser_;
     uint32_t lastScriptVersion_{ 0 };
+    uint32_t lastStateVersion_{ 0 };
+    void syncUiFromProcessorState();
 };

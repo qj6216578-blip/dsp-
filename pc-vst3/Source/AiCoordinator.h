@@ -440,6 +440,14 @@ public:
         tr.isOfflineRender = snap.isOfflineRender;
         tr.isPinnedToPhone = snap.isPinnedToPhone;
         tr.isSilent = snap.isSilent;
+        if (snap.isSilent)
+        {
+            if (tr.silentSinceMs == 0) tr.silentSinceMs = snap.nowMs;
+        }
+        else
+        {
+            tr.silentSinceMs = 0;
+        }
         tr.localCostMs = std::max(0.01f, snap.localCostMs);
         if (snap.androidCostMs > 0.01f)
             tr.androidCostMs = (tr.androidCostMs > 0.01f)
@@ -582,6 +590,7 @@ private:
         bool     isOfflineRender      = false;
         bool     isPinnedToPhone      = false;
         bool     isSilent             = false;
+        int64_t  silentSinceMs        = 0;
         bool     isHeavy              = false;
         float    localCostMs          = 0.1f;
         float    androidCostMs        = 0.0f;
@@ -693,7 +702,10 @@ private:
                 tr.preWarmUntilMs = 0;
                 continue;
             }
-            if (tr.isSilent && !tr.isOfflineRender && !tr.isPinnedToPhone)
+            // Require sustained silence (>=30s) before shedding an ordinary track back to PC,
+            // so vocal pauses and blank gaps between clips never cause PC CPU spikes or drop churn.
+            const bool sustainedSilence = tr.isSilent && tr.silentSinceMs > 0 && (nowMs - tr.silentSinceMs >= 30000);
+            if (sustainedSilence && !tr.isOfflineRender && !tr.isPinnedToPhone)
             {
                 if (tr.targetAndroid)
                     tr.pcFallbackUntilMs = std::max(tr.pcFallbackUntilMs, nowMs + 1800);

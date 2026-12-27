@@ -335,10 +335,11 @@ void RemoteJSFXProcessor::reloadLocalFx()
     }
     if (localOk)
     {
-        ysfx_init(localFx_.get());
+        // Push saved slider values BEFORE ysfx_init so @init & initial @slider see exact saved state
         for (int i = 0; i < kMaxSliders; ++i)
             ysfx_slider_set_value(localFx_.get(), static_cast<uint32_t>(i),
                                   static_cast<double>(getSliderRawValue(i)));
+        ysfx_init(localFx_.get());
     }
     else
     {
@@ -535,7 +536,7 @@ void RemoteJSFXProcessor::timerCallback()
     }
 }
 
-void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source)
+void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source, bool applyDefaults)
 {
     std::array<SliderMeta, kMaxSliders> parsed;
     juce::StringArray lines;
@@ -596,14 +597,17 @@ void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source)
         sliderMetas_ = parsed;
     }
 
-    for (int i = 0; i < kMaxSliders; ++i)
+    if (applyDefaults)
     {
-        const auto& m = parsed[static_cast<size_t>(i)];
-        if (m.active && m.maxVal > m.minVal)
+        for (int i = 0; i < kMaxSliders; ++i)
         {
-            float norm = juce::jlimit(0.0f, 1.0f, (m.defaultVal - m.minVal) / (m.maxVal - m.minVal));
-            if (auto* param = apvts.getParameter("slider_" + juce::String(i)))
-                param->setValueNotifyingHost(norm);
+            const auto& m = parsed[static_cast<size_t>(i)];
+            if (m.active && m.maxVal > m.minVal)
+            {
+                float norm = juce::jlimit(0.0f, 1.0f, (m.defaultVal - m.minVal) / (m.maxVal - m.minVal));
+                if (auto* param = apvts.getParameter("slider_" + juce::String(i)))
+                    param->setValueNotifyingHost(norm);
+            }
         }
     }
 }
@@ -1403,6 +1407,7 @@ void RemoteJSFXProcessor::getStateInformation(juce::MemoryBlock& destData)
         state.setProperty("scriptSource", loadedScriptSource_, nullptr);
     }
     state.setProperty("sandboxEnabled", sandboxEnabled_.load(std::memory_order_relaxed), nullptr);
+    state.setProperty("sandboxPreset", savedSandboxPreset_.load(std::memory_order_relaxed), nullptr);
     state.setProperty("meterOnlyMode", meterOnlyMode_.load(std::memory_order_relaxed), nullptr);
     state.setProperty("phoneMonitorEnabled", phoneMonitorEnabled_.load(std::memory_order_relaxed), nullptr);
     {
@@ -1431,6 +1436,7 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
         }
         apvts.replaceState(tree);
         sandboxEnabled_.store(static_cast<bool>(tree.getProperty("sandboxEnabled", false)), std::memory_order_relaxed);
+        savedSandboxPreset_.store(static_cast<int>(tree.getProperty("sandboxPreset", -1)), std::memory_order_relaxed);
         meterOnlyMode_.store(static_cast<bool>(tree.getProperty("meterOnlyMode", false)), std::memory_order_relaxed);
         phoneMonitorEnabled_.store(static_cast<bool>(tree.getProperty("phoneMonitorEnabled", false)), std::memory_order_relaxed);
         for (int i = 0; i < kMaxSliders; ++i)
@@ -1458,11 +1464,12 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
         {
             juce::File f(loadedScriptPath_);
             if (f.existsAsFile()) scanDependencies(f, loadedScriptSource_);
-            parseJsfxSliders(loadedScriptSource_);
+            parseJsfxSliders(loadedScriptSource_, false);
             scriptVersion_.fetch_add(1);
             pendingLocalReload_.store(true);
             pendingScriptSend_.store(true);
         }
+        stateVersion_.fetch_add(1, std::memory_order_relaxed);
     }
 }
 

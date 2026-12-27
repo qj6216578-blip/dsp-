@@ -13,7 +13,7 @@ struct SandboxUiParams {
     int polyCount = 4;
     float polyX[16] = { 0.f, 1.f, 1.f, 0.f };
     float polyZ[16] = { 0.f, 0.f, 1.f, 1.f };
-    int qualityMode = 0; // 0=ECO (<20%/track), 1=Ultra
+    int qualityMode = 1; // Ultra-only (4096x10 GPU; ECO removed)
     uint8_t wallMats[16] = { 2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2 };
     int openingCount = 0;
     uint8_t openingWall[8]{};
@@ -50,9 +50,11 @@ public:
     };
 
     std::function<void(const SandboxUiParams&)> onSendParams;
+    std::function<void(int)> onPresetChanged;
+    int getActivePreset() const { return activePreset_; }
     void pushAudioEnergy(float envL, float envR) { if (canvas_) canvas_->pushAudioEnergy(envL, envR); }
 
-    void applyRemoteParams(const SandboxUiParams& sp)
+    void applyRemoteParams(const SandboxUiParams& sp, int presetIdx = -1)
     {
         params_.width = juce::jlimit(2.0f, 80.0f, sp.width);
         params_.depth = juce::jlimit(2.0f, 80.0f, sp.depth);
@@ -75,7 +77,7 @@ public:
         params_.floorMat = juce::jlimit(0, 6, sp.floorMat);
         params_.ceilMat = juce::jlimit(0, 6, sp.ceilMat);
         params_.ceilShape = juce::jlimit(0, 2, sp.ceilShape);
-        params_.qualityMode = juce::jlimit(0, 1, sp.qualityMode);
+        params_.qualityMode = 1;
         for (int i = 0; i < 16; ++i) params_.wallMats[i] = static_cast<uint8_t>(juce::jlimit(0, 6, static_cast<int>(sp.wallMats[i])));
         params_.openingCount = juce::jlimit(0, 8, sp.openingCount);
         for (int i = 0; i < params_.openingCount; ++i) {
@@ -102,6 +104,30 @@ public:
             for (int i = 0; i < sp.polyCount; ++i)
                 polyPts_.push_back({ juce::jlimit(-0.45f, 1.45f, sp.polyX[i]), juce::jlimit(-0.45f, 1.45f, sp.polyZ[i]) });
             if (canvas_) canvas_->invalidateClutter();
+        }
+        if (presetIdx >= 0 && presetIdx < 9)
+        {
+            activePreset_ = presetIdx;
+        }
+        else
+        {
+            // Fallback for older saved projects without sandboxPreset: infer from room dimensions
+            static const float kDim[9][3] = {
+                {2.6f, 3.0f, 2.5f}, {4.0f, 4.8f, 2.8f}, {6.0f, 8.2f, 3.0f},
+                {2.4f, 16.0f, 2.9f}, {3.4f, 5.4f, 9.2f}, {18.0f, 28.0f, 10.5f},
+                {6.5f, 7.5f, 2.8f}, {26.0f, 36.0f, 3.0f}, {18.0f, 24.0f, 9.0f}
+            };
+            int bestIdx = activePreset_;
+            float bestErr = 1e9f;
+            for (int i = 0; i < 9; ++i)
+            {
+                const float err = std::abs(params_.width - kDim[i][0])
+                                + std::abs(params_.depth - kDim[i][1])
+                                + std::abs(params_.height - kDim[i][2]);
+                if (err < bestErr) { bestErr = err; bestIdx = i; }
+            }
+            if (bestErr < 0.75f)
+                activePreset_ = bestIdx;
         }
         clutterSlider_.setValue(params_.clutter * 100.0, juce::dontSendNotification);
         wetSlider_.setValue(params_.wet * 100.0, juce::dontSendNotification);
@@ -203,11 +229,9 @@ public:
         addAndMakeVisible(ceilBtn_);
         addAndMakeVisible(shapeBtn_);
 
-        // ECO / Ultra quality mode toggle
-        qualityBtn_.onClick = [this] {
-            params_.qualityMode = (params_.qualityMode == 0) ? 1 : 0;
-            syncState();
-        };
+        // Ultra-only static badge (ECO mode removed)
+        qualityBtn_.setEnabled(false);
+        qualityBtn_.setInterceptsMouseClicks(false, false);
         addAndMakeVisible(qualityBtn_);
 
         // Bottom CAD toolbar: per-wall material, openings, scene-aware furniture
@@ -676,6 +700,7 @@ private:
         };
         const auto& pr = kPresets[juce::jlimit(0, 8, idx)];
         activePreset_ = idx;
+        if (onPresetChanged) onPresetChanged(activePreset_);
         params_.width = pr.w;
         params_.depth = pr.d;
         params_.height = pr.h;
@@ -752,11 +777,8 @@ private:
         floorBtn_.setButtonText(juce::String::fromUTF8(u8"\u5730: ") + matName(params_.floorMat));
         ceilBtn_.setButtonText(juce::String::fromUTF8(u8"\u9876: ") + matName(params_.ceilMat));
         shapeBtn_.setButtonText(juce::String::fromUTF8(u8"\u5F62: ") + ceilName(params_.ceilShape));
-        qualityBtn_.setButtonText(params_.qualityMode == 1
-            ? juce::String::fromUTF8(u8"\u97F3\u8D28: \u6EE1\u8840 Ultra (16ch+\u6A21\u6001)")
-            : juce::String::fromUTF8(u8"\u97F3\u8D28: ECO \u7701\u7535 (<20%/\u8F68)"));
-        qualityBtn_.setColour(juce::TextButton::buttonColourId,
-            params_.qualityMode == 1 ? juce::Colour(0xff0284c7) : juce::Colour(0xff1e293b));
+        qualityBtn_.setButtonText(juce::String::fromUTF8(u8"\u97F3\u8D28: \u6EE1\u8840 Ultra (4096\u00D710 GPU)"));
+        qualityBtn_.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff0284c7));
         const int sw = juce::jlimit(0, juce::jmax(0, static_cast<int>(polyPts_.size()) - 1), selectedWall_);
         selWallMatBtn_.setButtonText(juce::String::fromUTF8(u8"\u5899#") + juce::String(sw + 1) + ":" + matName(params_.wallMats[sw]));
         const int opIdx = findOpeningOnWall(sw);

@@ -68,7 +68,7 @@ static void unpackSandboxPayload(const remotejsfx::SandboxParamsPayload& sp,
     rp.floorMat = std::clamp(static_cast<int>(sp.floor_mat), 0, 6);
     rp.ceilMat = std::clamp(static_cast<int>(sp.ceil_mat), 0, 6);
     rp.ceilShape = std::clamp(static_cast<int>(sp.ceil_shape), 0, 2);
-    rp.qualityMode = std::clamp(static_cast<int>(sp.quality_mode), 0, 1);
+    rp.qualityMode = 1; // Ultra-only (ECO removed)
     if (sp.poly_count >= 3 && sp.poly_count <= remotejsfx::kSandboxMaxWalls) {
         rp.polyCount = static_cast<int>(sp.poly_count);
         for (int i = 0; i < rp.polyCount; ++i) {
@@ -813,12 +813,15 @@ void handleMuxConnection(int fd) {
             unpackSandboxPayload(sp, rp);
             {
                 std::lock_guard<std::mutex> lk(gSandboxMapMutex);
-                auto& eng = getOrCreateSandboxLocked(hdr.instance_id);
                 if (sp.enabled != 0) {
+                    auto& eng = getOrCreateSandboxLocked(hdr.instance_id);
                     eng.setParams(rp);
                     eng.setEnabled(true);
                 } else {
-                    eng.setEnabled(false);
+                    auto it = gSandboxInstances.find(hdr.instance_id);
+                    if (it != gSandboxInstances.end() && it->second) {
+                        it->second->setEnabled(false);
+                    }
                 }
             }
             {
@@ -1209,8 +1212,8 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxSetMaterials(
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_remotejsfx_dsp_MainActivity_sandboxSetQualityMode(JNIEnv*, jobject, jint qualityMode) {
-    const int qm = std::clamp(static_cast<int>(qualityMode), 0, 1);
+Java_com_remotejsfx_dsp_MainActivity_sandboxSetQualityMode(JNIEnv*, jobject, jint /*qualityMode*/) {
+    const int qm = 1; // Ultra-only (ECO removed)
     {
         std::lock_guard<std::mutex> lk(gSandboxMapMutex);
         getOrCreateSandboxLocked(0).setQualityMode(qm);

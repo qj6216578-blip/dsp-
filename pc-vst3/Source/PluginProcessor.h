@@ -86,6 +86,9 @@ public:
     float takeInputEnvR() { return inputEnvPeakR_.exchange(0.0f, std::memory_order_acq_rel); }
     void setSandboxEnabled(bool enabled) { sandboxEnabled_.store(enabled, std::memory_order_relaxed); }
     bool isSandboxEnabled() const { return sandboxEnabled_.load(std::memory_order_relaxed); }
+    void setSavedSandboxPreset(int idx) { savedSandboxPreset_.store(idx, std::memory_order_relaxed); }
+    int getSavedSandboxPreset() const { return savedSandboxPreset_.load(std::memory_order_relaxed); }
+    uint32_t getStateVersion() const { return stateVersion_.load(std::memory_order_relaxed); }
     void setSavedSandboxParams(const remotejsfx::SandboxParamsPayload& p)
     {
         std::lock_guard<std::mutex> lock(sandboxStateMutex_);
@@ -136,7 +139,7 @@ private:
     void onRemoteAudio(uint32_t seqId, int numSamples, int numChannels,
                        bool isDouble, const uint8_t* data, size_t bytes, float rttMs, float procMs);
     void parameterChanged(const juce::String& parameterID, float newValue) override;
-    void parseJsfxSliders(const juce::String& source);
+    void parseJsfxSliders(const juce::String& source, bool applyDefaults = true);
     void scanDependencies(const juce::File& scriptFile, const juce::String& source);
     void reloadLocalFx();
     void processLocalDouble(const double* const* inChs, double* const* outChs, int numSamples, int numCh);
@@ -162,6 +165,8 @@ private:
     std::atomic<bool> inputSilent_{ false };
     std::atomic<bool> meterOnlyMode_{ false };
     std::atomic<bool> sandboxEnabled_{ false };
+    std::atomic<int> savedSandboxPreset_{ 2 };
+    std::atomic<uint32_t> stateVersion_{ 0 };
     mutable std::mutex sandboxStateMutex_;
     remotejsfx::SandboxParamsPayload savedSandboxParams_{};
     bool hasSavedSandboxParams_{ false };
