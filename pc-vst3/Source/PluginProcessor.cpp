@@ -405,7 +405,9 @@ void RemoteJSFXProcessor::syncScriptAndParams()
         scriptConfirmedOnPhone_.store(false);
         sandboxParamsSyncedOnConn_.store(false, std::memory_order_relaxed);
         scriptRetryCount_.store(0);
-        nextScriptRetryMs_.store(0);
+        // v8.0 (#10): Stagger concurrent multi-track LoadScript/SCRIPT_ACK bursts on reconnect
+        const int64_t staggerMs = static_cast<int64_t>(instanceId_ % 6u) * 45;
+        nextScriptRetryMs_.store(juce::Time::currentTimeMillis() + staggerMs);
     }
 
     const int64_t syncNow = juce::Time::currentTimeMillis();
@@ -1010,6 +1012,12 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             reSyncCooldown_ = 0;
             minValidSeq_ = curSeq; // Discard stale pre-stop in-flight packets silently
             reverbResumeFadeSamples_ = isTransportPlaying ? (isReverbMode ? 256 : 128) : 0;
+            // v8.0 (#3): Absorb loop/seek/play-stop discontinuities without incrementing fake drops
+            transportDropGraceBlocks_ = isTransportPlaying ? 6 : 0;
+        }
+        else if (isTransportPlaying && transportDropGraceBlocks_ > 0)
+        {
+            --transportDropGraceBlocks_;
         }
     }
 
@@ -1331,7 +1339,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     {
         if (nowAndroid)
             reverbResumeFadeSamples_ = isReverbMode ? 256 : 128; // ~5.3ms (reverb) / ~2.7ms @ 48kHz anti-click fade-in
-        if (!nowAndroid && isTransportPlaying) mux.recordDrop();
+        if (!nowAndroid && isTransportPlaying && !transportResetNeeded && transportDropGraceBlocks_ == 0 && activeSend)
+            mux.recordDrop();
         RJ_LOG("ROUTE", "inst=" + juce::String(instanceId_)
             + (nowAndroid ? " PC->Android" : " Android->PC")
             + " drops=" + juce::String(mux.getDropCount())

@@ -47,6 +47,7 @@ class DspForegroundService : Service() {
 
     @Volatile
     private var aoaRunning = false
+    private var aoaManualStop = false
     private var aoaPfd: ParcelFileDescriptor? = null
     private var aoaLocalSock: Socket? = null
     private var aoaThread: Thread? = null
@@ -194,6 +195,7 @@ class DspForegroundService : Service() {
         } ?: return
 
         aoaPfd = pfd
+        aoaManualStop = false
         aoaRunning = true
         aoaThread = Thread({
             var localSock: Socket? = null
@@ -271,6 +273,15 @@ class DspForegroundService : Service() {
                 aoaLocalSock = null
                 aoaPfd = null
                 Log.i(TAG, "AOA bridge stopped")
+                // v8.0 (#10): Auto-rebuild stale AOA stream after abnormal disconnect without manual switch toggle
+                if (!aoaManualStop) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                        if (!aoaRunning && !aoaManualStop) {
+                            Log.i(TAG, "Auto-retrying AOA attach after abnormal disconnect")
+                            tryAttachAoa(null)
+                        }
+                    }, 1500L)
+                }
             }
         }, "RemoteJSFX-AOA-In").apply {
             priority = Thread.MAX_PRIORITY
@@ -279,6 +290,7 @@ class DspForegroundService : Service() {
     }
 
     private fun stopAoaBridge() {
+        aoaManualStop = true
         aoaRunning = false
         aoaConnected = false
         try { aoaLocalSock?.close() } catch (_: Throwable) {}

@@ -212,6 +212,7 @@ private:
     bool offlineWasActive_ = false;
     bool prevTransportPlaying_ = false;
     int64_t lastTransportSample_ = -1;
+    int transportDropGraceBlocks_ = 0;
     int warmupBlocksLeft_ = 0;
     int lateHoldStreak_ = 0;
     int missStreak_ = 0;

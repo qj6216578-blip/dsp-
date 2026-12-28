@@ -410,8 +410,9 @@ public:
             // Stage 3: direct path + diffusers + FDN + Ultra room modes
             for (int i = 0; i < n; ++i) {
                 const int wi = wBase + i;
-                directDelaySmoothL_ += (directDelayTargetL_ - directDelaySmoothL_) * 0.003f;
-                directDelaySmoothR_ += (directDelayTargetR_ - directDelaySmoothR_) * 0.003f;
+                // v8.0 (#6): Slower glide (~42ms TC) avoids pitch-sweep chirps when dragging source/listener
+                directDelaySmoothL_ += (directDelayTargetL_ - directDelaySmoothL_) * 0.0005f;
+                directDelaySmoothR_ += (directDelayTargetR_ - directDelaySmoothR_) * 0.0005f;
                 const int dLi = static_cast<int>(directDelaySmoothL_);
                 const float dLf = directDelaySmoothL_ - static_cast<float>(dLi);
                 const int dRi = static_cast<int>(directDelaySmoothR_);
@@ -1805,9 +1806,14 @@ private:
         // Adaptive pre-delay before feeding the diffuser/FDN creates a natural front-to-back depth gap
         preDelayL_[preDelayWriteIdx_] = (inL * 0.22f) + erSumL * 0.78f;
         preDelayR_[preDelayWriteIdx_] = ((params_.sourceMode == 1 ? inR : inL) * 0.22f) + erSumR * 0.78f;
-        const int pdReadIdx = (preDelayWriteIdx_ - latePreDelaySamples_) & kPreDelayMask;
-        float diffInL = preDelayL_[pdReadIdx];
-        float diffInR = preDelayR_[pdReadIdx];
+        // v8.0 (#6): Linearly interpolated smoothed pre-delay eliminates integer step clicks
+        latePreDelaySmooth_ += (static_cast<float>(latePreDelaySamples_) - latePreDelaySmooth_) * 0.0008f;
+        const int pdInt = static_cast<int>(latePreDelaySmooth_);
+        const float pdFrac = latePreDelaySmooth_ - static_cast<float>(pdInt);
+        const int pdRead0 = (preDelayWriteIdx_ - pdInt) & kPreDelayMask;
+        const int pdRead1 = (preDelayWriteIdx_ - pdInt - 1) & kPreDelayMask;
+        float diffInL = preDelayL_[pdRead0] * (1.0f - pdFrac) + preDelayL_[pdRead1] * pdFrac;
+        float diffInR = preDelayR_[pdRead0] * (1.0f - pdFrac) + preDelayR_[pdRead1] * pdFrac;
         preDelayWriteIdx_ = (preDelayWriteIdx_ + 1) & kPreDelayMask;
 
         // 6-stage cascaded stereo Allpass Diffusers -> velvet attack with zero metallic ringing
@@ -1827,7 +1833,8 @@ private:
             lfoPhase_[c] += lfoInc_[c];
             if (lfoPhase_[c] >= kTwoPiF) lfoPhase_[c] -= kTwoPiF;
 
-            fdnLen_[c] += (fdnLenTarget_[c] - fdnLen_[c]) * 0.004f;
+            // v8.0 (#6): Slower FDN delay glide (~35ms TC) eliminates bird-chirp Doppler sweep
+            fdnLen_[c] += (fdnLenTarget_[c] - fdnLen_[c]) * 0.0006f;
             const float raw = readFdnLinearLocked(c, fdnLen_[c] + mod);
             const float damp = static_cast<float>(fdnDamp_[c]);
             const float lp = flushDenormal(static_cast<float>(fdnLpState_[c]) * damp + raw * (1.0f - damp));
@@ -1898,8 +1905,9 @@ private:
             return buf[idx];
         };
 
-        directDelaySmoothL_ += (directDelayTargetL_ - directDelaySmoothL_) * 0.003f;
-        directDelaySmoothR_ += (directDelayTargetR_ - directDelaySmoothR_) * 0.003f;
+        // v8.0 (#6): Slower glide (~42ms TC) avoids pitch-sweep chirps when dragging source/listener
+        directDelaySmoothL_ += (directDelayTargetL_ - directDelaySmoothL_) * 0.0005f;
+        directDelaySmoothR_ += (directDelayTargetR_ - directDelaySmoothR_) * 0.0005f;
         const int dLi = static_cast<int>(directDelaySmoothL_);
         const float dLf = directDelaySmoothL_ - static_cast<float>(dLi);
         const int dRi = static_cast<int>(directDelaySmoothR_);
@@ -1946,9 +1954,14 @@ private:
         // Adaptive pre-delay before feeding the diffuser/FDN creates a natural front-to-back depth gap
         preDelayL_[preDelayWriteIdx_] = (inL * 0.22f) + erSumL * 0.78f;
         preDelayR_[preDelayWriteIdx_] = ((params_.sourceMode == 1 ? inR : inL) * 0.22f) + erSumR * 0.78f;
-        const int pdReadIdx = (preDelayWriteIdx_ - latePreDelaySamples_) & kPreDelayMask;
-        float diffInL = preDelayL_[pdReadIdx];
-        float diffInR = preDelayR_[pdReadIdx];
+        // v8.0 (#6): Linearly interpolated smoothed pre-delay eliminates integer step clicks
+        latePreDelaySmooth_ += (static_cast<float>(latePreDelaySamples_) - latePreDelaySmooth_) * 0.0008f;
+        const int pdInt = static_cast<int>(latePreDelaySmooth_);
+        const float pdFrac = latePreDelaySmooth_ - static_cast<float>(pdInt);
+        const int pdRead0 = (preDelayWriteIdx_ - pdInt) & kPreDelayMask;
+        const int pdRead1 = (preDelayWriteIdx_ - pdInt - 1) & kPreDelayMask;
+        float diffInL = preDelayL_[pdRead0] * (1.0f - pdFrac) + preDelayL_[pdRead1] * pdFrac;
+        float diffInR = preDelayR_[pdRead0] * (1.0f - pdFrac) + preDelayR_[pdRead1] * pdFrac;
         preDelayWriteIdx_ = (preDelayWriteIdx_ + 1) & kPreDelayMask;
 
         // 6-stage cascaded stereo Allpass Diffusers -> velvet attack with zero metallic ringing
@@ -1968,7 +1981,8 @@ private:
             lfoPhase_[c] += lfoInc_[c];
             if (lfoPhase_[c] >= kTwoPiF) lfoPhase_[c] -= kTwoPiF;
 
-            fdnLen_[c] += (fdnLenTarget_[c] - fdnLen_[c]) * 0.004f;
+            // v8.0 (#6): Slower FDN delay glide (~35ms TC) eliminates bird-chirp Doppler sweep
+            fdnLen_[c] += (fdnLenTarget_[c] - fdnLen_[c]) * 0.0006f;
             const float raw = readFdnLinearLocked(c, fdnLen_[c] + mod);
             const float damp = static_cast<float>(fdnDamp_[c]);
             const float lp = flushDenormal(static_cast<float>(fdnLpState_[c]) * damp + raw * (1.0f - damp));
@@ -2084,6 +2098,7 @@ private:
     std::vector<float> preDelayR_;
     int    preDelayWriteIdx_ = 0;
     int    latePreDelaySamples_ = 384;
+    float  latePreDelaySmooth_ = 384.0f;
     float  wetToneL_ = 0.0f;
     float  wetToneR_ = 0.0f;
     float  modeB0_[kMaxRoomModes]{};

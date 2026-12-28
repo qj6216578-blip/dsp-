@@ -1,5 +1,6 @@
 #include "DiagnosticLog.h"
 #include "PluginEditor.h"
+#include "AppIconData.h"
 #include <cmath>
 #include <utility>
 #include <vector>
@@ -132,21 +133,33 @@ int32_t RemoteJSFXEditor::onShowMenu(void* userData, const char* menuSpec, int32
         }
     }
 
-    // Guard against macOS REAPER VST3 modal-loop re-entrancy & stuck modifier keys
+    // v8.0 (#2): Non-blocking async PopupMenu avoids macOS REAPER VST3 nested modal-loop freeze
+    if (self->pendingMenuResult_ != 0)
+    {
+        const int32_t r = self->pendingMenuResult_;
+        self->pendingMenuResult_ = 0;
+        return r;
+    }
     if (self->menuOpen_)
         return 0;
     self->menuOpen_ = true;
-    self->stopTimer();
-    auto screenPos = self->gfxCanvas_.localPointToGlobal(juce::Point<int>(xpos, ypos));
-    const int result = stack.front().first.showMenu(
-        juce::PopupMenu::Options()
-            .withParentComponent(&self->gfxCanvas_)
-            .withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)));
     self->gfxMouseDragging_ = false;
     self->gfxMouseGraceTicks_ = 0;
-    self->menuOpen_ = false;
-    self->startTimerHz(30);
-    return static_cast<int32_t>(result);
+    auto screenPos = self->gfxCanvas_.localPointToGlobal(juce::Point<int>(xpos, ypos));
+    juce::Component::SafePointer<RemoteJSFXEditor> safeSelf(self);
+    stack.front().first.showMenuAsync(
+        juce::PopupMenu::Options()
+            .withTargetScreenArea(juce::Rectangle<int>(screenPos.x, screenPos.y, 1, 1)),
+        [safeSelf](int result) {
+            if (safeSelf != nullptr)
+            {
+                safeSelf->pendingMenuResult_ = static_cast<int32_t>(result);
+                safeSelf->gfxMouseDragging_ = false;
+                safeSelf->gfxMouseGraceTicks_ = 0;
+                safeSelf->menuOpen_ = false;
+            }
+        });
+    return 0;
 }
 
 
@@ -238,6 +251,62 @@ public:
         g.strokePath(arrow, juce::PathStrokeType(1.4f, juce::PathStrokeType::mitered, juce::PathStrokeType::rounded));
     }
 
+    // v8.0 (#7): Clear start/end tick lines and bipolar zero mark for horizontal JSFX sliders
+    void drawLinearSlider(juce::Graphics& g, int x, int y, int width, int height,
+                          float sliderPos, float minSliderPos, float maxSliderPos,
+                          const juce::Slider::SliderStyle style, juce::Slider& slider) override
+    {
+        if (style != juce::Slider::LinearHorizontal && style != juce::Slider::LinearBar)
+        {
+            juce::LookAndFeel_V4::drawLinearSlider(g, x, y, width, height, sliderPos, minSliderPos, maxSliderPos, style, slider);
+            return;
+        }
+        const float fx = static_cast<float>(x);
+        const float fw = static_cast<float>(width);
+        const float cy = static_cast<float>(y) + static_cast<float>(height) * 0.5f;
+        const float trackH = 4.0f;
+        const float tickH = 10.0f;
+
+        // Track background
+        g.setColour(juce::Colour(0xff232c38));
+        g.fillRoundedRectangle(fx, cy - trackH * 0.5f, fw, trackH, 2.0f);
+        g.setColour(juce::Colour(0xff4c5d75));
+        g.drawRoundedRectangle(fx, cy - trackH * 0.5f, fw, trackH, 2.0f, 1.0f);
+
+        // Start & end boundary tick lines
+        g.setColour(juce::Colour(0xff8fa3bf));
+        g.drawLine(fx + 0.5f, cy - tickH * 0.5f, fx + 0.5f, cy + tickH * 0.5f, 1.5f);
+        g.drawLine(fx + fw - 0.5f, cy - tickH * 0.5f, fx + fw - 0.5f, cy + tickH * 0.5f, 1.5f);
+
+        // Optional center zero line for bipolar sliders
+        const double mn = slider.getMinimum();
+        const double mx = slider.getMaximum();
+        float fillStart = fx;
+        float fillEnd = sliderPos;
+        if (mn < 0.0 && mx > 0.0 && (mx - mn) > 0.0)
+        {
+            const float zeroPos = fx + static_cast<float>((0.0 - mn) / (mx - mn)) * fw;
+            g.setColour(juce::Colour(0xff6b809d));
+            g.drawLine(zeroPos, cy - 6.0f, zeroPos, cy + 6.0f, 1.2f);
+            fillStart = juce::jmin(zeroPos, sliderPos);
+            fillEnd = juce::jmax(zeroPos, sliderPos);
+        }
+
+        // Active fill bar
+        if (fillEnd > fillStart)
+        {
+            g.setColour(juce::Colour(0xff38bdf8).withAlpha(0.85f));
+            g.fillRoundedRectangle(fillStart, cy - trackH * 0.5f, fillEnd - fillStart, trackH, 2.0f);
+        }
+
+        // Thumb
+        const float r = 6.0f;
+        g.setColour(juce::Colour(0xff38bdf8));
+        g.fillEllipse(sliderPos - r, cy - r, r * 2.0f, r * 2.0f);
+        g.setColour(juce::Colour(0xffe2e8f0));
+        g.drawEllipse(sliderPos - r, cy - r, r * 2.0f, r * 2.0f, 1.0f);
+    }
+
     void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
     {
         label.setBounds(8, 1, box.getWidth() - 24, box.getHeight() - 2);
@@ -262,9 +331,10 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
 {
     customLaf_ = std::make_unique<RemoteJsfxLookAndFeel>();
     setLookAndFeel(customLaf_.get());
-    statusLabel_.setFont(juce::Font(juce::FontOptions(12.0f)));
+    statusLabel_.setFont(juce::Font(juce::FontOptions(11.5f)));
     statusLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffdce4ee));
     statusLabel_.setJustificationType(juce::Justification::centredLeft);
+    statusLabel_.setMinimumHorizontalScale(0.72f); // v8.0 (#7): prevent '1.5MB/s' wrapping on narrow bars
     targetHostEditor_.setFont(juce::Font(juce::FontOptions(12.0f)));
     targetHostEditor_.setJustification(juce::Justification::centredLeft);
     addAndMakeVisible(loadButton_);
@@ -464,7 +534,23 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         }
         auto& mux = remotejsfx::MultiplexedTransport::instance();
         processor_.setSavedSandboxParams(p, mux.isConnected());
-        mux.sendSandboxParams(processor_.getInstanceId(), p);
+        // v8.0 (#4): Throttle continuous room/position drags (~60ms) to avoid RTT spikes & collateral AI_SHED
+        const int curSig = (int)p.quality_mode | ((int)p.ceil_shape << 2) | ((int)p.wall_mat << 4)
+                         | ((int)p.opening_count << 8) | ((int)p.obs_count << 12)
+                         | ((int)p.source_mode << 16) | ((int)p.mic_mode << 18) | ((int)p.poly_count << 22);
+        const int64_t sendNowMs = juce::Time::currentTimeMillis();
+        if (curSig != lastSandboxSig_ || (sendNowMs - lastSandboxSendMs_) >= 60)
+        {
+            lastSandboxSig_ = curSig;
+            lastSandboxSendMs_ = sendNowMs;
+            sandboxSendPending_ = false;
+            mux.sendSandboxParams(processor_.getInstanceId(), p);
+        }
+        else
+        {
+            pendingSandboxParams_ = p;
+            sandboxSendPending_ = true;
+        }
     };
     sandboxPanel_.onPresetChanged = [this](int idx) {
         processor_.setSavedSandboxPreset(idx);
@@ -902,6 +988,12 @@ void RemoteJSFXEditor::timerCallback()
         }
     }
 
+    if (sandboxSendPending_ && (juce::Time::currentTimeMillis() - lastSandboxSendMs_) >= 60)
+    {
+        lastSandboxSendMs_ = juce::Time::currentTimeMillis();
+        sandboxSendPending_ = false;
+        remotejsfx::MultiplexedTransport::instance().sendSandboxParams(processor_.getInstanceId(), pendingSandboxParams_);
+    }
     if (inGfxRun_ || menuOpen_)
         return;
 
@@ -1058,7 +1150,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v7.9", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.0", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
@@ -1075,13 +1167,30 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         const float cx = card.getCentreX();
         const float topY = card.getY() + juce::jmax(22.0f, (card.getHeight() - 260.0f) * 0.5f);
 
-        // Centered glowing link icon badge
-        juce::Rectangle<float> badge(cx - 22.0f, topY, 44.0f, 44.0f);
-        g.setColour(juce::Colour(0xff38465a));
-        g.fillRoundedRectangle(badge, 10.0f);
-        g.setColour(juce::Colour(0xff586c87));
-        g.drawRoundedRectangle(badge, 10.0f, 1.0f);
-        drawLinkGlyph(g, badge.reduced(8.0f), juce::Colour(0xffb4c2d1));
+        // v8.0 (#8): Unified Android App icon on PC welcome screen
+        juce::Rectangle<float> badge(cx - 26.0f, topY - 4.0f, 52.0f, 52.0f);
+        auto appIcon = juce::ImageCache::getFromMemory(remotejsfx::kAppIconPngData, remotejsfx::kAppIconPngSize);
+        if (appIcon.isValid())
+        {
+            juce::Path clip;
+            clip.addRoundedRectangle(badge, 11.0f);
+            g.saveState();
+            g.reduceClipRegion(clip);
+            g.drawImageWithin(appIcon, static_cast<int>(badge.getX()), static_cast<int>(badge.getY()),
+                              static_cast<int>(badge.getWidth()), static_cast<int>(badge.getHeight()),
+                              juce::RectanglePlacement::centred | juce::RectanglePlacement::fillDestination);
+            g.restoreState();
+            g.setColour(juce::Colour(0xff586c87));
+            g.drawRoundedRectangle(badge, 11.0f, 1.0f);
+        }
+        else
+        {
+            g.setColour(juce::Colour(0xff38465a));
+            g.fillRoundedRectangle(badge, 10.0f);
+            g.setColour(juce::Colour(0xff586c87));
+            g.drawRoundedRectangle(badge, 10.0f, 1.0f);
+            drawLinkGlyph(g, badge.reduced(8.0f), juce::Colour(0xffb4c2d1));
+        }
 
         // Title & subtitle
         g.setColour(juce::Colour(0xfff1f5f9));

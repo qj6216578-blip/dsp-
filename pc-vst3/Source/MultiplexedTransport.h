@@ -54,8 +54,9 @@ public:
 
     static MultiplexedTransport& instance()
     {
-        static MultiplexedTransport g;
-        return g;
+        // v8.0 (#1): Immortal singleton prevents static-destruction deadlock on macOS REAPER exit
+        static MultiplexedTransport* g = new MultiplexedTransport();
+        return *g;
     }
 
     void registerClient(uint32_t instanceId, AudioCallback onAudio, EventCallback onGoingOffline, ScriptAckCallback onScriptAck = nullptr)
@@ -1427,6 +1428,9 @@ private:
                             const int backoffMs = std::min(1200 + (streak - 3) * 700, 4000);
                             RJ_LOG("AOA_SWITCH", "backoff_after_tx_timeouts ms=" + juce::String(backoffMs) + " streak=" + juce::String(streak));
                             reconnectBackoffMs_.store(backoffMs);
+                            // v8.0 (#5): Mark disconnected before closing AOA pipe to silence secondary rx error log
+                            stopReader_.store(true);
+                            connected_.store(false);
                             aoa_->close();
                         }
                         setLastError("aoa_tx");

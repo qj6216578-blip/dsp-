@@ -88,6 +88,11 @@ private:
     bool gfxMouseDragging_{ false };
     bool inGfxRun_{ false };
     bool menuOpen_{ false };
+    int32_t pendingMenuResult_{ 0 };
+    int64_t lastSandboxSendMs_{ 0 };
+    int lastSandboxSig_{ -1 };
+    bool sandboxSendPending_{ false };
+    remotejsfx::SandboxParamsPayload pendingSandboxParams_{};
     int gfxMouseGraceTicks_{ 0 };
     int gfxTickCounter_{ 0 };
     int targetGfxW_{ 640 };

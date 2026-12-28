@@ -61,8 +61,9 @@ public:
 
     static GlobalScheduler& instance()
     {
-        static GlobalScheduler g;
-        return g;
+        // v8.0: Immortal singleton so background transport threads can never lock a destroyed mutex during exit()
+        static GlobalScheduler* g = new GlobalScheduler();
+        return *g;
     }
 
     void setLinkKind(int port, bool isAoa)
