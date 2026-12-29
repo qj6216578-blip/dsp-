@@ -86,6 +86,7 @@ private:
     juce::TextButton addSlotButton_{ "+" };
     RackChainBar rackChainBar_{ *this };
     uint32_t lastRackVersion_{ 0 };
+    uint32_t lastRenderedSubId_{ 0 };
     juce::ToggleButton reverbButton_{ "Reverb" };
     juce::ComboBox modeCombo_;
     juce::ComboBox codecCombo_;
@@ -118,6 +119,15 @@ private:
     bool inGfxRun_{ false };
     bool menuOpen_{ false };
     int32_t pendingMenuResult_{ 0 };
+    bool replayMenuClick_{ false };
+    int32_t lastMouseX_{ 0 };
+    int32_t lastMouseY_{ 0 };
+    uint32_t lastMouseButtons_{ 0 };
+    uint32_t lastMouseMods_{ 0 };
+    int32_t menuClickX_{ 0 };
+    int32_t menuClickY_{ 0 };
+    uint32_t menuClickButtons_{ 0 };
+    uint32_t menuClickMods_{ 0 };
     int64_t lastSandboxSendMs_{ 0 };
     int lastSandboxSig_{ -1 };
     bool sandboxSendPending_{ false };

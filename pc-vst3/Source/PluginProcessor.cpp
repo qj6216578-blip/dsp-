@@ -5,6 +5,7 @@
 #include <cmath>
 #include <csignal>
 #include <cstring>
+#include <functional>
 
 static std::atomic<uint32_t> gNextInstanceId{ 1 };
 static std::atomic<uint32_t> gNextRackSubId{ 10000 };
@@ -330,43 +331,104 @@ void RemoteJSFXProcessor::releaseResources()
     crossfadeMix_ = 0.0f;
 }
 
-static juce::String sanitizeJsfxForYsfx(const juce::String& src)
+static bool isIdentChar(juce::juce_wchar c)
 {
-    // REAPER 6.74+ added 2-arg slider_automate(mask, end_touch), which jpcima/ysfx rejects at compile time.
-    // Rewrite only in-memory for ysfx compatibility without touching the user's .jsfx file on disk.
-    if (!src.contains("slider_automate")) return src;
-    juce::String out;
-    out.preallocateBytes(static_cast<size_t>(src.getNumBytesAsUTF8()) + 16);
-    int pos = 0;
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static juce::String replaceCallWithExpr(const juce::String& src,
+                                        const char* fnName,
+                                        const char* replacement)
+{
+    if (!src.contains(fnName)) return src;
+    const int fnLen = static_cast<int>(std::strlen(fnName));
     const int len = src.length();
+    juce::String out;
+    out.preallocateBytes(static_cast<size_t>(src.getNumBytesAsUTF8()) + 32);
+    int pos = 0;
     while (pos < len)
     {
-        const int idx = src.indexOf(pos, "slider_automate");
+        const int idx = src.indexOf(pos, fnName);
         if (idx < 0) { out += src.substring(pos); break; }
         out += src.substring(pos, idx);
-        int p = idx + 15;
-        while (p < len && (src[p] == ' ' || src[p] == '\t')) ++p;
-        if (p < len && src[p] == '(')
+        const bool leftOk = (idx == 0) || !isIdentChar(src[idx - 1]);
+        int p = idx + fnLen;
+        const bool rightOk = (p >= len) || !isIdentChar(src[p]);
+        if (leftOk && rightOk)
         {
-            int depth = 0, commaIdx = -1, closeIdx = -1;
-            for (int j = p; j < len; ++j)
+            while (p < len && (src[p] == ' ' || src[p] == '\t')) ++p;
+            if (p < len && src[p] == '(')
             {
-                const juce::juce_wchar ch = src[j];
-                if (ch == '(') ++depth;
-                else if (ch == ')') { --depth; if (depth == 0) { closeIdx = j; break; } }
-                else if (ch == ',' && depth == 1 && commaIdx < 0) commaIdx = j;
-            }
-            if (closeIdx > p && commaIdx > p)
-            {
-                out += "slider_automate" + src.substring(idx + 15, commaIdx) + ")";
-                pos = closeIdx + 1;
-                continue;
+                int depth = 0, closeIdx = -1;
+                for (int j = p; j < len; ++j)
+                {
+                    const juce::juce_wchar ch = src[j];
+                    if (ch == '(') ++depth;
+                    else if (ch == ')') { --depth; if (depth == 0) { closeIdx = j; break; } }
+                }
+                if (closeIdx > p)
+                {
+                    out += replacement;
+                    pos = closeIdx + 1;
+                    continue;
+                }
             }
         }
-        out += "slider_automate";
-        pos = idx + 15;
+        out += fnName;
+        pos = idx + fnLen;
     }
     return out;
+}
+
+juce::String RemoteJSFXProcessor::sanitizeJsfxForYsfx(const juce::String& src)
+{
+    // Rewrite REAPER 6/7-only APIs rejected by jpcima/ysfx ONLY in memory/temp compat files,
+    // never touching the user's .jsfx file on disk.
+    juce::String cur = src;
+
+    // 1. REAPER 6.74+ 2-arg slider_automate(mask, end_touch) -> slider_automate(mask)
+    if (cur.contains("slider_automate"))
+    {
+        juce::String out;
+        out.preallocateBytes(static_cast<size_t>(cur.getNumBytesAsUTF8()) + 16);
+        int pos = 0;
+        const int len = cur.length();
+        while (pos < len)
+        {
+            const int idx = cur.indexOf(pos, "slider_automate");
+            if (idx < 0) { out += cur.substring(pos); break; }
+            out += cur.substring(pos, idx);
+            int p = idx + 15;
+            while (p < len && (cur[p] == ' ' || cur[p] == '\t')) ++p;
+            if (p < len && cur[p] == '(')
+            {
+                int depth = 0, commaIdx = -1, closeIdx = -1;
+                for (int j = p; j < len; ++j)
+                {
+                    const juce::juce_wchar ch = cur[j];
+                    if (ch == '(') ++depth;
+                    else if (ch == ')') { --depth; if (depth == 0) { closeIdx = j; break; } }
+                    else if (ch == ',' && depth == 1 && commaIdx < 0) commaIdx = j;
+                }
+                if (closeIdx > p && commaIdx > p)
+                {
+                    out += "slider_automate" + cur.substring(idx + 15, commaIdx) + ")";
+                    pos = closeIdx + 1;
+                    continue;
+                }
+            }
+            out += "slider_automate";
+            pos = idx + 15;
+        }
+        cur = out;
+    }
+
+    // 2. REAPER 6/7 host-inspection APIs missing from jpcima/ysfx (e.g. Tukan Inline Channel S2)
+    cur = replaceCallWithExpr(cur, "get_host_placement", "0");
+    cur = replaceCallWithExpr(cur, "get_host_numchan", "num_ch");
+    cur = replaceCallWithExpr(cur, "set_host_numchan", "0");
+    return cur;
 }
 
 void RemoteJSFXProcessor::reloadLocalFx()
@@ -411,14 +473,27 @@ void RemoteJSFXProcessor::reloadLocalFx()
         const auto sanitized = sanitizeJsfxForYsfx(scriptSource);
         if (sanitized != scriptSource)
         {
-            auto compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
-                                  .getChildFile("remotejsfx_local_compat.jsfx");
-            compatFile.replaceWithText(sanitized);
-            localFx_.reset(ysfx_new(localConfig_.get()));
-            ysfx_set_sample_rate(localFx_.get(), sr > 0.0 ? sr : 48000.0);
-            ysfx_set_block_size(localFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
-            localOk = ysfx_load_file(localFx_.get(), compatFile.getFullPathName().toRawUTF8(), 0) &&
-                      ysfx_compile(localFx_.get(), ysfx_compile_no_gfx | ysfx_compile_no_serialize);
+            const juce::File origDir = juce::File(scriptPath).getParentDirectory();
+            juce::File compatFile = origDir.isDirectory()
+                ? origDir.getChildFile(".remotejsfx_local_compat_" + juce::String(instanceId_) + ".jsfx")
+                : juce::File::getSpecialLocation(juce::File::tempDirectory)
+                      .getChildFile("remotejsfx_local_compat_" + juce::String(instanceId_) + ".jsfx");
+            bool wroteCompat = compatFile.replaceWithText(sanitized);
+            if (!wroteCompat && origDir.isDirectory())
+            {
+                compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                 .getChildFile("remotejsfx_local_compat_" + juce::String(instanceId_) + ".jsfx");
+                wroteCompat = compatFile.replaceWithText(sanitized);
+            }
+            if (wroteCompat)
+            {
+                localFx_.reset(ysfx_new(localConfig_.get()));
+                ysfx_set_sample_rate(localFx_.get(), sr > 0.0 ? sr : 48000.0);
+                ysfx_set_block_size(localFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
+                localOk = ysfx_load_file(localFx_.get(), compatFile.getFullPathName().toRawUTF8(), 0) &&
+                          ysfx_compile(localFx_.get(), ysfx_compile_no_gfx | ysfx_compile_no_serialize);
+                compatFile.deleteFile();
+            }
         }
     }
     if (localOk)
@@ -776,37 +851,63 @@ void RemoteJSFXProcessor::scanDependencies(const juce::File& scriptFile, const j
 {
     std::vector<DepFileEntry> deps;
     auto baseDir = scriptFile.getParentDirectory();
-    auto lines = juce::StringArray::fromLines(source);
     juce::StringArray seen;
 
-    auto tryAdd = [&](const juce::String& rel) {
-        auto clean = rel.trim().unquoted();
-        if (clean.isEmpty() || seen.contains(clean)) return;
-        // Android runs ysfx_compile_no_gfx; skip pure UI image sprites to save bandwidth & flash I/O
-        const auto ext = juce::File::createFileWithoutCheckingPath(clean).getFileExtension().toLowerCase();
-        if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".gif" || ext == ".webp" || ext == ".svg")
-            return;
-        auto candidate = baseDir.getChildFile(clean);
-        if (candidate.existsAsFile() && candidate.getSize() < 8 * 1024 * 1024)
-        {
-            seen.add(clean);
-            DepFileEntry e;
-            e.relPath = clean;
-            candidate.loadFileAsData(e.data);
-            deps.push_back(std::move(e));
-        }
-    };
+    std::function<void(const juce::File&, const juce::String&, int)> walk =
+        [&](const juce::File& curFile, const juce::String& curSource, int depth) {
+            if (depth > 8) return;
+            auto curDir = curFile.getParentDirectory();
+            auto lines = juce::StringArray::fromLines(curSource);
 
-    for (const auto& raw : lines)
-    {
-        auto line = raw.trim();
-        if (line.startsWithIgnoreCase("import ")) tryAdd(line.substring(7));
-        else if (line.startsWithIgnoreCase("filename:"))
-        {
-            auto comma = line.indexOfChar(',');
-            if (comma > 0) tryAdd(line.substring(comma + 1));
-        }
-    }
+            auto tryAdd = [&](const juce::String& rel) {
+                auto clean = rel.trim().unquoted().replaceCharacter('\\', '/');
+                if (clean.isEmpty() || seen.contains(clean)) return;
+                // Android runs ysfx_compile_no_gfx; skip pure UI image sprites to save bandwidth & flash I/O
+                const auto ext = juce::File::createFileWithoutCheckingPath(clean).getFileExtension().toLowerCase();
+                if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".gif" || ext == ".webp" || ext == ".svg")
+                    return;
+
+                // Resolve relative to current include file first, then script root dir
+                juce::File candidate = curDir.getChildFile(clean);
+                if (!candidate.existsAsFile())
+                    candidate = baseDir.getChildFile(clean);
+                if (!candidate.existsAsFile() || candidate.getSize() >= 8 * 1024 * 1024)
+                    return;
+
+                seen.add(clean);
+                DepFileEntry e;
+                e.relPath = clean;
+                const bool isJsfxInc = (ext == ".jsfx-inc" || ext == ".jsfx" || ext == ".txt-inc");
+                if (isJsfxInc)
+                {
+                    const juce::String rawInc = candidate.loadFileAsString();
+                    const juce::String cleanInc = sanitizeJsfxForYsfx(rawInc);
+                    const auto utf8 = cleanInc.toRawUTF8();
+                    e.data.append(utf8, std::strlen(utf8));
+                    deps.push_back(std::move(e));
+                    // Recurse into nested imports inside .jsfx-inc (v8.8)
+                    walk(candidate, rawInc, depth + 1);
+                }
+                else
+                {
+                    candidate.loadFileAsData(e.data);
+                    deps.push_back(std::move(e));
+                }
+            };
+
+            for (const auto& raw : lines)
+            {
+                auto line = raw.trim();
+                if (line.startsWithIgnoreCase("import ")) tryAdd(line.substring(7));
+                else if (line.startsWithIgnoreCase("filename:"))
+                {
+                    auto comma = line.indexOfChar(',');
+                    if (comma > 0) tryAdd(line.substring(comma + 1));
+                }
+            }
+        };
+
+    walk(scriptFile, source, 0);
 
     std::lock_guard<std::mutex> lock(metaMutex_);
     depFiles_ = std::move(deps);
@@ -1726,6 +1827,16 @@ juce::String RemoteJSFXProcessor::getActiveSlotSource() const
     return loadedScriptSource_;
 }
 
+juce::String RemoteJSFXProcessor::getActiveSlotPath() const
+{
+    std::lock_guard<std::mutex> rlk(rackMutex_);
+    const int sel = selectedRackSlot_.load(std::memory_order_relaxed);
+    if (sel >= 0 && sel < static_cast<int>(rackSlots_.size()))
+        return rackSlots_[static_cast<size_t>(sel)].path;
+    std::lock_guard<std::mutex> lk(metaMutex_);
+    return loadedScriptPath_;
+}
+
 juce::String RemoteJSFXProcessor::getActiveSlotName() const
 {
     std::lock_guard<std::mutex> rlk(rackMutex_);
@@ -1734,6 +1845,40 @@ juce::String RemoteJSFXProcessor::getActiveSlotName() const
         return rackSlots_[static_cast<size_t>(sel)].name;
     std::lock_guard<std::mutex> lk(metaMutex_);
     return loadedScriptName_;
+}
+
+uint32_t RemoteJSFXProcessor::getActiveSlotSubId() const
+{
+    std::lock_guard<std::mutex> rlk(rackMutex_);
+    const int sel = selectedRackSlot_.load(std::memory_order_relaxed);
+    if (sel >= 0 && sel < static_cast<int>(rackSlots_.size()))
+        return rackSlots_[static_cast<size_t>(sel)].subInstanceId;
+    return instanceId_;
+}
+
+bool RemoteJSFXProcessor::isActiveSlotSandbox() const
+{
+    std::lock_guard<std::mutex> rlk(rackMutex_);
+    const int sel = selectedRackSlot_.load(std::memory_order_relaxed);
+    if (sel >= 0 && sel < static_cast<int>(rackSlots_.size()))
+        return rackSlots_[static_cast<size_t>(sel)].isSandbox;
+    return sandboxEnabled_.load(std::memory_order_relaxed) && scriptVersion_.load(std::memory_order_relaxed) == 0;
+}
+
+void RemoteJSFXProcessor::setActiveSlotSliderFromUi(int sliderIndex, float rawValue)
+{
+    const uint32_t subId = getActiveSlotSubId();
+    if (subId == instanceId_)
+    {
+        setSliderRawValueFromUi(sliderIndex, rawValue);
+        return;
+    }
+    // v8.3: Forward extra Rack slot knob edits directly to that slot's subInstanceId on Android
+    if (sliderIndex < 0 || sliderIndex >= kMaxSliders) return;
+    remotejsfx::SetParamPayload p{};
+    p.slider_index = static_cast<uint16_t>(sliderIndex);
+    p.value = rawValue;
+    remotejsfx::MultiplexedTransport::instance().sendPacket(remotejsfx::MsgType::SetParam, 0, subId, &p, sizeof(p));
 }
 
 void RemoteJSFXProcessor::getStateInformation(juce::MemoryBlock& destData)

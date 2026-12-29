@@ -32,6 +32,7 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.PopupMenu
 import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.graphics.drawable.ColorDrawable
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -161,7 +162,9 @@ class MainActivity : AppCompatActivity() {
                     spectrumMax = mx,
                     phaseBins = ph,
                     vocalDeltaDb = if (raw.size >= 206) raw[204] else 0f,
-                    vocalState = if (raw.size >= 206) raw[205].toInt() else 0
+                    vocalState = if (raw.size >= 206) raw[205].toInt() else 0,
+                    phaseLrDb = if (raw.size >= 271) FloatArray(64) { raw[206 + it] } else FloatArray(64),
+                    phaseLrValid = (raw.size >= 271 && raw[270] > 0.5f)
                 )
                 // Always feed BOTH views so radar history, peak-hold, clip latches, and PAZ Max keep running in background
                 radarView.update(snap, redraw = (activeTab == 0))
@@ -273,7 +276,7 @@ class MainActivity : AppCompatActivity() {
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v8.2 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v8.8 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
@@ -669,7 +672,7 @@ class MainActivity : AppCompatActivity() {
         stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
-            text = "RemoteJSFX v8.2 详情"
+            text = "RemoteJSFX v8.8 详情"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8B949E"))
@@ -856,10 +859,24 @@ class MainActivity : AppCompatActivity() {
                 })
             }
         }
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            background = box.background
+            box.background = null
+            addView(box, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        box.measure(
+            View.MeasureSpec.makeMeasureSpec(dp(228), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        val maxMenuH = (resources.displayMetrics.heightPixels - dp(72)).coerceAtLeast(dp(180))
+        val menuH = box.measuredHeight.coerceAtMost(maxMenuH)
         val pw = PopupWindow(
-            box,
-            dp(220),
-            LinearLayout.LayoutParams.WRAP_CONTENT,
+            scroll,
+            dp(228),
+            menuH,
             true
         ).apply {
             isOutsideTouchable = true
@@ -890,7 +907,12 @@ class MainActivity : AppCompatActivity() {
             }
             box.addView(row)
         }
-        pw.showAsDropDown(anchor, -dp(180), dp(6))
+        box.measure(
+            View.MeasureSpec.makeMeasureSpec(dp(228), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        pw.height = box.measuredHeight.coerceAtMost(maxMenuH)
+        pw.showAsDropDown(anchor, -dp(188), dp(4))
     }
 
     private fun switchTab(idx: Int) {

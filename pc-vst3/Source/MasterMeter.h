@@ -54,6 +54,7 @@ public:
         peakHold_.fill(-90.0f);
         avgSmooth_.fill(-90.0f);
         phaseSmooth_.fill(-90.0f);
+        phaseLrSmooth_.fill(0.0f);
         lastFrame_ = {};
         lastFrame_.momentary_lufs = -70.0f;
         lastFrame_.short_term_lufs = -70.0f;
@@ -69,6 +70,7 @@ public:
         {
             lastFrame_.spectrum_avg[i] = -90.0f;
             lastFrame_.spectrum_max[i] = -90.0f;
+            lastFrame_.phase_lr_db[i] = 0.0f;
         }
         for (int i = 0; i < kMeterPhaseBins; ++i)
             lastFrame_.phase_bins[i] = -90.0f;
@@ -210,7 +212,7 @@ public:
                 : std::max(-90.0f, phaseSmooth_[idx] - 2.2f);
             lastFrame_.phase_bins[b] = phaseSmooth_[idx];
         }
-        lastFrame_.flags           = monitorEnabled ? 1u : 0u;
+        lastFrame_.flags           = (monitorEnabled ? 1u : 0u) | 4u;
         hasNewFrame_ = true;
     }
 
@@ -383,7 +385,11 @@ private:
         };
 
         std::array<float, kMeterSpectrumBands> curSum{};
+        std::array<float, kMeterSpectrumBands> curL{};
+        std::array<float, kMeterSpectrumBands> curR{};
         runFft(fftInAvg_, curSum);
+        runFft(fftInL_, curL);
+        runFft(fftInR_, curR);
 
         for (int b = 0; b < kMeterSpectrumBands; ++b)
         {
@@ -395,6 +401,13 @@ private:
             if (curSum[idx] > peakHold_[idx]) peakHold_[idx] = curSum[idx];
             lastFrame_.spectrum_avg[b] = avgSmooth_[idx];
             lastFrame_.spectrum_max[b] = peakHold_[idx];
+
+            // v8.6: DMG-style per-band L-R balance in dB (-72..+72, >0=LEFT, <0=RIGHT)
+            float targetLr = 0.0f;
+            if (curL[idx] > -78.0f || curR[idx] > -78.0f)
+                targetLr = std::clamp(curL[idx] - curR[idx], -72.0f, 72.0f);
+            phaseLrSmooth_[idx] = phaseLrSmooth_[idx] * 0.25f + targetLr * 0.75f;
+            lastFrame_.phase_lr_db[b] = phaseLrSmooth_[idx];
         }
     }
 
@@ -427,6 +440,7 @@ private:
     std::array<float, kMeterSpectrumBands> avgSmooth_{};
     std::array<float, kMeterSpectrumBands> peakHold_{};
     std::array<float, kMeterPhaseBins>     phaseSmooth_{};
+    std::array<float, kMeterSpectrumBands> phaseLrSmooth_{};
     MeterFramePayload lastFrame_{};
     bool hasNewFrame_ = false;
 };

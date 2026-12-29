@@ -139,12 +139,13 @@ struct MeterFramePayload {
     float    phase_corr;       // -1.0 (anti-phase) .. +1.0 (in-phase)
     float    stereo_width;     // 0.0 (mono) .. 1.0 (wide)
     float    sample_rate;
-    uint32_t flags;            // bit 0: monitor_enabled, bit 1: vocal_blend_valid
+    uint32_t flags;            // bit 0: monitor_enabled, bit 1: vocal_blend_valid, bit 2: phase_lr_valid
     float    spectrum_avg[kMeterSpectrumBands]; // 20Hz..20kHz log-spaced dBFS (-90..+6)
     float    spectrum_max[kMeterSpectrumBands]; // Peak hold / max L+R per band
     float    phase_bins[kMeterPhaseBins];       // Real sample-level polar histogram -90..+90 deg (dBFS)
     float    vocal_delta_db;   // Auto-aggregated Vocal - Backing dB difference
     uint32_t vocal_active;     // 1 when auto-detected vocal track(s) actively singing above gate
+    float    phase_lr_db[kMeterSpectrumBands];  // v8.6: Per-band L-R balance dB (-72..+72, >0=LEFT, <0=RIGHT)
 };
 
 struct SandboxParamsPayload {

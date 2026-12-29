@@ -967,7 +967,7 @@ void handleMuxConnection(int fd) {
                 gRemoteSandboxSeq.fetch_add(1, std::memory_order_release);
             }
         } else if (type == remotejsfx::MsgType::MeterFrame) {
-            constexpr size_t kLegacyMeterSize = sizeof(remotejsfx::MeterFramePayload) - 8;
+            constexpr size_t kLegacyMeterSize = sizeof(remotejsfx::MeterFramePayload) - sizeof(float) * remotejsfx::kMeterSpectrumBands - 8;
             if (payload.size() >= kLegacyMeterSize) {
                 std::lock_guard<std::mutex> mlock(gMeterMutex);
                 std::memset(&gLastMeter, 0, sizeof(gLastMeter));
@@ -1226,7 +1226,8 @@ Java_com_remotejsfx_dsp_MainActivity_getMeterFrame(JNIEnv* env, jobject) {
         std::lock_guard<std::mutex> mlock(gMeterMutex);
         mf = gLastMeter;
     }
-    constexpr int kOutLen = 12 + remotejsfx::kMeterSpectrumBands * 2 + remotejsfx::kMeterPhaseBins + 2;
+    constexpr int kBaseLen = 12 + remotejsfx::kMeterSpectrumBands * 2 + remotejsfx::kMeterPhaseBins;
+    constexpr int kOutLen = kBaseLen + 2 + remotejsfx::kMeterSpectrumBands + 1;
     float out[kOutLen];
     out[0]  = mf.momentary_lufs;
     out[1]  = mf.short_term_lufs;
@@ -1247,8 +1248,12 @@ Java_com_remotejsfx_dsp_MainActivity_getMeterFrame(JNIEnv* env, jobject) {
     for (int i = 0; i < remotejsfx::kMeterPhaseBins; ++i) {
         out[12 + remotejsfx::kMeterSpectrumBands * 2 + i] = mf.phase_bins[i];
     }
-    out[kOutLen - 2] = mf.vocal_delta_db;
-    out[kOutLen - 1] = (mf.flags & 2u) ? (mf.vocal_active ? 2.0f : 1.0f) : 0.0f;
+    out[kBaseLen]     = mf.vocal_delta_db;
+    out[kBaseLen + 1] = (mf.flags & 2u) ? (mf.vocal_active ? 2.0f : 1.0f) : 0.0f;
+    for (int i = 0; i < remotejsfx::kMeterSpectrumBands; ++i) {
+        out[kBaseLen + 2 + i] = mf.phase_lr_db[i];
+    }
+    out[kOutLen - 1] = (mf.flags & 4u) ? 1.0f : 0.0f;
     jfloatArray arr = env->NewFloatArray(kOutLen);
     env->SetFloatArrayRegion(arr, 0, kOutLen, out);
     return arr;

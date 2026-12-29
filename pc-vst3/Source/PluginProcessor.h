@@ -50,7 +50,8 @@ class RemoteJSFXProcessor : public juce::AudioProcessor,
                             private juce::Timer
 {
 public:
-    static constexpr int kMaxSliders = 64;
+    static constexpr int kMaxSliders = 128;
+    static juce::String sanitizeJsfxForYsfx(const juce::String& src);
     static constexpr int kRingCapacity = 32;
     static constexpr int kGfxFifoCapacity = 8;
     static constexpr int kPrimeBlocks = 6;
@@ -99,7 +100,11 @@ public:
     void pushChainOrderToPhone();
     uint32_t getRackVersion() const { return rackVersion_.load(std::memory_order_relaxed); }
     juce::String getActiveSlotSource() const;
+    juce::String getActiveSlotPath() const;
     juce::String getActiveSlotName() const;
+    uint32_t getActiveSlotSubId() const;
+    bool isActiveSlotSandbox() const;
+    void setActiveSlotSliderFromUi(int sliderIndex, float rawValue);
     bool isConnected() const { return remotejsfx::MultiplexedTransport::instance().isConnected(); }
     bool isUsingAndroid() const { return activeRouteAndroid_.load(); }
     bool isUsingDoubleTransport() const { return useDoubleTransport_.load(); }

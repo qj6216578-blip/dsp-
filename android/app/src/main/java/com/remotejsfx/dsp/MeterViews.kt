@@ -40,7 +40,9 @@ data class MeterSnapshot(
     val spectrumMax: FloatArray = FloatArray(64) { -90f },
     val phaseBins: FloatArray = FloatArray(64) { -90f },
     val vocalDeltaDb: Float = 0f,
-    val vocalState: Int = 0 // 0=none, 1=idle/gate, 2=active singing
+    val vocalState: Int = 0, // 0=none, 1=idle/gate, 2=active singing
+    val phaseLrDb: FloatArray = FloatArray(64),
+    val phaseLrValid: Boolean = false
 )
 
 /**
@@ -216,8 +218,19 @@ private fun zeroLineOrGrid(pal: MeterPalette): Paint = Paint(Paint.ANTI_ALIAS_FL
     pathEffect = DashPathEffect(floatArrayOf(6f, 5f), 0f)
 }
 
+private var cachedAmbientShader: LinearGradient? = null
+private var cachedAmbientW = -1f
+private var cachedAmbientH = -1f
+private var cachedAmbientDark = true
+
 private fun drawAmbientBg(canvas: Canvas, w: Float, h: Float, pal: MeterPalette, p: Paint) {
-    p.shader = LinearGradient(0f, 0f, w, h, intArrayOf(pal.bgTop, pal.bgMid, pal.bgBot), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+    if (cachedAmbientShader == null || w != cachedAmbientW || h != cachedAmbientH || pal.isDark != cachedAmbientDark) {
+        cachedAmbientW = w
+        cachedAmbientH = h
+        cachedAmbientDark = pal.isDark
+        cachedAmbientShader = LinearGradient(0f, 0f, w, h, intArrayOf(pal.bgTop, pal.bgMid, pal.bgBot), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
+    }
+    p.shader = cachedAmbientShader
     canvas.drawRect(0f, 0f, w, h, p)
     p.shader = null
 }
@@ -231,25 +244,19 @@ private fun drawFrostedCard(
     rimP: Paint,
     overrideFill: Int? = null
 ) {
-    // Subtle outer depth shadow
-    fillP.color = if (pal.isDark) Color.parseColor("#44000000") else Color.parseColor("#241E293B")
+    // Zero-allocation frosted card (no per-frame LinearGradient churn on mobile GPU)
+    fillP.color = if (pal.isDark) Color.parseColor("#40000000") else Color.parseColor("#221E293B")
     canvas.drawRoundRect(rect.left + 1.5f, rect.top + 3f, rect.right + 1.5f, rect.bottom + 3f, radius, radius, fillP)
 
-    // Translucent frosted glass body
     fillP.color = overrideFill ?: pal.cardFill
     canvas.drawRoundRect(rect, radius, radius, fillP)
 
-    // Subtle 3D top specular highlight + darker bottom rim
     rimP.style = Paint.Style.STROKE
-    rimP.strokeWidth = 1.6f
-    rimP.shader = LinearGradient(
-        rect.left, rect.top, rect.left, rect.bottom,
-        intArrayOf(pal.cardRimLight, pal.cardRimDark),
-        floatArrayOf(0f, 1f),
-        Shader.TileMode.CLAMP
-    )
+    rimP.strokeWidth = 1.4f
+    rimP.color = pal.cardRimDark
     canvas.drawRoundRect(rect, radius, radius, rimP)
-    rimP.shader = null
+    rimP.color = pal.cardRimLight
+    canvas.drawLine(rect.left + radius * 0.7f, rect.top + 0.8f, rect.right - radius * 0.7f, rect.top + 0.8f, rimP)
 }
 
 /**
@@ -1198,11 +1205,36 @@ class PazAnalyzerView(context: Context) : View(context) {
     private val localPhaseAvg = FloatArray(64) { -90f }
     private val localPhasePeak = FloatArray(64) { -90f }
 
-    // Scrolling Phase Correlation history (+1 .. -1)
+    // Scrolling Phase Correlation history (+1 .. -1) + DMG Phase Spectrum (LR) persistence trail
     private val corrCap = 180
     private val corrHist = FloatArray(corrCap) { 1f }
     private var corrCount = 0
     private var lastCorrMs = 0L
+    private val dmgTrailCap = 14
+    private val dmgTrail = Array(dmgTrailCap) { FloatArray(64) }
+    private var dmgTrailHead = 0
+    private var dmgTrailCount = 0
+    private var dmgLastCorr = 1f
+    private var dmgLastValid = false
+    private val dmgColors = IntArray(63) { i ->
+        val t = i / 62f
+        when {
+            t < 0.12f -> lerpColor(Color.parseColor("#D946EF"), Color.parseColor("#EF4444"), t / 0.12f)
+            t < 0.25f -> lerpColor(Color.parseColor("#EF4444"), Color.parseColor("#F59E0B"), (t - 0.12f) / 0.13f)
+            t < 0.40f -> lerpColor(Color.parseColor("#F59E0B"), Color.parseColor("#EAB308"), (t - 0.25f) / 0.15f)
+            t < 0.56f -> lerpColor(Color.parseColor("#EAB308"), Color.parseColor("#22C55E"), (t - 0.40f) / 0.16f)
+            t < 0.72f -> lerpColor(Color.parseColor("#22C55E"), Color.parseColor("#14B8A6"), (t - 0.56f) / 0.16f)
+            t < 0.87f -> lerpColor(Color.parseColor("#14B8A6"), Color.parseColor("#3B82F6"), (t - 0.72f) / 0.15f)
+            else      -> lerpColor(Color.parseColor("#3B82F6"), Color.parseColor("#8B5CF6"), (t - 0.87f) / 0.13f)
+        }
+    }
+    private fun lerpColor(c0: Int, c1: Int, t: Float): Int {
+        val f = t.coerceIn(0f, 1f)
+        val r = (Color.red(c0) + (Color.red(c1) - Color.red(c0)) * f).toInt()
+        val g = (Color.green(c0) + (Color.green(c1) - Color.green(c0)) * f).toInt()
+        val b = (Color.blue(c0) + (Color.blue(c1) - Color.blue(c0)) * f).toInt()
+        return Color.rgb(r, g, b)
+    }
     private var lastSpecUpdateMs = 0L
 
     // Menu-driven toggles (no big button grid cluttering the canvas!)
@@ -1298,6 +1330,11 @@ class PazAnalyzerView(context: Context) : View(context) {
         corrHist.fill(1f)
         corrCount = 0
         lastCorrMs = 0L
+        for (k in 0 until dmgTrailCap) dmgTrail[k].fill(0f)
+        dmgTrailHead = 0
+        dmgTrailCount = 0
+        dmgLastCorr = 1f
+        dmgLastValid = false
         for (c in specHist) c.fill(-90f)
         specHistWrite = 0
         specHistFilled = 0
@@ -1308,8 +1345,8 @@ class PazAnalyzerView(context: Context) : View(context) {
 
     private var rmsMode = false
     private var spectrogramMode = false
-    private val specHistCols = 320
-    private val specBmpH = 256
+    private val specHistCols = 520
+    private val specBmpH = 384
     private val specHist = Array(specHistCols) { FloatArray(64) { -90f } }
     private var specHistWrite = 0
     private var specHistFilled = 0
@@ -1317,7 +1354,7 @@ class PazAnalyzerView(context: Context) : View(context) {
     private var specBitmap: Bitmap? = null
     private var specPixels: IntArray? = null
     private val specColBuf = IntArray(specBmpH)
-    private val specBmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+    private val specBmpPaint = Paint(Paint.DITHER_FLAG)
     private val specSrcRect = Rect(0, 0, specHistCols, specBmpH)
     private val hideProbeRunnable = Runnable {
         if (inspectSpecFrac >= 0f) {
@@ -1405,7 +1442,7 @@ class PazAnalyzerView(context: Context) : View(context) {
                 localPhasePeak[i] = max(ph, localPhasePeak[i] - phaseDrop)
             }
         }
-        if (spectrogramMode && now - lastSpecHistMs >= 28L) {
+        if (spectrogramMode && now - lastSpecHistMs >= 20L) {
             lastSpecHistMs = now
             val dst = specHist[specHistWrite]
             System.arraycopy(localAvg, 0, dst, 0, 64)
@@ -1427,10 +1464,20 @@ class PazAnalyzerView(context: Context) : View(context) {
             for (row in 0 until specBmpH) {
                 val frac = (specBmpH - 1 - row).toFloat() / (specBmpH - 1).toFloat()
                 val fIdx = frac * 63f
-                val i0 = fIdx.toInt().coerceIn(0, 62)
-                val t = fIdx - i0
-                val db = localAvg[i0] * (1f - t) + localAvg[i0 + 1] * t
-                specColBuf[row] = if (db < -80f) Color.parseColor("#070B12") else spectrogramColor(db)
+                val i1 = fIdx.toInt().coerceIn(0, 62)
+                val i0 = (i1 - 1).coerceAtLeast(0)
+                val i2 = (i1 + 1).coerceAtMost(63)
+                val i3 = (i1 + 2).coerceAtMost(63)
+                val t = fIdx - i1
+                val t2 = t * t
+                val t3 = t2 * t
+                val p0 = localAvg[i0]
+                val p1 = localAvg[i1]
+                val p2 = localAvg[i2]
+                val p3 = localAvg[i3]
+                // Catmull-Rom cubic interpolation for crisp harmonic separation without banding
+                val db = 0.5f * ((2f * p1) + (-p0 + p2) * t + (2f * p0 - 5f * p1 + 4f * p2 - p3) * t2 + (-p0 + 3f * p1 - 3f * p2 + p3) * t3)
+                specColBuf[row] = if (db < -72f) Color.parseColor("#05080F") else spectrogramColor(db)
             }
             // Shift bitmap pixels left by 1 column (fast arraycopy) and write newest column at right edge
             for (row in 0 until specBmpH) {
@@ -1443,11 +1490,19 @@ class PazAnalyzerView(context: Context) : View(context) {
         if (now - lastCorrMs >= 65L) {
             lastCorrMs = now
             val c = m.phaseCorr.coerceIn(-1f, 1f)
+            dmgLastCorr = c
             if (corrCount < corrCap) {
                 corrHist[corrCount++] = c
             } else {
                 System.arraycopy(corrHist, 1, corrHist, 0, corrCap - 1)
                 corrHist[corrCap - 1] = c
+            }
+            if (m.phaseLrValid) {
+                dmgLastValid = true
+                val dst = dmgTrail[dmgTrailHead]
+                for (i in 0 until 64) dst[i] = m.phaseLrDb.getOrElse(i) { 0f }.coerceIn(-72f, 72f)
+                dmgTrailHead = (dmgTrailHead + 1) % dmgTrailCap
+                if (dmgTrailCount < dmgTrailCap) dmgTrailCount++
             }
         }
         if (redraw) invalidate()
@@ -1548,25 +1603,29 @@ class PazAnalyzerView(context: Context) : View(context) {
     }
 
     private fun spectrogramColor(db: Float): Int {
-        // Classic thermal spectrogram palette matching REAPER: dark -> green -> yellow -> orange -> red -> magenta
-        val t = ((db + 84f) / 84f).coerceIn(0f, 1f)
+        // High-contrast thermal palette: deep black noise floor (-72 dB) -> emerald -> amber -> orange -> crimson -> magenta
+        val lin = ((db + 72f) / 72f).coerceIn(0f, 1f)
+        val t = lin * (1.28f - 0.28f * lin) // smooth zero-pow contrast lift for mid-level harmonics
         return when {
-            t < 0.14f -> Color.rgb((8 + t * 40).toInt(), (16 + t * 180).toInt(), (24 + t * 60).toInt())
-            t < 0.42f -> {
-                val k = (t - 0.14f) / 0.28f
-                Color.rgb((18 + k * 210).toInt(), (80 + k * 145).toInt(), (22 * (1f - k)).toInt())
+            t < 0.12f -> {
+                val k = t / 0.12f
+                Color.rgb((5 + k * 8).toInt(), (8 + k * 42).toInt(), (15 + k * 34).toInt())
             }
-            t < 0.68f -> {
-                val k = (t - 0.42f) / 0.26f
-                Color.rgb(240, (225 - k * 135).toInt(), (10 + k * 20).toInt())
+            t < 0.36f -> {
+                val k = (t - 0.12f) / 0.24f
+                Color.rgb((13 + k * 150).toInt(), (50 + k * 182).toInt(), (49 * (1f - k)).toInt())
             }
-            t < 0.86f -> {
-                val k = (t - 0.68f) / 0.18f
-                Color.rgb(248, (90 - k * 65).toInt(), (30 + k * 90).toInt())
+            t < 0.60f -> {
+                val k = (t - 0.36f) / 0.24f
+                Color.rgb((163 + k * 90).toInt(), (232 - k * 95).toInt(), (8 + k * 10).toInt())
+            }
+            t < 0.82f -> {
+                val k = (t - 0.60f) / 0.22f
+                Color.rgb(255, (137 - k * 105).toInt(), (18 + k * 72).toInt())
             }
             else -> {
-                val k = (t - 0.86f) / 0.14f
-                Color.rgb(255, (25 + k * 55).toInt(), (120 + k * 130).toInt())
+                val k = (t - 0.82f) / 0.18f
+                Color.rgb(255, (32 + k * 110).toInt(), (90 + k * 165).toInt())
             }
         }
     }
@@ -1734,61 +1793,105 @@ class PazAnalyzerView(context: Context) : View(context) {
     }
 
     private fun drawCorrelationTimeline(canvas: Canvas, rect: RectF) {
-        drawFrostedCard(canvas, rect, 16f, pal, panelBgPaint, panelBorderPaint)
+        // v8.6: DMG-style PHASE SPECTRUM (LR) with pitch-black backdrop, rainbow log-frequency trace & persistence trails
+        panelBgPaint.color = Color.parseColor("#000000")
+        canvas.drawRoundRect(rect, 14f, 14f, panelBgPaint)
+        panelBorderPaint.color = Color.parseColor("#2A3446")
+        canvas.drawRoundRect(rect, 14f, 14f, panelBorderPaint)
 
-        val l = rect.left + 30f
-        val r = rect.right - 12f
-        val t = rect.top + 16f
-        val b = rect.bottom - 14f
-        val midY = t + (b - t) * 0.5f
+        val l = rect.left + 38f
+        val r = rect.right - 10f
+        val t = rect.top + 20f
+        val b = rect.bottom - 18f
+        if (r <= l + 20f || b <= t + 20f) return
+        val w = r - l
+        val h = b - t
+        val midY = t + h * 0.5f
 
-        // Subtle green safe zone tint (+1..0) & red warning tint (0..-1)
-        canvas.drawRect(l, t, r, midY, corrPosFillPaint.apply { color = Color.parseColor("#1422C55E") })
-        canvas.drawRect(l, midY, r, b, corrNegFillPaint.apply { color = Color.parseColor("#14EF4444") })
-        canvas.drawLine(l, midY, r, midY, zeroLinePaint)
-
-        textPaint.textSize = 12f
-        textPaint.textAlign = Paint.Align.RIGHT
-        textPaint.color = Color.parseColor("#34D399")
-        canvas.drawText("+1", l - 5f, t + 10f, textPaint)
+        // Header: PHASE SPECTRUM (left), live r correlation chip (mid), LR (right)
+        textPaint.textSize = 11f
+        textPaint.textAlign = Paint.Align.LEFT
         textPaint.color = Color.parseColor("#94A3B8")
-        canvas.drawText("0", l - 5f, midY + 4f, textPaint)
-        textPaint.color = Color.parseColor("#F87171")
-        canvas.drawText("-1", l - 5f, b, textPaint)
+        canvas.drawText("PHASE SPECTRUM", rect.left + 10f, rect.top + 14f, textPaint)
 
         textPaint.textAlign = Paint.Align.RIGHT
-        textPaint.color = Color.parseColor("#34D399")
-        canvas.drawText("CORRELATION", r - 4f, t + 12f, textPaint)
+        val corrColor = if (dmgLastCorr < 0f) "#F87171" else "#38BDF8"
+        textPaint.color = Color.parseColor(corrColor)
+        canvas.drawText("r=${String.format(Locale.US, "%+.2f", dmgLastCorr)}  LR", rect.right - 10f, rect.top + 14f, textPaint)
 
-        if (corrCount > 1) {
-            val w = max(1f, r - l)
-            val halfH = (b - t) * 0.5f
-            for (i in 0 until corrCount) {
-                corrXs[i] = l + (i.toFloat() / max(1, corrCap - 1)) * w
-                corrYs[i] = midY - corrHist[i] * halfH
+        // Vertical log-frequency grid (16 Hz .. 16k + headroom)
+        val minLog = ln(16.0)
+        val maxLog = ln(20000.0)
+        val spanLog = maxLog - minLog
+        val gridFreqs = floatArrayOf(20f, 40f, 100f, 200f, 400f, 1000f, 2000f, 4000f, 10000f, 16000f)
+        val gridLabels = arrayOf("20", "40", "100", "200", "400", "1k", "2k", "4k", "10k", "16k")
+        gridPaint.color = Color.parseColor("#1A2230")
+        textPaint.textSize = 9.5f
+        textPaint.textAlign = Paint.Align.CENTER
+        textPaint.color = Color.parseColor("#64748B")
+        for (i in gridFreqs.indices) {
+            val u = ((ln(gridFreqs[i].toDouble()) - minLog) / spanLog).toFloat().coerceIn(0f, 1f)
+            val gx = l + u * w
+            canvas.drawLine(gx, t, gx, b, gridPaint)
+            if (i % 2 == 1 || i == 0 || i == gridFreqs.lastIndex) {
+                canvas.drawText(gridLabels[i], gx, b + 12f, textPaint)
             }
-            // Draw segment-by-segment: green when >= 0, glowing red + fill when < 0 (anti-phase!)
-            canvas.save()
-            canvas.clipRect(l, t, r, b)
-            corrNegFillPaint.color = Color.parseColor("#55EF4444")
-            for (i in 0 until corrCount - 1) {
-                val c0 = corrHist[i]
-                val c1 = corrHist[i + 1]
-                val isNeg = (c0 < 0f || c1 < 0f)
-                corrLinePaint.color = Color.parseColor(if (isNeg) "#F87171" else "#34D399")
-                canvas.drawLine(corrXs[i], corrYs[i], corrXs[i + 1], corrYs[i + 1], corrLinePaint)
-                if (isNeg) {
-                    corrNegFillPath.reset()
-                    corrNegFillPath.moveTo(corrXs[i], midY)
-                    corrNegFillPath.lineTo(corrXs[i], max(midY, corrYs[i]))
-                    corrNegFillPath.lineTo(corrXs[i + 1], max(midY, corrYs[i + 1]))
-                    corrNegFillPath.lineTo(corrXs[i + 1], midY)
-                    corrNegFillPath.close()
-                    canvas.drawPath(corrNegFillPath, corrNegFillPaint)
+        }
+
+        // Horizontal dB balance grid (LEFT +72..+24 / 0dB / -24..-72 RIGHT)
+        val dbLevels = floatArrayOf(72f, 48f, 24f, 0f, -24f, -48f, -72f)
+        val dbLabels = arrayOf("LEFT", "48", "24", "0dB", "24", "48", "RIGHT")
+        textPaint.textSize = 9f
+        textPaint.textAlign = Paint.Align.RIGHT
+        for (i in dbLevels.indices) {
+            val gy = midY - (dbLevels[i] / 72f) * (h * 0.46f)
+            if (dbLevels[i] == 0f) {
+                gridPaint.color = Color.parseColor("#334155")
+                canvas.drawLine(l, gy, r, gy, gridPaint)
+                textPaint.color = Color.parseColor("#38BDF8")
+            } else {
+                gridPaint.color = Color.parseColor("#141B26")
+                canvas.drawLine(l, gy, r, gy, gridPaint)
+                textPaint.color = Color.parseColor("#60A5FA")
+            }
+            if (i == 0 || i == 2 || i == 3 || i == 4 || i == 6) {
+                canvas.drawText(dbLabels[i], l - 4f, gy + 3f, textPaint)
+            }
+        }
+
+        // Layered fading rainbow persistence trails (oldest faint -> newest bright)
+        canvas.save()
+        canvas.clipRect(l, t, r, b)
+        if (dmgLastValid && dmgTrailCount > 0) {
+            val halfH = h * 0.46f
+            for (age in 0 until dmgTrailCount) {
+                val ringIdx = (dmgTrailHead - dmgTrailCount + age + dmgTrailCap) % dmgTrailCap
+                val frame = dmgTrail[ringIdx]
+                val normAge = (age + 1).toFloat() / dmgTrailCount.toFloat()
+                val alpha = (24f + normAge * normAge * 231f).toInt().coerceIn(0, 255)
+                corrLinePaint.strokeWidth = if (age == dmgTrailCount - 1) 2.2f else 1.25f
+                for (i in 0 until 63) {
+                    val x0 = l + (i / 63f) * w
+                    val x1 = l + ((i + 1) / 63f) * w
+                    val y0 = midY - (frame[i] / 72f) * halfH
+                    val y1 = midY - (frame[i + 1] / 72f) * halfH
+                    val c = dmgColors[i]
+                    corrLinePaint.color = Color.argb(alpha, Color.red(c), Color.green(c), Color.blue(c))
+                    canvas.drawLine(x0, y0, x1, y1, corrLinePaint)
                 }
             }
-            canvas.restore()
+        } else {
+            // Flat calm 0dB rainbow center line while awaiting PC L/R phase frames
+            corrLinePaint.strokeWidth = 1.6f
+            for (i in 0 until 63) {
+                val x0 = l + (i / 63f) * w
+                val x1 = l + ((i + 1) / 63f) * w
+                val c = dmgColors[i]
+                corrLinePaint.color = Color.argb(120, Color.red(c), Color.green(c), Color.blue(c))
+                canvas.drawLine(x0, midY, x1, midY, corrLinePaint)
+            }
         }
+        canvas.restore()
     }
 
     private fun drawPhaseFan(canvas: Canvas, rect: RectF) {

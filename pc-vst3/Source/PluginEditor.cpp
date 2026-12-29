@@ -42,11 +42,17 @@ void RemoteJSFXEditor::GfxCanvas::forwardMouse(const juce::MouseEvent& e, float 
 
     int32_t x = static_cast<int32_t>(e.position.x * scale);
     int32_t y = static_cast<int32_t>(e.position.y * scale);
+    const uint32_t mods = toYsfxMods(e.mods);
+    const uint32_t btns = toYsfxButtons(e.mods);
+    owner_.lastMouseX_ = x;
+    owner_.lastMouseY_ = y;
+    owner_.lastMouseMods_ = mods;
+    owner_.lastMouseButtons_ = btns;
     ysfx_gfx_update_mouse(
         owner_.gfxFx_.get(),
-        toYsfxMods(e.mods),
+        mods,
         x, y,
-        toYsfxButtons(e.mods),
+        btns,
         static_cast<ysfx_real>(wheelY),
         static_cast<ysfx_real>(wheelX)
     );
@@ -143,6 +149,10 @@ int32_t RemoteJSFXEditor::onShowMenu(void* userData, const char* menuSpec, int32
     if (self->menuOpen_)
         return 0;
     self->menuOpen_ = true;
+    self->menuClickX_ = self->lastMouseX_;
+    self->menuClickY_ = self->lastMouseY_;
+    self->menuClickMods_ = self->lastMouseMods_;
+    self->menuClickButtons_ = (self->lastMouseButtons_ != 0) ? self->lastMouseButtons_ : 1u;
     self->gfxMouseDragging_ = false;
     self->gfxMouseGraceTicks_ = 0;
     auto screenPos = self->gfxCanvas_.localPointToGlobal(juce::Point<int>(xpos, ypos));
@@ -154,15 +164,17 @@ int32_t RemoteJSFXEditor::onShowMenu(void* userData, const char* menuSpec, int32
             if (safeSelf != nullptr)
             {
                 safeSelf->pendingMenuResult_ = static_cast<int32_t>(result);
+                safeSelf->replayMenuClick_ = (result > 0);
                 safeSelf->gfxMouseDragging_ = false;
-                safeSelf->gfxMouseGraceTicks_ = 0;
+                safeSelf->gfxMouseGraceTicks_ = (result > 0) ? 6 : 0;
                 safeSelf->menuOpen_ = false;
-                // v8.1: Immediately run a tick so pendingMenuResult_ (e.g. Scaling) applies without delay
+                // v8.5: Immediately replay the menu trigger click for 1 frame so JSFX consumes
+                // pendingMenuResult_ immediately without waiting for the user to click again.
                 juce::MessageManager::callAsync([safeSelf]() {
                     if (safeSelf != nullptr)
                     {
-                        safeSelf->gfxCanvas_.repaint();
                         safeSelf->timerCallback();
+                        safeSelf->gfxCanvas_.repaint();
                     }
                 });
             }
@@ -659,8 +671,9 @@ void RemoteJSFXEditor::syncUiFromProcessorState()
 void RemoteJSFXEditor::reloadGfxEffect()
 {
     lastScriptVersion_ = processor_.getScriptVersion();
-    auto scriptPath = processor_.getLoadedScriptPath();
-    auto scriptSource = processor_.getLoadedScriptSource();
+    lastRenderedSubId_ = processor_.getActiveSlotSubId();
+    auto scriptPath = processor_.getActiveSlotPath();
+    auto scriptSource = processor_.getActiveSlotSource();
 
     gfxFx_.reset();
     gfxConfig_.reset();
@@ -694,46 +707,19 @@ void RemoteJSFXEditor::reloadGfxEffect()
     ysfx_set_sample_rate(gfxFx_.get(), sr > 0.0 ? sr : 48000.0);
     ysfx_set_block_size(gfxFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
 
-    bool gfxOk = ysfx_load_file(gfxFx_.get(), targetFile.getFullPathName().toRawUTF8(), 0) &&
-                 ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
-    if (!gfxOk && scriptSource.contains("slider_automate"))
+    bool usedSanitizer = false;
+    bool loadedOk = ysfx_load_file(gfxFx_.get(), targetFile.getFullPathName().toRawUTF8(), 0);
+    bool gfxOk = loadedOk && ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
+    if (!gfxOk)
     {
-        // Fallback for REAPER 6.74+ 2-arg slider_automate(mask, 1) rejected by jpcima/ysfx
-        juce::String sanitized;
-        int pos = 0;
-        const int slen = scriptSource.length();
-        while (pos < slen)
-        {
-            const int idx = scriptSource.indexOf(pos, "slider_automate");
-            if (idx < 0) { sanitized += scriptSource.substring(pos); break; }
-            sanitized += scriptSource.substring(pos, idx);
-            int p = idx + 15;
-            while (p < slen && (scriptSource[p] == ' ' || scriptSource[p] == '\t')) ++p;
-            if (p < slen && scriptSource[p] == '(')
-            {
-                int depth = 0, commaIdx = -1, closeIdx = -1;
-                for (int j = p; j < slen; ++j)
-                {
-                    const juce::juce_wchar ch = scriptSource[j];
-                    if (ch == '(') ++depth;
-                    else if (ch == ')') { --depth; if (depth == 0) { closeIdx = j; break; } }
-                    else if (ch == ',' && depth == 1 && commaIdx < 0) commaIdx = j;
-                }
-                if (closeIdx > p && commaIdx > p)
-                {
-                    sanitized += "slider_automate" + scriptSource.substring(idx + 15, commaIdx) + ")";
-                    pos = closeIdx + 1;
-                    continue;
-                }
-            }
-            sanitized += "slider_automate";
-            pos = idx + 15;
-        }
+        // Fallback for REAPER 6/7-only APIs rejected by jpcima/ysfx (e.g. 2-arg slider_automate,
+        // get_host_placement, get_host_numchan, set_host_numchan) without touching disk source.
+        const juce::String sanitized = RemoteJSFXProcessor::sanitizeJsfxForYsfx(scriptSource);
         if (sanitized != scriptSource)
         {
-            // Write compat file directly inside origDir so jpcima/ysfx resolves relative filename:N,*.png
-            // sprites natively against the original script directory (no spaces/absolute-path issues),
-            // then remove the temporary hidden file right after loading.
+            usedSanitizer = true;
+            // Write compat file directly inside origDir so jpcima/ysfx resolves relative import and
+            // filename:N,*.png sprites natively against the original script directory, then delete.
             const juce::File origDir = juce::File(scriptPath).getParentDirectory();
             juce::File compatFile = origDir.isDirectory()
                 ? origDir.getChildFile(".remotejsfx_ui_compat.jsfx")
@@ -749,21 +735,14 @@ void RemoteJSFXEditor::reloadGfxEffect()
                 gfxFx_.reset(ysfx_new(gfxConfig_.get()));
                 ysfx_set_sample_rate(gfxFx_.get(), sr > 0.0 ? sr : 48000.0);
                 ysfx_set_block_size(gfxFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
-                gfxOk = ysfx_load_file(gfxFx_.get(), compatFile.getFullPathName().toRawUTF8(), 0) &&
-                        ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
-                if (gfxOk)
-                {
-                    for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
-                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
-                                              static_cast<ysfx_real>(processor_.getSliderRawValue(i)));
-                    ysfx_init(gfxFx_.get());
-                    hasGfx_ = ysfx_has_section(gfxFx_.get(), ysfx_section_gfx);
-                }
+                loadedOk = ysfx_load_file(gfxFx_.get(), compatFile.getFullPathName().toRawUTF8(), 0);
+                gfxOk = loadedOk && ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
                 compatFile.deleteFile();
             }
         }
     }
-    else if (gfxOk)
+
+    if (gfxOk)
     {
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
             ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
@@ -785,10 +764,22 @@ void RemoteJSFXEditor::reloadGfxEffect()
 
         gfxCanvas_.setVisible(true);
         processor_.setGfxCaptureEnabled(true);
+        remotejsfx::DiagnosticLog::instance().log("GFX_LOAD",
+            "name=" + processor_.getActiveSlotName()
+            + " subId=" + juce::String(lastRenderedSubId_)
+            + " compat=" + juce::String(usedSanitizer ? 1 : 0)
+            + " dim=" + juce::String(dim[0]) + "x" + juce::String(dim[1]));
     }
     else
     {
         gfxCanvas_.setVisible(false);
+        remotejsfx::DiagnosticLog::instance().log("GFX_ERR",
+            "name=" + processor_.getActiveSlotName()
+            + " subId=" + juce::String(lastRenderedSubId_)
+            + " loaded=" + juce::String(loadedOk ? 1 : 0)
+            + " compiled=" + juce::String(gfxOk ? 1 : 0)
+            + " compat=" + juce::String(usedSanitizer ? 1 : 0)
+            + " fileExists=" + juce::String(juce::File(scriptPath).existsAsFile() ? 1 : 0));
     }
 }
 
@@ -971,6 +962,24 @@ void RemoteJSFXEditor::timerCallback()
     if (rv != lastRackVersion_)
     {
         lastRackVersion_ = rv;
+        const uint32_t curSubId = processor_.getActiveSlotSubId();
+        if (curSubId != lastRenderedSubId_)
+        {
+            lastRenderedSubId_ = curSubId;
+            if (processor_.isActiveSlotSandbox())
+            {
+                forceReverbView_ = true;
+                gfxFx_.reset();
+                hasGfx_ = false;
+            }
+            else
+            {
+                forceReverbView_ = false;
+                reloadGfxEffect();
+                rebuildParamRows();
+            }
+            updateEditorLayoutSize();
+        }
         resized();
         rackChainBar_.repaint();
     }
@@ -1064,6 +1073,7 @@ void RemoteJSFXEditor::timerCallback()
     if (hasGfx_ && gfxFx_ && gfxCanvas_.getWidth() > 0 && gfxCanvas_.getHeight() > 0)
     {
         const bool uiActive = gfxMouseDragging_ || (gfxMouseGraceTicks_ > 0);
+        const bool isPrimarySlot = (processor_.getActiveSlotSubId() == processor_.getInstanceId());
         if (gfxMouseGraceTicks_ > 0) --gfxMouseGraceTicks_;
         const auto sliderMetas = processor_.getSliderMetas();
         std::array<ysfx_real, RemoteJSFXProcessor::kMaxSliders> preRunSliders{};
@@ -1071,7 +1081,7 @@ void RemoteJSFXEditor::timerCallback()
         {
             const ysfx_real curVal = ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i));
             preRunSliders[static_cast<size_t>(i)] = curVal;
-            if (!uiActive)
+            if (!uiActive && isPrimarySlot)
             {
                 const ysfx_real procVal = static_cast<ysfx_real>(processor_.getSliderRawValue(i));
                 const auto& sm = sliderMetas[static_cast<size_t>(i)];
@@ -1135,8 +1145,21 @@ void RemoteJSFXEditor::timerCallback()
             gc.show_menu = &RemoteJSFXEditor::onShowMenu;
 
             ysfx_gfx_setup(gfxFx_.get(), &gc);
+            const bool doMenuReplay = replayMenuClick_ && (pendingMenuResult_ != 0);
+            if (doMenuReplay)
+            {
+                replayMenuClick_ = false;
+                ysfx_gfx_update_mouse(gfxFx_.get(), menuClickMods_, menuClickX_, menuClickY_, menuClickButtons_, 0, 0);
+            }
             inGfxRun_ = true;
             dirty = ysfx_gfx_run(gfxFx_.get());
+            if (doMenuReplay)
+            {
+                // Release simulated click immediately and redraw so switched module panel appears instantaneously
+                ysfx_gfx_update_mouse(gfxFx_.get(), 0, menuClickX_, menuClickY_, 0, 0, 0);
+                dirty = ysfx_gfx_run(gfxFx_.get()) || dirty;
+                pendingMenuResult_ = 0;
+            }
             inGfxRun_ = false;
         }
 
@@ -1148,9 +1171,10 @@ void RemoteJSFXEditor::timerCallback()
             const double range = std::max(0.0, static_cast<double>(sm.maxVal - sm.minVal));
             const double tol = std::max(1e-4, range * 2e-4);
             const bool directMoved = uiActive && (std::abs(val - preRunSliders[static_cast<size_t>(i)]) > tol);
-            if (((changed & (uint64_t(1) << i)) != 0) || directMoved)
+            const bool bitChanged = (i < 64) && ((changed & (uint64_t(1) << i)) != 0);
+            if (bitChanged || directMoved)
             {
-                processor_.setSliderRawValueFromUi(i, static_cast<float>(val));
+                processor_.setActiveSlotSliderFromUi(i, static_cast<float>(val));
             }
         }
 
@@ -1201,7 +1225,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.2", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.8", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
