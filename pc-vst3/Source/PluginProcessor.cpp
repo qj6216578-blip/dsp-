@@ -7,6 +7,7 @@
 #include <cstring>
 
 static std::atomic<uint32_t> gNextInstanceId{ 1 };
+static std::atomic<uint32_t> gNextRackSubId{ 10000 };
 std::atomic<bool> RemoteJSFXProcessor::gGlobalExportLock{ false };
 static constexpr double kPiHalf = 1.57079632679489661923;
 
@@ -84,9 +85,7 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
                     const int64_t backoffMs = 1000LL << (retries - 1); // 1s, 2s, 4s
                     nextScriptRetryMs_.store(ackNow + backoffMs);
                     scriptSyncedOnConn_.store(false);
-                    scriptRetryCount_.store(0);
-    nextScriptRetryMs_.store(0);
-    pendingScriptSend_.store(true);
+                    pendingScriptSend_.store(true);
                 }
                 else
                 {
@@ -106,6 +105,7 @@ RemoteJSFXProcessor::~RemoteJSFXProcessor()
 {
     stopTimer();
     remotejsfx::GlobalScheduler::instance().unregisterTrack(instanceId_);
+    remotejsfx::MultiplexedTransport::instance().releaseMeterOwner(instanceId_);
     remotejsfx::MultiplexedTransport::instance().unregisterClient(instanceId_);
 }
 
@@ -196,8 +196,96 @@ void RemoteJSFXProcessor::updateReportedLatency()
 
 void RemoteJSFXProcessor::setMeterOnlyMode(bool enabled)
 {
+    auto& mux = remotejsfx::MultiplexedTransport::instance();
+    if (enabled)
+        mux.claimMeterOwner(instanceId_);
+    else
+        mux.releaseMeterOwner(instanceId_);
     meterOnlyMode_.store(enabled, std::memory_order_relaxed);
     updateReportedLatency();
+}
+
+// v8.1: Always capture Spectrum/Loudness & Phone Monitor POST-FX (after this instance's DSP/Android writeback)
+void RemoteJSFXProcessor::pushMeterAndMonitorPostFx(const juce::AudioBuffer<double>& buffer, int numSamples, int numOut, bool isOffline)
+{
+    auto& mux = remotejsfx::MultiplexedTransport::instance();
+    const int64_t meterNowMs = juce::Time::currentTimeMillis();
+    if (!isOffline && numOut > 0 && numSamples > 0)
+    {
+        double sumSq = 0.0;
+        int cnt = 0;
+        const double* pL = buffer.getReadPointer(0);
+        const double* pR = buffer.getReadPointer(std::min(1, numOut - 1));
+        for (int i = 0; i < numSamples; i += 8)
+        {
+            const double m = 0.5 * (pL[i] + pR[i]);
+            sumSq += m * m;
+            ++cnt;
+        }
+        const float meanPwr = (cnt > 0) ? static_cast<float>(sumSq / cnt) : 0.0f;
+        const int rawRole = meterOnlyMode_.load(std::memory_order_relaxed) ? 2 : autoTrackRole_.load(std::memory_order_relaxed);
+        mux.reportTrackPower(instanceId_, static_cast<remotejsfx::MultiplexedTransport::TrackRole>(rawRole), meanPwr, meterNowMs);
+    }
+    bool meterOnlyFlag = meterOnlyMode_.load(std::memory_order_relaxed);
+    if (meterOnlyFlag && !mux.isMeterOwner(instanceId_))
+    {
+        // Another instance claimed Meter ownership; auto-uncheck this one.
+        meterOnlyMode_.store(false, std::memory_order_relaxed);
+        meterOnlyFlag = false;
+    }
+    if (meterOnlyFlag && !isOffline) mux.markMeterOnlyActive(meterNowMs);
+    const bool doMeter = meterOnlyFlag;
+    const bool doMon   = !isOffline && phoneMonitorEnabled_.load(std::memory_order_relaxed)
+                      && (meterOnlyFlag || !mux.isAnyMeterOnlyActive(meterNowMs));
+    if ((doMeter || doMon) && mux.isConnected())
+    {
+        if (static_cast<int>(meterL_.size()) < numSamples)
+        {
+            meterL_.resize(static_cast<size_t>(numSamples), 0.0f);
+            meterR_.resize(static_cast<size_t>(numSamples), 0.0f);
+            monitorInterleaved_.resize(static_cast<size_t>(numSamples * 2), 0.0f);
+        }
+        const double* sL = buffer.getReadPointer(0);
+        const double* sR = buffer.getReadPointer(std::min(1, numOut - 1));
+        for (int i = 0; i < numSamples; ++i)
+        {
+            const float l = static_cast<float>(sL[i]);
+            const float r = static_cast<float>(sR[i]);
+            meterL_[static_cast<size_t>(i)] = l;
+            meterR_[static_cast<size_t>(i)] = r;
+            monitorInterleaved_[static_cast<size_t>(i * 2)]     = l;
+            monitorInterleaved_[static_cast<size_t>(i * 2 + 1)] = r;
+        }
+        if (doMeter)
+        {
+            masterMeter_.pushBlock(meterL_.data(), meterR_.data(), numSamples, doMon);
+            const int64_t nowMs = juce::Time::currentTimeMillis();
+            if (nowMs - lastMeterSendMs_ >= 35)
+            {
+                remotejsfx::MeterFramePayload mf{};
+                if (masterMeter_.consumeFrame(mf))
+                {
+                    bool vValid = false, vActive = false;
+                    float vDelta = 0.0f;
+                    mux.computeVocalBlend(nowMs, vValid, vActive, vDelta);
+                    if (vValid) mf.flags |= 2u;
+                    mf.vocal_delta_db = vDelta;
+                    mf.vocal_active = vActive ? 1u : 0u;
+                    lastMeterSendMs_ = nowMs;
+                    mux.sendMeterFrame(mf);
+                }
+            }
+        }
+        if (doMon)
+        {
+            const int sr = static_cast<int>(currentSampleRate_.load());
+            std::vector<float> monMono(static_cast<size_t>(numSamples));
+            for (int i = 0; i < numSamples; ++i)
+                monMono[static_cast<size_t>(i)] = 0.5f * (monitorInterleaved_[static_cast<size_t>(i * 2)]
+                                                        + monitorInterleaved_[static_cast<size_t>(i * 2 + 1)]);
+            mux.sendMonitorAudio(numSamples, 1, sr > 0 ? sr : 48000, monMono.data());
+        }
+    }
 }
 
 void RemoteJSFXProcessor::updateTrackProperties(const TrackProperties& properties)
@@ -405,6 +493,11 @@ void RemoteJSFXProcessor::syncScriptAndParams()
         scriptConfirmedOnPhone_.store(false);
         sandboxParamsSyncedOnConn_.store(false, std::memory_order_relaxed);
         scriptRetryCount_.store(0);
+        {
+            std::lock_guard<std::mutex> rlk(rackMutex_);
+            for (auto& sl : rackSlots_) sl.scriptSynced = false;
+        }
+        chainOrderDirty_.store(true, std::memory_order_relaxed);
         // v8.0 (#10): Stagger concurrent multi-track LoadScript/SCRIPT_ACK bursts on reconnect
         const int64_t staggerMs = static_cast<int64_t>(instanceId_ % 6u) * 45;
         nextScriptRetryMs_.store(juce::Time::currentTimeMillis() + staggerMs);
@@ -479,6 +572,42 @@ void RemoteJSFXProcessor::syncScriptAndParams()
             p.value = mappedVal;
             mux.sendPacket(remotejsfx::MsgType::SetParam, 0, instanceId_, &p, sizeof(p));
         }
+    }
+
+    // v8.2: Sync extra Rack slots (subInstanceId >= 10000) and ChainOrder to phone (1x USB bandwidth)
+    {
+        std::vector<RackSlot> toSend;
+        {
+            std::lock_guard<std::mutex> rlk(rackMutex_);
+            for (auto& sl : rackSlots_)
+            {
+                if (sl.subInstanceId != instanceId_ && !sl.isSandbox && !sl.scriptSynced && sl.source.isNotEmpty())
+                {
+                    toSend.push_back(sl);
+                }
+            }
+        }
+        for (const auto& sl : toSend)
+        {
+            juce::String clean = sanitizeJsfxForYsfx(sl.source);
+            auto utf8 = clean.toRawUTF8();
+            auto len = static_cast<uint32_t>(std::strlen(utf8));
+            std::vector<uint8_t> buf(sizeof(remotejsfx::LoadScriptPayloadHeader) + len);
+            auto* lhdr = reinterpret_cast<remotejsfx::LoadScriptPayloadHeader*>(buf.data());
+            lhdr->sample_rate = currentSampleRate_.load();
+            lhdr->block_size = static_cast<uint32_t>(currentBlockSize_.load());
+            lhdr->channels = static_cast<uint16_t>(getTotalNumInputChannels());
+            lhdr->reserved = 0;
+            std::memcpy(buf.data() + sizeof(*lhdr), utf8, len);
+            if (mux.sendPacket(remotejsfx::MsgType::LoadScript, 0, sl.subInstanceId, buf.data(), static_cast<uint32_t>(buf.size())))
+            {
+                std::lock_guard<std::mutex> rlk(rackMutex_);
+                for (auto& rs : rackSlots_)
+                    if (rs.subInstanceId == sl.subInstanceId) rs.scriptSynced = true;
+            }
+        }
+        if (chainOrderDirty_.exchange(false, std::memory_order_relaxed))
+            pushChainOrderToPhone();
     }
 
     // Re-sync saved Sandbox Reverb room/settings to phone on project reload, toggle ON, or reconnect
@@ -696,6 +825,11 @@ bool RemoteJSFXProcessor::loadJsfxFile(const juce::File& file)
     }
     scanDependencies(file, src);
     parseJsfxSliders(src);
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        ensurePrimaryRackSlotLocked();
+        rackVersion_.fetch_add(1, std::memory_order_relaxed);
+    }
     scriptVersion_.fetch_add(1);
     pendingLocalReload_.store(true);
     pendingScriptSend_.store(true);
@@ -868,82 +1002,12 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         }
     }
 
-    // --- Master Meter & 1-click Phone Speaker Monitor ---
-    // If a dedicated Meter-only instance is active, it owns telemetry; otherwise Sandbox Reverb also feeds the phone meter.
-    const int64_t meterNowMs = juce::Time::currentTimeMillis();
-    // Ultra-lightweight power report to in-process Vocal/Backing loudness aggregator (<0.01% CPU, 0 bytes network)
-    if (!isOffline && numOut > 0 && numSamples > 0)
+    // v8.1: Enforce global single-owner Meter mutual exclusion (auto-uncheck if another instance took over)
+    bool meterOnlyFlag = meterOnlyMode_.load(std::memory_order_relaxed);
+    if (meterOnlyFlag && !mux.isMeterOwner(instanceId_))
     {
-        double sumSq = 0.0;
-        int cnt = 0;
-        const double* pL = buffer.getReadPointer(0);
-        const double* pR = buffer.getReadPointer(std::min(1, numOut - 1));
-        for (int i = 0; i < numSamples; i += 8)
-        {
-            const double m = 0.5 * (pL[i] + pR[i]);
-            sumSq += m * m;
-            ++cnt;
-        }
-        const float meanPwr = (cnt > 0) ? static_cast<float>(sumSq / cnt) : 0.0f;
-        const int rawRole = meterOnlyMode_.load(std::memory_order_relaxed) ? 2 : autoTrackRole_.load(std::memory_order_relaxed);
-        mux.reportTrackPower(instanceId_, static_cast<remotejsfx::MultiplexedTransport::TrackRole>(rawRole), meanPwr, meterNowMs);
-    }
-    const bool meterOnlyFlag = meterOnlyMode_.load(std::memory_order_relaxed);
-    if (meterOnlyFlag && !isOffline) mux.markMeterOnlyActive(meterNowMs);
-    // Strictly honor the PC '频谱/响度' checkbox: never auto-stream meters from unchecked track/reverb instances.
-    // Keep Spectrum & Loudness metering ACTIVE during offline export so full-song LUFS/TP/spectrum stay live.
-    const bool doMeter = meterOnlyFlag;
-    const bool doMon   = !isOffline && phoneMonitorEnabled_.load(std::memory_order_relaxed)
-                      && (meterOnlyFlag || !mux.isAnyMeterOnlyActive(meterNowMs));
-    if ((doMeter || doMon) && mux.isConnected())
-    {
-        if (static_cast<int>(meterL_.size()) < numSamples)
-        {
-            meterL_.resize(static_cast<size_t>(numSamples), 0.0f);
-            meterR_.resize(static_cast<size_t>(numSamples), 0.0f);
-            monitorInterleaved_.resize(static_cast<size_t>(numSamples * 2), 0.0f);
-        }
-        const double* sL = buffer.getReadPointer(0);
-        const double* sR = buffer.getReadPointer(std::min(1, numOut - 1));
-        for (int i = 0; i < numSamples; ++i)
-        {
-            const float l = static_cast<float>(sL[i]);
-            const float r = static_cast<float>(sR[i]);
-            meterL_[static_cast<size_t>(i)] = l;
-            meterR_[static_cast<size_t>(i)] = r;
-            monitorInterleaved_[static_cast<size_t>(i * 2)]     = l;
-            monitorInterleaved_[static_cast<size_t>(i * 2 + 1)] = r;
-        }
-        if (doMeter)
-        {
-            masterMeter_.pushBlock(meterL_.data(), meterR_.data(), numSamples, doMon);
-            const int64_t nowMs = juce::Time::currentTimeMillis();
-            if (nowMs - lastMeterSendMs_ >= 35)
-            {
-                remotejsfx::MeterFramePayload mf{};
-                if (masterMeter_.consumeFrame(mf))
-                {
-                    bool vValid = false, vActive = false;
-                    float vDelta = 0.0f;
-                    mux.computeVocalBlend(nowMs, vValid, vActive, vDelta);
-                    if (vValid) mf.flags |= 2u;
-                    mf.vocal_delta_db = vDelta;
-                    mf.vocal_active = vActive ? 1u : 0u;
-                    lastMeterSendMs_ = nowMs;
-                    mux.sendMeterFrame(mf);
-                }
-            }
-        }
-        if (doMon)
-        {
-            const int sr = static_cast<int>(currentSampleRate_.load());
-            // Default L+R mixed mono monitor for single-speaker phones (saves 50% bandwidth + true mono check)
-            std::vector<float> monMono(static_cast<size_t>(numSamples));
-            for (int i = 0; i < numSamples; ++i)
-                monMono[static_cast<size_t>(i)] = 0.5f * (monitorInterleaved_[static_cast<size_t>(i * 2)]
-                                                        + monitorInterleaved_[static_cast<size_t>(i * 2 + 1)]);
-            mux.sendMonitorAudio(numSamples, 1, sr > 0 ? sr : 48000, monMono.data());
-        }
+        meterOnlyMode_.store(false, std::memory_order_relaxed);
+        meterOnlyFlag = false;
     }
 
     // Meter-only pass-through MUST always bypass localDelayBuf_ with 0-sample PDC,
@@ -953,6 +1017,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         if (reportedLatencySamples_ != 0)
             updateReportedLatency();
         activeRouteAndroid_.store(false);
+        pushMeterAndMonitorPostFx(buffer, numSamples, numOut, isOffline);
         return;
     }
 
@@ -1013,7 +1078,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             minValidSeq_ = curSeq; // Discard stale pre-stop in-flight packets silently
             reverbResumeFadeSamples_ = isTransportPlaying ? (isReverbMode ? 256 : 128) : 0;
             // v8.0 (#3): Absorb loop/seek/play-stop discontinuities without incrementing fake drops
-            transportDropGraceBlocks_ = isTransportPlaying ? 6 : 0;
+            transportDropGraceBlocks_ = isTransportPlaying ? 14 : 0; // v8.1: absorb wake/seek rxQ refill
         }
         else if (isTransportPlaying && transportDropGraceBlocks_ > 0)
         {
@@ -1120,6 +1185,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             useDoubleTransport_.store(sendDouble);
             activeRouteAndroid_.store(true);
             crossfadeMix_ = 1.0f;
+            pushMeterAndMonitorPostFx(buffer, numSamples, numOut, isOffline);
             return;
         }
 
@@ -1149,7 +1215,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             rxFifo_.finishedRead(rSize1 + rSize2);
         }
         rxPrimed_.store(false);
-        warmupBlocksLeft_ = isReverbMode ? 0 : 3; // Sandbox Reverb enters wet immediately (no dry leak!)
+        warmupBlocksLeft_ = isReverbMode ? 0 : 6; // v8.1: longer RX warmup grace prevents post-transition RX_RESYNC
+        transportDropGraceBlocks_ = juce::jmax(transportDropGraceBlocks_, isReverbMode ? 12 : 14);
         lateHoldStreak_ = 0;
         missStreak_ = 0;
         reSyncCooldown_ = 0;
@@ -1292,7 +1359,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     }
 
     // Track sustained misses (e.g. phone fell behind targetSeq) and trigger self-healing re-sync
-    if (activeSend && !remoteReady && warmupBlocksLeft_ == 0 && rxPrimed_.load())
+    // v8.1: Suppress false RX_RESYNC during PC->Android transition grace window
+    if (activeSend && !remoteReady && warmupBlocksLeft_ == 0 && transportDropGraceBlocks_ == 0 && rxPrimed_.load())
     {
         ++missStreak_;
         const int resyncThreshold = isReverbMode ? 12 : 8;
@@ -1405,6 +1473,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         localDelayWritePos_ = (localDelayWritePos_ + 1) % dStride;
     }
     crossfadeMix_ = endMix;
+    pushMeterAndMonitorPostFx(buffer, numSamples, numOut, isOffline);
 }
 
 void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -1444,6 +1513,229 @@ bool RemoteJSFXProcessor::popGfxAudioBlock(std::vector<float>& interleaved, int&
 
 juce::AudioProcessorEditor* RemoteJSFXProcessor::createEditor() { return new RemoteJSFXEditor(*this); }
 
+// --- v8.2: Single-Instance Multi-Slot Rack Chain API ---
+void RemoteJSFXProcessor::ensurePrimaryRackSlotLocked()
+{
+    if (rackSlots_.empty())
+    {
+        RackSlot s0;
+        s0.subInstanceId = instanceId_;
+        {
+            std::lock_guard<std::mutex> lk(metaMutex_);
+            s0.name = loadedScriptName_;
+            s0.path = loadedScriptPath_;
+            s0.source = loadedScriptSource_;
+        }
+        s0.isSandbox = (s0.source.isEmpty() && sandboxEnabled_.load(std::memory_order_relaxed));
+        if (s0.isSandbox && (s0.name.isEmpty() || s0.name == "None"))
+            s0.name = "Sandbox";
+        s0.scriptVersion = scriptVersion_.load();
+        rackSlots_.push_back(std::move(s0));
+    }
+    else
+    {
+        // Keep primary slot synced when loaded via standard loadJsfxFile()
+        for (auto& sl : rackSlots_)
+        {
+            if (sl.subInstanceId == instanceId_)
+            {
+                std::lock_guard<std::mutex> lk(metaMutex_);
+                if (loadedScriptSource_.isNotEmpty())
+                {
+                    sl.name = loadedScriptName_;
+                    sl.path = loadedScriptPath_;
+                    sl.source = loadedScriptSource_;
+                    sl.isSandbox = false;
+                }
+                else if (sandboxEnabled_.load(std::memory_order_relaxed))
+                {
+                    sl.isSandbox = true;
+                    if (sl.name.isEmpty() || sl.name == "None") sl.name = "Sandbox";
+                }
+                break;
+            }
+        }
+    }
+}
+
+int RemoteJSFXProcessor::getRackSlotCount() const
+{
+    std::lock_guard<std::mutex> rlk(rackMutex_);
+    return static_cast<int>(rackSlots_.size());
+}
+
+std::vector<RackSlotSummary> RemoteJSFXProcessor::getRackSlotSummaries() const
+{
+    std::vector<RackSlotSummary> out;
+    std::lock_guard<std::mutex> rlk(rackMutex_);
+    out.reserve(rackSlots_.size());
+    for (const auto& sl : rackSlots_)
+        out.push_back(RackSlotSummary{ sl.subInstanceId, sl.name, sl.bypassed, sl.isSandbox });
+    return out;
+}
+
+void RemoteJSFXProcessor::selectRackSlot(int idx)
+{
+    int count = 0;
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        ensurePrimaryRackSlotLocked();
+        count = static_cast<int>(rackSlots_.size());
+    }
+    if (idx < 0 || idx >= count) return;
+    selectedRackSlot_.store(idx, std::memory_order_relaxed);
+    rackVersion_.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool RemoteJSFXProcessor::addRackSlotFromFile(const juce::File& file)
+{
+    if (!file.existsAsFile()) return false;
+    juce::String src = file.loadFileAsString();
+    if (src.isEmpty()) return false;
+    int newIdx = -1;
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        ensurePrimaryRackSlotLocked();
+        if (static_cast<int>(rackSlots_.size()) >= remotejsfx::kMaxRackSlots) return false;
+        RackSlot sl;
+        sl.subInstanceId = gNextRackSubId.fetch_add(1);
+        sl.name = file.getFileNameWithoutExtension();
+        sl.path = file.getFullPathName();
+        sl.source = src;
+        sl.bypassed = false;
+        sl.isSandbox = false;
+        sl.scriptSynced = false;
+        sl.scriptVersion = 1;
+        rackSlots_.push_back(std::move(sl));
+        newIdx = static_cast<int>(rackSlots_.size()) - 1;
+    }
+    selectedRackSlot_.store(newIdx, std::memory_order_relaxed);
+    chainOrderDirty_.store(true, std::memory_order_relaxed);
+    rackVersion_.fetch_add(1, std::memory_order_relaxed);
+    syncScriptAndParams();
+    return true;
+}
+
+bool RemoteJSFXProcessor::addRackSlotSandbox()
+{
+    int newIdx = -1;
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        ensurePrimaryRackSlotLocked();
+        if (static_cast<int>(rackSlots_.size()) >= remotejsfx::kMaxRackSlots) return false;
+        RackSlot sl;
+        sl.subInstanceId = gNextRackSubId.fetch_add(1);
+        sl.name = "Sandbox";
+        sl.isSandbox = true;
+        sl.bypassed = false;
+        sl.scriptSynced = true;
+        rackSlots_.push_back(std::move(sl));
+        newIdx = static_cast<int>(rackSlots_.size()) - 1;
+    }
+    selectedRackSlot_.store(newIdx, std::memory_order_relaxed);
+    chainOrderDirty_.store(true, std::memory_order_relaxed);
+    rackVersion_.fetch_add(1, std::memory_order_relaxed);
+    pushChainOrderToPhone();
+    return true;
+}
+
+void RemoteJSFXProcessor::removeRackSlot(int idx)
+{
+    uint32_t removedId = 0;
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        ensurePrimaryRackSlotLocked();
+        if (idx < 0 || idx >= static_cast<int>(rackSlots_.size()) || rackSlots_.size() <= 1) return;
+        removedId = rackSlots_[static_cast<size_t>(idx)].subInstanceId;
+        rackSlots_.erase(rackSlots_.begin() + idx);
+        int curSel = selectedRackSlot_.load(std::memory_order_relaxed);
+        if (curSel >= static_cast<int>(rackSlots_.size()))
+            selectedRackSlot_.store(static_cast<int>(rackSlots_.size()) - 1, std::memory_order_relaxed);
+    }
+    if (removedId != 0 && removedId != instanceId_)
+        remotejsfx::MultiplexedTransport::instance().sendPacket(remotejsfx::MsgType::Unload, 0, removedId, nullptr, 0);
+    chainOrderDirty_.store(true, std::memory_order_relaxed);
+    rackVersion_.fetch_add(1, std::memory_order_relaxed);
+    pushChainOrderToPhone();
+}
+
+void RemoteJSFXProcessor::toggleRackSlotBypass(int idx)
+{
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        ensurePrimaryRackSlotLocked();
+        if (idx < 0 || idx >= static_cast<int>(rackSlots_.size())) return;
+        rackSlots_[static_cast<size_t>(idx)].bypassed = !rackSlots_[static_cast<size_t>(idx)].bypassed;
+    }
+    chainOrderDirty_.store(true, std::memory_order_relaxed);
+    rackVersion_.fetch_add(1, std::memory_order_relaxed);
+    pushChainOrderToPhone();
+}
+
+void RemoteJSFXProcessor::moveRackSlot(int fromIdx, int toIdx)
+{
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        ensurePrimaryRackSlotLocked();
+        const int n = static_cast<int>(rackSlots_.size());
+        if (fromIdx < 0 || fromIdx >= n || toIdx < 0 || toIdx >= n || fromIdx == toIdx) return;
+        RackSlot item = std::move(rackSlots_[static_cast<size_t>(fromIdx)]);
+        rackSlots_.erase(rackSlots_.begin() + fromIdx);
+        rackSlots_.insert(rackSlots_.begin() + toIdx, std::move(item));
+        const int curSel = selectedRackSlot_.load(std::memory_order_relaxed);
+        if (curSel == fromIdx) selectedRackSlot_.store(toIdx, std::memory_order_relaxed);
+        else if (fromIdx < curSel && toIdx >= curSel) selectedRackSlot_.store(curSel - 1, std::memory_order_relaxed);
+        else if (fromIdx > curSel && toIdx <= curSel) selectedRackSlot_.store(curSel + 1, std::memory_order_relaxed);
+    }
+    chainOrderDirty_.store(true, std::memory_order_relaxed);
+    rackVersion_.fetch_add(1, std::memory_order_relaxed);
+    pushChainOrderToPhone();
+}
+
+void RemoteJSFXProcessor::pushChainOrderToPhone()
+{
+    std::vector<remotejsfx::ChainSlotEntry> entries;
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        if (rackSlots_.size() <= 1)
+        {
+            // Clear chain override when back to single slot
+            remotejsfx::MultiplexedTransport::instance().sendChainOrder(instanceId_, {});
+            return;
+        }
+        entries.reserve(rackSlots_.size());
+        for (const auto& sl : rackSlots_)
+        {
+            remotejsfx::ChainSlotEntry e{};
+            e.instance_id = sl.subInstanceId;
+            e.flags = (sl.bypassed ? remotejsfx::kChainFlagBypassed : 0)
+                    | (sl.isSandbox ? remotejsfx::kChainFlagSandbox : 0);
+            entries.push_back(e);
+        }
+    }
+    remotejsfx::MultiplexedTransport::instance().sendChainOrder(instanceId_, entries);
+}
+
+juce::String RemoteJSFXProcessor::getActiveSlotSource() const
+{
+    std::lock_guard<std::mutex> rlk(rackMutex_);
+    const int sel = selectedRackSlot_.load(std::memory_order_relaxed);
+    if (sel >= 0 && sel < static_cast<int>(rackSlots_.size()))
+        return rackSlots_[static_cast<size_t>(sel)].source;
+    std::lock_guard<std::mutex> lk(metaMutex_);
+    return loadedScriptSource_;
+}
+
+juce::String RemoteJSFXProcessor::getActiveSlotName() const
+{
+    std::lock_guard<std::mutex> rlk(rackMutex_);
+    const int sel = selectedRackSlot_.load(std::memory_order_relaxed);
+    if (sel >= 0 && sel < static_cast<int>(rackSlots_.size()))
+        return rackSlots_[static_cast<size_t>(sel)].name;
+    std::lock_guard<std::mutex> lk(metaMutex_);
+    return loadedScriptName_;
+}
+
 void RemoteJSFXProcessor::getStateInformation(juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
@@ -1463,6 +1755,25 @@ void RemoteJSFXProcessor::getStateInformation(juce::MemoryBlock& destData)
         {
             juce::MemoryBlock mb(&savedSandboxParams_, sizeof(savedSandboxParams_));
             state.setProperty("sandboxParamsB64", mb.toBase64Encoding(), nullptr);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        if (rackSlots_.size() > 1)
+        {
+            juce::ValueTree rackTree("RackChain");
+            for (const auto& sl : rackSlots_)
+            {
+                juce::ValueTree item("Slot");
+                item.setProperty("isHead", sl.subInstanceId == instanceId_, nullptr);
+                item.setProperty("name", sl.name, nullptr);
+                item.setProperty("path", sl.path, nullptr);
+                item.setProperty("source", sl.source, nullptr);
+                item.setProperty("bypassed", sl.bypassed, nullptr);
+                item.setProperty("isSandbox", sl.isSandbox, nullptr);
+                rackTree.appendChild(item, nullptr);
+            }
+            state.appendChild(rackTree, nullptr);
         }
     }
     std::unique_ptr<juce::XmlElement> xml(state.createXml());
@@ -1516,6 +1827,27 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
             scriptVersion_.fetch_add(1);
             pendingLocalReload_.store(true);
             pendingScriptSend_.store(true);
+        }
+        auto rackTree = tree.getChildWithName("RackChain");
+        if (rackTree.isValid())
+        {
+            std::lock_guard<std::mutex> rlk(rackMutex_);
+            rackSlots_.clear();
+            for (int si = 0; si < rackTree.getNumChildren() && si < remotejsfx::kMaxRackSlots; ++si)
+            {
+                auto item = rackTree.getChild(si);
+                RackSlot sl;
+                sl.subInstanceId = static_cast<bool>(item.getProperty("isHead", false)) ? instanceId_ : gNextRackSubId.fetch_add(1);
+                sl.name = item.getProperty("name", "Slot").toString();
+                sl.path = item.getProperty("path", "").toString();
+                sl.source = item.getProperty("source", "").toString();
+                sl.bypassed = static_cast<bool>(item.getProperty("bypassed", false));
+                sl.isSandbox = static_cast<bool>(item.getProperty("isSandbox", false));
+                sl.scriptSynced = false;
+                rackSlots_.push_back(std::move(sl));
+            }
+            chainOrderDirty_.store(true, std::memory_order_relaxed);
+            rackVersion_.fetch_add(1, std::memory_order_relaxed);
         }
         stateVersion_.fetch_add(1, std::memory_order_relaxed);
     }

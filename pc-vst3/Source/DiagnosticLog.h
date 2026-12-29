@@ -82,7 +82,7 @@ public:
         }
 
         juce::String out;
-        out << "=== RemoteJSFX v8.0 Objective Anomaly Digest ===\n"
+        out << "=== RemoteJSFX v8.2 Objective Anomaly Digest ===\n"
             << "Generated: " << juce::Time::getCurrentTime().formatted("%Y-%m-%d %H:%M:%S") << "\n"
             << "Buffered Events: " << juce::String(static_cast<int>(snap.size())) << "\n"
             << "Summary Counts:\n"
@@ -136,7 +136,7 @@ private:
         logFile_ = juce::File::getSpecialLocation(juce::File::userDesktopDirectory)
                        .getChildFile("RemoteJSFX_diag.log");
         auto ts = juce::Time::getCurrentTime().formatted("%Y-%m-%d %H:%M:%S");
-        logFile_.appendText("\n=== RemoteJSFX v8.0 Diag Session " + ts + " ===\n");
+        logFile_.appendText("\n=== RemoteJSFX v8.2 Diag Session " + ts + " ===\n");
     }
 
     std::mutex mutex_;

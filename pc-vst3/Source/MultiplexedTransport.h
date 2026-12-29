@@ -103,6 +103,14 @@ public:
     uint32_t getRemoteMonitorSeq() const { return remoteMonitorSeq_.load(std::memory_order_acquire); }
     void markMeterOnlyActive(int64_t nowMs) { lastMeterOnlyMs_.store(nowMs, std::memory_order_relaxed); }
     bool isAnyMeterOnlyActive(int64_t nowMs) const { return (nowMs - lastMeterOnlyMs_.load(std::memory_order_relaxed)) < 500; }
+    // v8.1: Global single-owner Meter mutual exclusion (last-checked instance wins)
+    void claimMeterOwner(uint32_t instanceId) { activeMeterInstanceId_.store(instanceId, std::memory_order_relaxed); }
+    void releaseMeterOwner(uint32_t instanceId) {
+        uint32_t expected = instanceId;
+        activeMeterInstanceId_.compare_exchange_strong(expected, 0, std::memory_order_relaxed);
+    }
+    uint32_t getActiveMeterOwner() const { return activeMeterInstanceId_.load(std::memory_order_relaxed); }
+    bool isMeterOwner(uint32_t instanceId) const { return activeMeterInstanceId_.load(std::memory_order_relaxed) == instanceId; }
 
     enum class TrackRole { Backing = 0, Vocal = 1, Master = 2 };
 
@@ -146,6 +154,20 @@ public:
         outValid = true;
         outVocalActive = (vDb > -42.0f);
         outDeltaDb = vDb - bDb;
+    }
+
+    // v8.2: Send single-link Rack chain execution order to Android
+    void sendChainOrder(uint32_t headInstanceId, const std::vector<ChainSlotEntry>& slots)
+    {
+        if (!isConnected()) return;
+        const uint32_t count = static_cast<uint32_t>(std::min<size_t>(slots.size(), kMaxRackSlots));
+        std::vector<uint8_t> payload(sizeof(ChainOrderHeader) + count * sizeof(ChainSlotEntry), 0);
+        auto* ch = reinterpret_cast<ChainOrderHeader*>(payload.data());
+        ch->head_instance_id = headInstanceId;
+        ch->slot_count = count;
+        if (count > 0)
+            std::memcpy(payload.data() + sizeof(ChainOrderHeader), slots.data(), count * sizeof(ChainSlotEntry));
+        sendPacket(MsgType::ChainOrder, 0, headInstanceId, payload.data(), static_cast<uint32_t>(payload.size()));
     }
 
     void sendMeterFrame(const MeterFramePayload& frame)
@@ -524,11 +546,25 @@ private:
 
     void setLastError(const char* tag)
     {
+        const int64_t nowMs = juce::Time::currentTimeMillis();
+        bool shouldLog = false;
         {
             std::lock_guard<std::mutex> lock(errMutex_);
             lastErrTag_ = tag;
+            // v8.1: Throttle repeated aoa_none/aoa_wait/no_beacon logs (once on change, else every 15s)
+            if (tag && tag[0])
+            {
+                const juce::String t(tag);
+                const bool isIdleWait = (t == "aoa_none" || t == "aoa_wait" || t == "no_beacon");
+                if (t != lastLoggedErrTag_ || !isIdleWait || (nowMs - lastLoggedErrMs_) >= 15000)
+                {
+                    lastLoggedErrTag_ = t;
+                    lastLoggedErrMs_ = nowMs;
+                    shouldLog = true;
+                }
+            }
         }
-        if (tag && tag[0])
+        if (shouldLog)
             RJ_LOG("CONN_ERR", juce::String(tag));
     }
 
@@ -1524,6 +1560,9 @@ private:
     std::atomic<bool> remoteMonitorEnabled_{ false };
     std::atomic<uint32_t> remoteMonitorSeq_{ 0 };
     std::atomic<int64_t> lastMeterOnlyMs_{ 0 };
+    std::atomic<uint32_t> activeMeterInstanceId_{ 0 };
+    juce::String lastLoggedErrTag_;
+    int64_t lastLoggedErrMs_ = 0;
     struct BlendEntry { TrackRole role = TrackRole::Backing; float meanPower = 0.0f; int64_t lastMs = 0; };
     std::mutex blendMutex_;
     std::unordered_map<uint32_t, BlendEntry> blendTracks_;

@@ -157,6 +157,14 @@ int32_t RemoteJSFXEditor::onShowMenu(void* userData, const char* menuSpec, int32
                 safeSelf->gfxMouseDragging_ = false;
                 safeSelf->gfxMouseGraceTicks_ = 0;
                 safeSelf->menuOpen_ = false;
+                // v8.1: Immediately run a tick so pendingMenuResult_ (e.g. Scaling) applies without delay
+                juce::MessageManager::callAsync([safeSelf]() {
+                    if (safeSelf != nullptr)
+                    {
+                        safeSelf->gfxCanvas_.repaint();
+                        safeSelf->timerCallback();
+                    }
+                });
             }
         });
     return 0;
@@ -331,10 +339,10 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
 {
     customLaf_ = std::make_unique<RemoteJsfxLookAndFeel>();
     setLookAndFeel(customLaf_.get());
-    statusLabel_.setFont(juce::Font(juce::FontOptions(11.5f)));
+    statusLabel_.setFont(juce::Font(juce::FontOptions(10.5f)));
     statusLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffdce4ee));
     statusLabel_.setJustificationType(juce::Justification::centredLeft);
-    statusLabel_.setMinimumHorizontalScale(0.72f); // v8.0 (#7): prevent '1.5MB/s' wrapping on narrow bars
+    statusLabel_.setMinimumHorizontalScale(0.55f); // v8.1: prevent '[3/4 1...' truncation on narrow bars
     targetHostEditor_.setFont(juce::Font(juce::FontOptions(12.0f)));
     targetHostEditor_.setJustification(juce::Justification::centredLeft);
     addAndMakeVisible(loadButton_);
@@ -446,6 +454,41 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     };
     addAndMakeVisible(applyHostButton_);
 
+    addSlotButton_.setTooltip("Add a JSFX or Sandbox Reverb to this track's 1x-bandwidth Rack chain");
+    addSlotButton_.onClick = [this] {
+        juce::PopupMenu m;
+        m.addItem(1, "+ Add JSFX File...");
+        m.addItem(2, "+ Add Sandbox Reverb");
+        juce::Component::SafePointer<RemoteJSFXEditor> safeThis(this);
+        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&addSlotButton_),
+            [safeThis](int r) {
+                if (safeThis == nullptr) return;
+                if (r == 1)
+                {
+                    safeThis->fileChooser_ = std::make_unique<juce::FileChooser>("Add JSFX to Rack", juce::File(), "*");
+                    safeThis->fileChooser_->launchAsync(
+                        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                        [safeThis](const juce::FileChooser& fc) {
+                            if (safeThis == nullptr) return;
+                            auto f = fc.getResult();
+                            if (f.existsAsFile())
+                            {
+                                safeThis->processor_.addRackSlotFromFile(f);
+                                safeThis->resized();
+                                safeThis->rackChainBar_.repaint();
+                            }
+                        });
+                }
+                else if (r == 2)
+                {
+                    safeThis->processor_.addRackSlotSandbox();
+                    safeThis->resized();
+                    safeThis->rackChainBar_.repaint();
+                }
+            });
+    };
+    addAndMakeVisible(addSlotButton_);
+    addChildComponent(rackChainBar_);
     addAndMakeVisible(statusLabel_);
     warningLabel_.setColour(juce::Label::textColourId, juce::Colour(0xffff5252));
     warningLabel_.setFont(juce::Font(juce::FontOptions(12.0f)));
@@ -924,6 +967,13 @@ void RemoteJSFXEditor::timerCallback()
         updateEditorLayoutSize();
         resized();
     }
+    const uint32_t rv = processor_.getRackVersion();
+    if (rv != lastRackVersion_)
+    {
+        lastRackVersion_ = rv;
+        resized();
+        rackChainBar_.repaint();
+    }
     if (processor_.getScriptVersion() != lastScriptVersion_)
     {
         reloadGfxEffect();
@@ -994,7 +1044,8 @@ void RemoteJSFXEditor::timerCallback()
         sandboxSendPending_ = false;
         remotejsfx::MultiplexedTransport::instance().sendSandboxParams(processor_.getInstanceId(), pendingSandboxParams_);
     }
-    if (inGfxRun_ || menuOpen_)
+    // v8.1: Allow @gfx canvas to keep animating while async PopupMenu is open (re-entry guarded inside gfx_showmenu)
+    if (inGfxRun_)
         return;
 
     // Focus-aware @gfx FPS throttling (30fps when focused/visible, ~10fps when unfocused)
@@ -1150,7 +1201,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.0", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.2", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
@@ -1237,6 +1288,186 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
     }
 }
 
+// --- v8.2: Ultra-slim 28px Rack Chain Bar (left-click drag-and-drop reorder) ---
+std::vector<RemoteJSFXEditor::RackChainBar::ChipRect> RemoteJSFXEditor::RackChainBar::computeChips() const
+{
+    std::vector<ChipRect> out;
+    auto slots = owner_.processor_.getRackSlotSummaries();
+    if (slots.empty()) return out;
+    juce::Font font(juce::FontOptions(11.0f));
+    int x = 4;
+    const int h = getHeight() - 4;
+    const int y = 2;
+    for (int i = 0; i < static_cast<int>(slots.size()); ++i)
+    {
+        juce::String nm = slots[static_cast<size_t>(i)].name;
+        if (nm.length() > 14) nm = nm.substring(0, 13) + juce::String::fromUTF8(u8"…");
+        if (nm.isEmpty()) nm = "Slot " + juce::String(i + 1);
+        const int textW = juce::jlimit(34, 118, static_cast<int>(font.getStringWidthFloat(nm)) + 6);
+        const int chipW = 16 + textW + 16; // bypass dot + name + close 'x'
+        ChipRect cr;
+        cr.idx = i;
+        cr.bounds = juce::Rectangle<int>(x, y, chipW, h);
+        cr.bypassHit = juce::Rectangle<int>(x, y, 18, h);
+        cr.closeHit = juce::Rectangle<int>(x + chipW - 18, y, 18, h);
+        out.push_back(cr);
+        x += chipW + 14; // space for '->' arrow
+    }
+    return out;
+}
+
+int RemoteJSFXEditor::RackChainBar::computeDropIndex(int x, const std::vector<ChipRect>& chips) const
+{
+    if (chips.empty()) return 0;
+    for (int i = 0; i < static_cast<int>(chips.size()); ++i)
+    {
+        if (x < chips[static_cast<size_t>(i)].bounds.getCentreX())
+            return i;
+    }
+    return static_cast<int>(chips.size()) - 1;
+}
+
+void RemoteJSFXEditor::RackChainBar::paint(juce::Graphics& g)
+{
+    auto slots = owner_.processor_.getRackSlotSummaries();
+    if (slots.size() <= 1) return;
+    const int selIdx = owner_.processor_.getSelectedRackSlot();
+    auto chips = computeChips();
+
+    g.setColour(juce::Colour(0xff13171d));
+    g.fillRoundedRectangle(getLocalBounds().toFloat(), 6.0f);
+    g.setColour(juce::Colour(0xff262e3a));
+    g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.5f), 6.0f, 1.0f);
+
+    juce::Font font(juce::FontOptions(11.0f));
+    g.setFont(font);
+
+    for (size_t i = 0; i < chips.size(); ++i)
+    {
+        const auto& cr = chips[i];
+        const auto& sl = slots[i];
+        const bool isSel = (static_cast<int>(i) == selIdx);
+        const bool isDragSrc = (isDragging_ && static_cast<int>(i) == dragFromIdx_);
+
+        auto rf = cr.bounds.toFloat();
+        g.setColour(isDragSrc ? juce::Colour(0xff1e293b).withAlpha(0.5f)
+                              : (isSel ? juce::Colour(0xff1c2d3f) : juce::Colour(0xff1e242e)));
+        g.fillRoundedRectangle(rf, 5.0f);
+        g.setColour(isSel ? juce::Colour(0xff38bdf8) : juce::Colour(0xff334155));
+        g.drawRoundedRectangle(rf.reduced(0.5f), 5.0f, isSel ? 1.4f : 1.0f);
+
+        // Bypass power dot
+        const float dotX = static_cast<float>(cr.bounds.getX() + 9);
+        const float dotY = rf.getCentreY();
+        g.setColour(sl.bypassed ? juce::Colour(0xff64748b) : juce::Colour(0xff34d399));
+        g.fillEllipse(dotX - 3.2f, dotY - 3.2f, 6.4f, 6.4f);
+
+        // Short plugin name
+        juce::String nm = sl.name;
+        if (nm.length() > 14) nm = nm.substring(0, 13) + juce::String::fromUTF8(u8"…");
+        if (nm.isEmpty()) nm = "Slot " + juce::String(static_cast<int>(i) + 1);
+        g.setColour(sl.bypassed ? juce::Colour(0xff94a3b8)
+                                : (isSel ? juce::Colour(0xffe2f2ff) : juce::Colour(0xffcbd5e1)));
+        g.drawText(nm, cr.bounds.getX() + 16, cr.bounds.getY(),
+                   cr.bounds.getWidth() - 32, cr.bounds.getHeight(),
+                   juce::Justification::centredLeft, true);
+
+        // Close 'x'
+        g.setColour(juce::Colour(0xff64748b));
+        g.drawText(juce::String::fromUTF8(u8"×"), cr.closeHit, juce::Justification::centred, false);
+
+        // Thin arrow to next slot
+        if (i + 1 < chips.size())
+        {
+            const float ax0 = rf.getRight() + 3.0f;
+            const float ax1 = static_cast<float>(chips[i + 1].bounds.getX()) - 3.0f;
+            const float ay = rf.getCentreY();
+            g.setColour(juce::Colour(0xff475569));
+            g.drawLine(ax0, ay, ax1, ay, 1.1f);
+            g.drawLine(ax1 - 3.0f, ay - 2.6f, ax1, ay, 1.1f);
+            g.drawLine(ax1 - 3.0f, ay + 2.6f, ax1, ay, 1.1f);
+        }
+    }
+
+    // Insertion line indicator during left-click drag-and-drop reorder
+    if (isDragging_ && dragInsertIdx_ >= 0 && !chips.empty())
+    {
+        int insX = (dragInsertIdx_ < static_cast<int>(chips.size()))
+                       ? chips[static_cast<size_t>(dragInsertIdx_)].bounds.getX() - 4
+                       : chips.back().bounds.getRight() + 4;
+        g.setColour(juce::Colour(0xff38bdf8));
+        g.fillRect(insX, 2, 2, getHeight() - 4);
+    }
+
+    // Right compact badge: "N in 1 · 1x BW"
+    juce::String badge = juce::String(static_cast<int>(slots.size())) + " in 1 · 1x BW";
+    auto badgeRect = juce::Rectangle<int>(getWidth() - 96, 3, 90, getHeight() - 6);
+    g.setColour(juce::Colour(0xff1e293b));
+    g.fillRoundedRectangle(badgeRect.toFloat(), 4.0f);
+    g.setColour(juce::Colour(0xff38bdf8).withAlpha(0.75f));
+    g.setFont(juce::Font(juce::FontOptions(10.0f)));
+    g.drawText(badge, badgeRect, juce::Justification::centred, true);
+}
+
+void RemoteJSFXEditor::RackChainBar::mouseDown(const juce::MouseEvent& e)
+{
+    if (!e.mods.isLeftButtonDown()) return;
+    auto chips = computeChips();
+    dragFromIdx_ = -1;
+    dragInsertIdx_ = -1;
+    isDragging_ = false;
+    dragStartX_ = e.x;
+    for (const auto& cr : chips)
+    {
+        if (cr.bounds.contains(e.getPosition()))
+        {
+            if (cr.bypassHit.contains(e.getPosition()))
+            {
+                owner_.processor_.toggleRackSlotBypass(cr.idx);
+                repaint();
+                return;
+            }
+            if (cr.closeHit.contains(e.getPosition()))
+            {
+                owner_.processor_.removeRackSlot(cr.idx);
+                owner_.resized();
+                repaint();
+                return;
+            }
+            dragFromIdx_ = cr.idx;
+            return;
+        }
+    }
+}
+
+void RemoteJSFXEditor::RackChainBar::mouseDrag(const juce::MouseEvent& e)
+{
+    if (dragFromIdx_ < 0) return;
+    if (std::abs(e.x - dragStartX_) > 5)
+    {
+        isDragging_ = true;
+        auto chips = computeChips();
+        dragInsertIdx_ = computeDropIndex(e.x, chips);
+        repaint();
+    }
+}
+
+void RemoteJSFXEditor::RackChainBar::mouseUp(const juce::MouseEvent&)
+{
+    if (dragFromIdx_ >= 0)
+    {
+        if (isDragging_ && dragInsertIdx_ >= 0 && dragInsertIdx_ != dragFromIdx_)
+            owner_.processor_.moveRackSlot(dragFromIdx_, dragInsertIdx_);
+        else if (!isDragging_)
+            owner_.processor_.selectRackSlot(dragFromIdx_);
+    }
+    dragFromIdx_ = -1;
+    dragInsertIdx_ = -1;
+    isDragging_ = false;
+    owner_.repaint();
+    repaint();
+}
+
 void RemoteJSFXEditor::resized()
 {
     auto full = getLocalBounds();
@@ -1246,8 +1477,10 @@ void RemoteJSFXEditor::resized()
     toolbarRect_ = area.removeFromTop(42);
     auto top = toolbarRect_.reduced(8, 7);
 
-    loadButton_.setBounds(top.removeFromLeft(96));
-    top.removeFromLeft(8);
+    loadButton_.setBounds(top.removeFromLeft(86));
+    top.removeFromLeft(4);
+    addSlotButton_.setBounds(top.removeFromLeft(26));
+    top.removeFromLeft(6);
     if (lockButton_.isVisible())
     {
         lockButton_.setBounds(top.removeFromRight(96));
@@ -1277,7 +1510,18 @@ void RemoteJSFXEditor::resized()
         warningLabel_.setBounds(area.removeFromTop(18));
     }
 
-    area.removeFromTop(10);
+    if (processor_.getRackSlotCount() > 1)
+    {
+        area.removeFromTop(5);
+        rackChainBar_.setVisible(true);
+        rackChainBar_.setBounds(area.removeFromTop(28));
+        area.removeFromTop(5);
+    }
+    else
+    {
+        rackChainBar_.setVisible(false);
+        area.removeFromTop(10);
+    }
     contentRect_ = area;
 
     int rowCount = static_cast<int>(paramRows_.size());

@@ -150,6 +150,10 @@ struct InstanceState {
 std::mutex gInstMutex;
 std::unordered_map<uint32_t, std::shared_ptr<InstanceState>> gInstances;
 
+// v8.2: Single-link multi-slot Rack chain orders keyed by head_instance_id
+std::mutex gChainMutex;
+std::unordered_map<uint32_t, std::vector<remotejsfx::ChainSlotEntry>> gChainOrders;
+
 std::mutex gMeterMutex;
 remotejsfx::MeterFramePayload gLastMeter{};
 std::atomic<bool> gHasMeterFrame{ false };
@@ -348,7 +352,64 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                 for (uint16_t c = 0; c < ch; ++c) inst.inD[c][i] = inPtr[i * ch + c];
                 for (uint16_t c = ch; c < 4; ++c) inst.inD[c][i] = inst.inD[c % ch][i];
             }
-            if ((job.flags & remotejsfx::kFlagSandboxReverb) != 0) {
+            std::vector<remotejsfx::ChainSlotEntry> chainCopy;
+            {
+                std::lock_guard<std::mutex> clk(gChainMutex);
+                auto cit = gChainOrders.find(job.instanceId);
+                if (cit != gChainOrders.end()) chainCopy = cit->second;
+            }
+            if (!chainCopy.empty()) {
+                // v8.2: Run entire Rack chain sequentially in RAM (double64, 1x USB bandwidth)
+                inst.outD[0] = inst.inD[0];
+                inst.outD[1] = inst.inD[1];
+                for (const auto& slot : chainCopy) {
+                    if ((slot.flags & remotejsfx::kChainFlagBypassed) != 0) continue;
+                    if ((slot.flags & remotejsfx::kChainFlagSandbox) != 0) {
+                        for (int c = 0; c < 2; ++c) {
+                            inst.inF[c].resize(n);
+                            inst.outF[c].resize(n);
+                            for (uint32_t i = 0; i < n; ++i)
+                                inst.inF[c][i] = static_cast<float>(inst.outD[c][i]);
+                        }
+                        std::shared_ptr<remotejsfx::SandboxReverbEngine> eng;
+                        {
+                            std::lock_guard<std::mutex> slk(gSandboxMapMutex);
+                            eng = getOrCreateSandboxPtrLocked(slot.instance_id);
+                        }
+                        eng->setEnabled(true);
+                        eng->processStereo(inst.inF[0].data(), inst.inF[1].data(),
+                                           inst.outF[0].data(), inst.outF[1].data(), static_cast<int>(n));
+                        for (int c = 0; c < 2; ++c)
+                            for (uint32_t i = 0; i < n; ++i)
+                                inst.outD[c][i] = static_cast<double>(inst.outF[c][i]);
+                    } else if (slot.instance_id == job.instanceId) {
+                        if (inst.fx) {
+                            const double* ins[4] = { inst.outD[0].data(), inst.outD[1].data(), inst.outD[0].data(), inst.outD[1].data() };
+                            double* outs[2] = { inst.inD[0].data(), inst.inD[1].data() };
+                            ysfx_process_double(inst.fx.get(), ins, outs, 2, 2, n);
+                            inst.outD[0].swap(inst.inD[0]);
+                            inst.outD[1].swap(inst.inD[1]);
+                        }
+                    } else {
+                        std::shared_ptr<InstanceState> sub;
+                        {
+                            std::lock_guard<std::mutex> ml(gInstMutex);
+                            auto sit = gInstances.find(slot.instance_id);
+                            if (sit != gInstances.end()) sub = sit->second;
+                        }
+                        if (sub) {
+                            std::lock_guard<std::mutex> slock(sub->mutex);
+                            if (sub->fx) {
+                                const double* ins[4] = { inst.outD[0].data(), inst.outD[1].data(), inst.outD[0].data(), inst.outD[1].data() };
+                                double* outs[2] = { inst.inD[0].data(), inst.inD[1].data() };
+                                ysfx_process_double(sub->fx.get(), ins, outs, 2, 2, n);
+                                inst.outD[0].swap(inst.inD[0]);
+                                inst.outD[1].swap(inst.inD[1]);
+                            }
+                        }
+                    }
+                }
+            } else if ((job.flags & remotejsfx::kFlagSandboxReverb) != 0) {
                 for (int c = 0; c < 2; ++c) {
                     inst.inF[c].resize(n);
                     inst.outF[c].resize(n);
@@ -397,7 +458,57 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                 for (uint16_t c = ch; c < 4; ++c) inst.inF[c][i] = inst.inF[c % ch][i];
             }
             const bool isSandboxJob = (job.flags & remotejsfx::kFlagSandboxReverb) != 0;
-            if (isSandboxJob) {
+            std::vector<remotejsfx::ChainSlotEntry> chainCopyF;
+            {
+                std::lock_guard<std::mutex> clk(gChainMutex);
+                auto cit = gChainOrders.find(job.instanceId);
+                if (cit != gChainOrders.end()) chainCopyF = cit->second;
+            }
+            if (!chainCopyF.empty()) {
+                // v8.2: Run entire Rack chain sequentially in RAM (float32, 1x USB bandwidth)
+                inst.outF[0] = inst.inF[0];
+                inst.outF[1] = inst.inF[1];
+                for (const auto& slot : chainCopyF) {
+                    if ((slot.flags & remotejsfx::kChainFlagBypassed) != 0) continue;
+                    if ((slot.flags & remotejsfx::kChainFlagSandbox) != 0) {
+                        std::shared_ptr<remotejsfx::SandboxReverbEngine> eng;
+                        {
+                            std::lock_guard<std::mutex> slk(gSandboxMapMutex);
+                            eng = getOrCreateSandboxPtrLocked(slot.instance_id);
+                        }
+                        eng->setEnabled(true);
+                        eng->processStereo(inst.outF[0].data(), inst.outF[1].data(),
+                                           inst.inF[0].data(), inst.inF[1].data(), static_cast<int>(n));
+                        inst.outF[0].swap(inst.inF[0]);
+                        inst.outF[1].swap(inst.inF[1]);
+                    } else if (slot.instance_id == job.instanceId) {
+                        if (inst.fx) {
+                            const float* ins[4] = { inst.outF[0].data(), inst.outF[1].data(), inst.outF[0].data(), inst.outF[1].data() };
+                            float* outs[2] = { inst.inF[0].data(), inst.inF[1].data() };
+                            ysfx_process_float(inst.fx.get(), ins, outs, 2, 2, n);
+                            inst.outF[0].swap(inst.inF[0]);
+                            inst.outF[1].swap(inst.inF[1]);
+                        }
+                    } else {
+                        std::shared_ptr<InstanceState> sub;
+                        {
+                            std::lock_guard<std::mutex> ml(gInstMutex);
+                            auto sit = gInstances.find(slot.instance_id);
+                            if (sit != gInstances.end()) sub = sit->second;
+                        }
+                        if (sub) {
+                            std::lock_guard<std::mutex> slock(sub->mutex);
+                            if (sub->fx) {
+                                const float* ins[4] = { inst.outF[0].data(), inst.outF[1].data(), inst.outF[0].data(), inst.outF[1].data() };
+                                float* outs[2] = { inst.inF[0].data(), inst.inF[1].data() };
+                                ysfx_process_float(sub->fx.get(), ins, outs, 2, 2, n);
+                                inst.outF[0].swap(inst.inF[0]);
+                                inst.outF[1].swap(inst.inF[1]);
+                            }
+                        }
+                    }
+                }
+            } else if (isSandboxJob) {
                 std::shared_ptr<remotejsfx::SandboxReverbEngine> eng;
                 {
                     std::lock_guard<std::mutex> slk(gSandboxMapMutex);
@@ -720,10 +831,30 @@ void handleMuxConnection(int fd) {
                 (void)acc;
             }
             sendPacket(fd, remotejsfx::MsgType::OfflineReady, remotejsfx::kFlagOffline, hdr.instance_id, nullptr, 0);
+        } else if (type == remotejsfx::MsgType::ChainOrder && payload.size() >= sizeof(remotejsfx::ChainOrderHeader)) {
+            remotejsfx::ChainOrderHeader ch{};
+            std::memcpy(&ch, payload.data(), sizeof(ch));
+            const size_t maxEntries = std::min<size_t>(ch.slot_count, remotejsfx::kMaxRackSlots);
+            const size_t avail = (payload.size() - sizeof(ch)) / sizeof(remotejsfx::ChainSlotEntry);
+            const size_t nEntries = std::min(maxEntries, avail);
+            std::vector<remotejsfx::ChainSlotEntry> list(nEntries);
+            if (nEntries > 0)
+                std::memcpy(list.data(), payload.data() + sizeof(ch), nEntries * sizeof(remotejsfx::ChainSlotEntry));
+            {
+                std::lock_guard<std::mutex> clk(gChainMutex);
+                if (list.empty()) gChainOrders.erase(ch.head_instance_id);
+                else gChainOrders[ch.head_instance_id] = std::move(list);
+            }
         } else if (type == remotejsfx::MsgType::AudioReq && payload.size() >= sizeof(remotejsfx::AudioPayloadHeader)) {
             const bool isSandboxRev = (hdr.flags & remotejsfx::kFlagSandboxReverb) != 0;
+            bool hasChain = false;
+            {
+                std::lock_guard<std::mutex> clk(gChainMutex);
+                auto cit = gChainOrders.find(hdr.instance_id);
+                hasChain = (cit != gChainOrders.end() && !cit->second.empty());
+            }
             auto inst = getOrCreateInstance(hdr.instance_id);
-            if (!isSandboxRev) {
+            if (!isSandboxRev && !hasChain) {
                 std::lock_guard<std::mutex> ilock(inst->mutex);
                 if (!inst->fx) {
                     sendPacket(fd, remotejsfx::MsgType::ScriptInfo, 0, hdr.instance_id, nullptr, 0);
@@ -769,6 +900,11 @@ void handleMuxConnection(int fd) {
                     const bool isSandboxRev = (sh.flags & remotejsfx::kFlagSandboxReverb) != 0;
                     auto inst = getOrCreateInstance(sh.instance_id);
                     bool hasFx = isSandboxRev;
+                    if (!hasFx) {
+                        std::lock_guard<std::mutex> clk(gChainMutex);
+                        auto cit = gChainOrders.find(sh.instance_id);
+                        hasFx = (cit != gChainOrders.end() && !cit->second.empty());
+                    }
                     if (!hasFx) {
                         std::lock_guard<std::mutex> ilock(inst->mutex);
                         hasFx = (inst->fx != nullptr);
@@ -870,6 +1006,7 @@ void handleMuxConnection(int fd) {
             }
             while (gMonitorRing.size() > kMaxRing) gMonitorRing.pop_front();
         } else if (type == remotejsfx::MsgType::Unload) {
+            { std::lock_guard<std::mutex> clk(gChainMutex); gChainOrders.erase(hdr.instance_id); }
             std::lock_guard<std::mutex> lock(gInstMutex);
             auto it = gInstances.find(hdr.instance_id);
             if (it != gInstances.end()) {

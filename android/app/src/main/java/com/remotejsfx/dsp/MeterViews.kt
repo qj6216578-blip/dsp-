@@ -309,6 +309,14 @@ class LoudnessRadarView(context: Context) : View(context) {
     private var timelineStrideMs = 150L // Auto-compresses when song grows longer
 
     private val periodRects = Array(6) { RectF() }
+    // v8.1: Reusable per-frame geometry & cached shaders to cut Adreno 613 GC/allocation jank
+    private val radarArcRect = RectF()
+    private var cachedBgGrad: RadialGradient? = null
+    private var cachedBgKey = ""
+    private var cachedSweepGrad: SweepGradient? = null
+    private var cachedSweepKey = ""
+    private var cachedTlGrad: LinearGradient? = null
+    private var cachedTlKey = ""
     private val lastTimelineRect = RectF()
     private var inspectTimelineFrac = -1f // 0..1 when user taps/drags timeline
     private val hideTimelineProbeRunnable = Runnable {
@@ -588,14 +596,18 @@ class LoudnessRadarView(context: Context) : View(context) {
     }
 
     private fun drawRadar(canvas: Canvas, cx: Float, cy: Float, maxR: Float) {
-        // Subtle radial glow inside radar
-        val bgGrad = RadialGradient(
-            cx, cy, maxR,
-            intArrayOf(if (pal.isDark) Color.parseColor("#1B2738") else Color.parseColor("#55DCE4ED"), if (pal.isDark) Color.parseColor("#0B1018") else Color.parseColor("#3390A1B4")),
-            floatArrayOf(0f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        pillPaint.shader = bgGrad
+        // Subtle radial glow inside radar (v8.1 cached)
+        val bgKey = "${cx.toInt()}_${cy.toInt()}_${maxR.toInt()}_${pal.isDark}"
+        if (cachedBgGrad == null || cachedBgKey != bgKey) {
+            cachedBgKey = bgKey
+            cachedBgGrad = RadialGradient(
+                cx, cy, maxR,
+                intArrayOf(if (pal.isDark) Color.parseColor("#1B2738") else Color.parseColor("#55DCE4ED"), if (pal.isDark) Color.parseColor("#0B1018") else Color.parseColor("#3390A1B4")),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        pillPaint.shader = cachedBgGrad
         canvas.drawCircle(cx, cy, maxR, pillPaint)
         pillPaint.shader = null
 
@@ -617,7 +629,7 @@ class LoudnessRadarView(context: Context) : View(context) {
             val headIdx = (radarWriteIdx - 1 + radarCap) % radarCap
             val stepDeg = 360f / radarCap
             val headAngDeg = -90f + (headIdx.toFloat() / radarCap) * 360f
-            val arcRect = RectF()
+            val arcRect = radarArcRect
             radarPath.reset()
             var hasPrev = false
             var prevPx = 0f
@@ -670,12 +682,17 @@ class LoudnessRadarView(context: Context) : View(context) {
             tracePaint.color = Color.parseColor("#3CE6B8")
             traceGlowPaint.color = Color.parseColor("#333CE6B8")
 
-            // Smooth radiating sweep beam trailing behind the rotating clock needle
-            sweepBeamPaint.shader = SweepGradient(
-                cx, cy,
-                intArrayOf(Color.TRANSPARENT, Color.parseColor("#003CE6B8"), Color.parseColor("#3D3CE6B8")),
-                floatArrayOf(0f, 0.82f, 1f)
-            )
+            // Smooth radiating sweep beam trailing behind the rotating clock needle (v8.1 cached)
+            val sweepKey = "${cx.toInt()}_${cy.toInt()}"
+            if (cachedSweepGrad == null || cachedSweepKey != sweepKey) {
+                cachedSweepKey = sweepKey
+                cachedSweepGrad = SweepGradient(
+                    cx, cy,
+                    intArrayOf(Color.TRANSPARENT, Color.parseColor("#003CE6B8"), Color.parseColor("#3D3CE6B8")),
+                    floatArrayOf(0f, 0.82f, 1f)
+                )
+            }
+            sweepBeamPaint.shader = cachedSweepGrad
             canvas.save()
             canvas.rotate(headAngDeg, cx, cy)
             canvas.drawCircle(cx, cy, maxR, sweepBeamPaint)
@@ -1047,12 +1064,17 @@ class LoudnessRadarView(context: Context) : View(context) {
             canvas.drawPath(tlFillPath, momFillPaint)
 
             buildSmoothPath(tlXs, tlYs, timelineCount, tlShortPath, tlFillPath, innerB)
-            traceFillPaint.shader = LinearGradient(
-                0f, innerT, 0f, innerB,
-                intArrayOf(Color.parseColor("#443CE6B8"), Color.parseColor("#040D1117")),
-                floatArrayOf(0f, 1f),
-                Shader.TileMode.CLAMP
-            )
+            val tlKey = "${innerT.toInt()}_${innerB.toInt()}"
+            if (cachedTlGrad == null || cachedTlKey != tlKey) {
+                cachedTlKey = tlKey
+                cachedTlGrad = LinearGradient(
+                    0f, innerT, 0f, innerB,
+                    intArrayOf(Color.parseColor("#443CE6B8"), Color.parseColor("#040D1117")),
+                    floatArrayOf(0f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            traceFillPaint.shader = cachedTlGrad
             canvas.drawPath(tlFillPath, traceFillPaint)
             traceFillPaint.shader = null
             canvas.drawPath(tlShortPath, traceGlowPaint)

@@ -26,6 +26,25 @@ struct DepFileEntry {
     juce::MemoryBlock data;
 };
 
+// v8.2: Single-instance multi-slot Rack chain (1x USB bandwidth)
+struct RackSlot {
+    uint32_t subInstanceId = 0;
+    juce::String name;
+    juce::String path;
+    juce::String source;
+    bool bypassed = false;
+    bool isSandbox = false;
+    bool scriptSynced = false;
+    uint32_t scriptVersion = 0;
+};
+
+struct RackSlotSummary {
+    uint32_t subInstanceId = 0;
+    juce::String name;
+    bool bypassed = false;
+    bool isSandbox = false;
+};
+
 class RemoteJSFXProcessor : public juce::AudioProcessor,
                             private juce::AudioProcessorValueTreeState::Listener,
                             private juce::Timer
@@ -67,6 +86,20 @@ public:
     void setStateInformation(const void* data, int sizeInBytes) override;
 
     bool loadJsfxFile(const juce::File& file);
+    // v8.2: Single-instance multi-slot Rack chain API
+    int getRackSlotCount() const;
+    std::vector<RackSlotSummary> getRackSlotSummaries() const;
+    int getSelectedRackSlot() const { return selectedRackSlot_.load(std::memory_order_relaxed); }
+    void selectRackSlot(int idx);
+    bool addRackSlotFromFile(const juce::File& file);
+    bool addRackSlotSandbox();
+    void removeRackSlot(int idx);
+    void toggleRackSlotBypass(int idx);
+    void moveRackSlot(int fromIdx, int toIdx);
+    void pushChainOrderToPhone();
+    uint32_t getRackVersion() const { return rackVersion_.load(std::memory_order_relaxed); }
+    juce::String getActiveSlotSource() const;
+    juce::String getActiveSlotName() const;
     bool isConnected() const { return remotejsfx::MultiplexedTransport::instance().isConnected(); }
     bool isUsingAndroid() const { return activeRouteAndroid_.load(); }
     bool isUsingDoubleTransport() const { return useDoubleTransport_.load(); }
@@ -150,6 +183,7 @@ private:
     void scanDependencies(const juce::File& scriptFile, const juce::String& source);
     void reloadLocalFx();
     void processLocalDouble(const double* const* inChs, double* const* outChs, int numSamples, int numCh);
+    void pushMeterAndMonitorPostFx(const juce::AudioBuffer<double>& buffer, int numSamples, int numOut, bool isOffline);
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
@@ -249,4 +283,12 @@ private:
     std::array<std::atomic<float>, kMaxSliders> pendingParamValues_;
     std::array<std::atomic<bool>, kMaxSliders> pendingParamDirty_;
     std::array<std::atomic<bool>, kMaxSliders> localParamDirty_;
+
+    // v8.2: Rack chain state (extra slots beyond slot 0 use subInstanceId >= 10000)
+    mutable std::mutex rackMutex_;
+    std::vector<RackSlot> rackSlots_;
+    std::atomic<int> selectedRackSlot_{ 0 };
+    std::atomic<uint32_t> rackVersion_{ 0 };
+    std::atomic<bool> chainOrderDirty_{ false };
+    void ensurePrimaryRackSlotLocked();
 };

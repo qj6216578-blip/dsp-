@@ -48,6 +48,32 @@ private:
         std::unique_ptr<juce::ComboBox> combo;
     };
 
+    // v8.2: Ultra-slim 28px single-line Rack Chain tab strip with left-click drag reordering
+    class RackChainBar : public juce::Component
+    {
+    public:
+        explicit RackChainBar(RemoteJSFXEditor& owner) : owner_(owner) {}
+        void paint(juce::Graphics& g) override;
+        void mouseDown(const juce::MouseEvent& e) override;
+        void mouseDrag(const juce::MouseEvent& e) override;
+        void mouseUp(const juce::MouseEvent& e) override;
+
+    private:
+        struct ChipRect {
+            int idx = 0;
+            juce::Rectangle<int> bounds;
+            juce::Rectangle<int> bypassHit;
+            juce::Rectangle<int> closeHit;
+        };
+        std::vector<ChipRect> computeChips() const;
+        int computeDropIndex(int x, const std::vector<ChipRect>& chips) const;
+        RemoteJSFXEditor& owner_;
+        int dragFromIdx_ = -1;
+        int dragInsertIdx_ = -1;
+        int dragStartX_ = 0;
+        bool isDragging_ = false;
+    };
+
     void timerCallback() override;
     void rebuildParamRows();
     void reloadGfxEffect();
@@ -57,6 +83,9 @@ private:
 
     RemoteJSFXProcessor& processor_;
     juce::TextButton loadButton_{ "Load .jsfx" };
+    juce::TextButton addSlotButton_{ "+" };
+    RackChainBar rackChainBar_{ *this };
+    uint32_t lastRackVersion_{ 0 };
     juce::ToggleButton reverbButton_{ "Reverb" };
     juce::ComboBox modeCombo_;
     juce::ComboBox codecCombo_;

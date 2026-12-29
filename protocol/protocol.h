@@ -25,6 +25,9 @@ constexpr int kMeterPhaseBins = 64;
 constexpr int kSandboxMaxWalls = 16;
 constexpr int kSandboxMaxOpenings = 8;
 constexpr int kSandboxMaxObstacles = 12;
+constexpr int kMaxRackSlots = 8;
+constexpr uint8_t kChainFlagBypassed = 1u << 0;
+constexpr uint8_t kChainFlagSandbox  = 1u << 1;
 
 enum class AudioCodecMode : uint8_t {
     LosslessWavPack = 0, // Default: WavPack pure lossless 32f, auto raw fallback
@@ -51,7 +54,8 @@ enum class MsgType : uint16_t {
     SandboxParams = 0x0C, // Per-instance SandboxReverbEngine parameters (PC <-> Android)
     MonitorCtrl   = 0x0D, // Reverse phone-speaker monitor toggle (Android -> PC, 1 byte)
     OfflinePrepare = 0x0E, // PC -> Android: clear residual DSP/reverb tail, drain stale queue, warm up CPU
-    OfflineReady   = 0x8E  // Android -> PC: offline pre-roll warmup complete
+    OfflineReady   = 0x8E, // Android -> PC: offline pre-roll warmup complete
+    ChainOrder     = 0x0F  // v8.2: PC -> Android single-link multi-slot Rack chain order
 };
 
 #pragma pack(push, 1)
@@ -107,6 +111,18 @@ struct LoadDepFileHeader {
     uint16_t rel_path_len;
     uint16_t reserved;
     uint32_t data_len;
+};
+
+// v8.2: Single-instance multi-slot Rack chain (1x USB bandwidth, in-RAM sequential DSP)
+struct ChainSlotEntry {
+    uint32_t instance_id;
+    uint8_t  flags; // kChainFlagBypassed | kChainFlagSandbox
+    uint8_t  pad[3];
+};
+
+struct ChainOrderHeader {
+    uint32_t head_instance_id;
+    uint32_t slot_count;
 };
 
 // Lightweight Master Meter telemetry (~560 bytes/frame @ ~25 Hz = ~14 KB/s one-way)
