@@ -19,6 +19,8 @@ constexpr uint16_t kFlagCodecOpus       = 1u << 7; // Opus RESTRICTED_LOWDELAY (
 constexpr uint16_t kFlagMeterOnly       = 1u << 8; // Master Meter / Monitor mode
 constexpr uint16_t kFlagSandboxReverb   = 1u << 9; // AudioReq/AudioRes routed to SandboxReverbEngine[instance_id]
 constexpr uint16_t kFlagOffline         = 1u << 10; // Offline non-realtime render (never drop/pop_front on Android)
+constexpr uint16_t kFlagSidechainMono   = 1u << 11; // 3/4 sidechain is bit-exact mono (ch2 == ch3); 1 SC ch sent
+constexpr uint16_t kFlagMainMono        = 1u << 12; // 1/2 main is bit-exact mono (ch0 == ch1) inside a sidechain block
 
 constexpr int kMeterSpectrumBands = 64;
 constexpr int kMeterPhaseBins = 64;

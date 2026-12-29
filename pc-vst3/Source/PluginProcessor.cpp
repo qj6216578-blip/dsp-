@@ -1058,20 +1058,20 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         if (gSize1 > 0)
         {
             auto& gslot = gfxSlots_[static_cast<size_t>(gStart1)];
-            const size_t needed = static_cast<size_t>(numSamples * 2);
-            if (gslot.interleavedF.size() >= needed)
+            const int gfxCh = (totalIn > 2) ? 4 : 2;
+            const size_t needed = static_cast<size_t>(numSamples * gfxCh);
+            if (gslot.interleavedF.size() < needed)
+                gslot.interleavedF.resize(needed, 0.0f);
+            gslot.numSamples = numSamples;
+            gslot.numChannels = gfxCh;
+            for (int ch = 0; ch < gfxCh; ++ch)
             {
-                gslot.numSamples = numSamples;
-                gslot.numChannels = 2;
-                for (int ch = 0; ch < 2; ++ch)
-                {
-                    const double* s = buffer.getReadPointer(std::min(ch, numOut - 1));
-                    for (int i = 0; i < numSamples; ++i)
-                        gslot.interleavedF[static_cast<size_t>(i * 2 + ch)] = static_cast<float>(s[i]);
-                }
-                gfxFifo_.finishedWrite(1);
+                const bool hasCh = (ch < buffer.getNumChannels());
+                const double* s = hasCh ? buffer.getReadPointer(ch) : nullptr;
+                for (int i = 0; i < numSamples; ++i)
+                    gslot.interleavedF[static_cast<size_t>(i * gfxCh + ch)] = hasCh ? static_cast<float>(s[i]) : 0.0f;
             }
-            else gfxFifo_.finishedWrite(0);
+            gfxFifo_.finishedWrite(1);
         }
         else gfxFifo_.finishedWrite(0);
     }
@@ -1387,16 +1387,41 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         // Lossless exact mono detection (full 32-bit float, zero quality loss).
         // Lets JSFX plugins checking num_ch==1 activate mono DSP mode & halves uplink bandwidth!
         int txCh = useCh;
-        if (txCh == 2)
+        uint16_t extraTxFlags = isReverbMode ? remotejsfx::kFlagSandboxReverb : 0;
+        bool mainMono = false;
+        bool scMono = false;
+        if (useCh == 2)
         {
-            bool exactMono = true;
+            mainMono = true;
             const auto& inL = localInD_[0];
             const auto& inR = localInD_[1];
             for (int i = 0; i < numSamples; ++i)
             {
-                if (inL[static_cast<size_t>(i)] != inR[static_cast<size_t>(i)]) { exactMono = false; break; }
+                if (inL[static_cast<size_t>(i)] != inR[static_cast<size_t>(i)]) { mainMono = false; break; }
             }
-            if (exactMono) txCh = 1;
+            if (mainMono) txCh = 1;
+        }
+        else if (useCh == 4)
+        {
+            // v8.12: Independent bit-exact mono detection for Main (1/2) and Sidechain (3/4)
+            // Saves 25% uplink BW when one pair is mono, 50% when both are mono (lossless).
+            mainMono = true;
+            scMono = true;
+            const auto& inL = localInD_[0];
+            const auto& inR = localInD_[1];
+            const auto& scL = localInD_[2];
+            const auto& scR = localInD_[3];
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const size_t idx = static_cast<size_t>(i);
+                if (mainMono && inL[idx] != inR[idx]) mainMono = false;
+                if (scMono && scL[idx] != scR[idx]) scMono = false;
+                if (!mainMono && !scMono) break;
+            }
+            extraTxFlags |= remotejsfx::kFlagSidechain;
+            if (mainMono) extraTxFlags |= remotejsfx::kFlagMainMono;
+            if (scMono) extraTxFlags |= remotejsfx::kFlagSidechainMono;
+            txCh = (mainMono ? 1 : 2) + (scMono ? 1 : 2);
         }
         const size_t cnt = static_cast<size_t>(numSamples * txCh);
         if (txPackF_.size() < cnt) txPackF_.resize(cnt);
@@ -1405,6 +1430,18 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             for (int i = 0; i < numSamples; ++i)
                 txPackF_[static_cast<size_t>(i)] = static_cast<float>(localInD_[0][static_cast<size_t>(i)]);
         }
+        else if (useCh == 4 && (mainMono || scMono))
+        {
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const size_t idx = static_cast<size_t>(i);
+                size_t dst = idx * static_cast<size_t>(txCh);
+                txPackF_[dst++] = static_cast<float>(localInD_[0][idx]);
+                if (!mainMono) txPackF_[dst++] = static_cast<float>(localInD_[1][idx]);
+                txPackF_[dst++] = static_cast<float>(localInD_[2][idx]);
+                if (!scMono) txPackF_[dst++] = static_cast<float>(localInD_[3][idx]);
+            }
+        }
         else
         {
             for (int i = 0; i < numSamples; ++i)
@@ -1412,8 +1449,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
                     txPackF_[static_cast<size_t>(i * txCh + ch)] = static_cast<float>(localInD_[static_cast<size_t>(ch)][static_cast<size_t>(i)]);
         }
         mux.enqueueAudio(instanceId_, curSeq, numSamples, txCh, false, isHeavyTrack_.load() || isReverbMode,
-                         true, txPackF_.data(), cnt * sizeof(float),
-                         isReverbMode ? remotejsfx::kFlagSandboxReverb : 0);
+                         true, txPackF_.data(), cnt * sizeof(float), extraTxFlags);
     }
 
     bool remoteReady = false;

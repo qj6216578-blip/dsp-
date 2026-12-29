@@ -348,9 +348,25 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
             const double* inPtr = reinterpret_cast<const double*>(rawInPtr);
             for (int c = 0; c < 4; ++c) inst.inD[c].resize(n);
             for (int c = 0; c < 2; ++c) inst.outD[c].resize(n);
-            for (uint32_t i = 0; i < n; ++i) {
-                for (uint16_t c = 0; c < ch; ++c) inst.inD[c][i] = inPtr[i * ch + c];
-                for (uint16_t c = ch; c < 4; ++c) inst.inD[c][i] = inst.inD[c % ch][i];
+            const bool isScJobD = (job.flags & remotejsfx::kFlagSidechain) != 0;
+            const bool scMainMonoD = isScJobD && ((job.flags & remotejsfx::kFlagMainMono) != 0);
+            const bool scChMonoD = isScJobD && ((job.flags & remotejsfx::kFlagSidechainMono) != 0);
+            const uint16_t effChD = isScJobD ? 4 : ch;
+            if (isScJobD && (scMainMonoD || scChMonoD) && ch >= 2) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    const double* src = inPtr + i * ch;
+                    size_t off = 0;
+                    inst.inD[0][i] = src[off++];
+                    inst.inD[1][i] = scMainMonoD ? inst.inD[0][i] : src[off++];
+                    const double scL = (off < ch) ? src[off++] : 0.0;
+                    inst.inD[2][i] = scL;
+                    inst.inD[3][i] = scChMonoD ? scL : ((off < ch) ? src[off] : scL);
+                }
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    for (uint16_t c = 0; c < ch; ++c) inst.inD[c][i] = inPtr[i * ch + c];
+                    for (uint16_t c = ch; c < 4; ++c) inst.inD[c][i] = inst.inD[c % ch][i];
+                }
             }
             std::vector<remotejsfx::ChainSlotEntry> chainCopy;
             {
@@ -384,9 +400,10 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                                 inst.outD[c][i] = static_cast<double>(inst.outF[c][i]);
                     } else if (slot.instance_id == job.instanceId) {
                         if (inst.fx) {
-                            const double* ins[4] = { inst.outD[0].data(), inst.outD[1].data(), inst.outD[0].data(), inst.outD[1].data() };
+                            const uint32_t procInChChainD = std::max<uint16_t>(effChD, 2);
+                            const double* ins[4] = { inst.outD[0].data(), inst.outD[1].data(), inst.inD[2].data(), inst.inD[3].data() };
                             double* outs[2] = { inst.inD[0].data(), inst.inD[1].data() };
-                            ysfx_process_double(inst.fx.get(), ins, outs, 2, 2, n);
+                            ysfx_process_double(inst.fx.get(), ins, outs, procInChChainD, 2, n);
                             inst.outD[0].swap(inst.inD[0]);
                             inst.outD[1].swap(inst.inD[1]);
                         }
@@ -400,9 +417,10 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                         if (sub) {
                             std::lock_guard<std::mutex> slock(sub->mutex);
                             if (sub->fx) {
-                                const double* ins[4] = { inst.outD[0].data(), inst.outD[1].data(), inst.outD[0].data(), inst.outD[1].data() };
+                                const uint32_t procInChSubD = std::max<uint16_t>(effChD, 2);
+                                const double* ins[4] = { inst.outD[0].data(), inst.outD[1].data(), inst.inD[2].data(), inst.inD[3].data() };
                                 double* outs[2] = { inst.inD[0].data(), inst.inD[1].data() };
-                                ysfx_process_double(sub->fx.get(), ins, outs, 2, 2, n);
+                                ysfx_process_double(sub->fx.get(), ins, outs, procInChSubD, 2, n);
                                 inst.outD[0].swap(inst.inD[0]);
                                 inst.outD[1].swap(inst.inD[1]);
                             }
@@ -433,7 +451,7 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
             } else if (inst.fx) {
                 const double* ins[4] = { inst.inD[0].data(), inst.inD[1].data(), inst.inD[2].data(), inst.inD[3].data() };
                 double* outs[2] = { inst.outD[0].data(), inst.outD[1].data() };
-                const uint32_t procInChD = std::max<uint16_t>(ch, 2);
+                const uint32_t procInChD = std::max<uint16_t>(effChD, 2);
                 ysfx_process_double(inst.fx.get(), ins, outs, procInChD, 2, n);
             } else {
                 inst.outD[0] = inst.inD[0];
@@ -453,9 +471,25 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
             const float* inPtr = reinterpret_cast<const float*>(rawInPtr);
             for (int c = 0; c < 4; ++c) inst.inF[c].resize(n);
             for (int c = 0; c < 2; ++c) inst.outF[c].resize(n);
-            for (uint32_t i = 0; i < n; ++i) {
-                for (uint16_t c = 0; c < ch; ++c) inst.inF[c][i] = inPtr[i * ch + c];
-                for (uint16_t c = ch; c < 4; ++c) inst.inF[c][i] = inst.inF[c % ch][i];
+            const bool isScJobF = (job.flags & remotejsfx::kFlagSidechain) != 0;
+            const bool scMainMonoF = isScJobF && ((job.flags & remotejsfx::kFlagMainMono) != 0);
+            const bool scChMonoF = isScJobF && ((job.flags & remotejsfx::kFlagSidechainMono) != 0);
+            const uint16_t effChF = isScJobF ? 4 : ch;
+            if (isScJobF && (scMainMonoF || scChMonoF) && ch >= 2) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    const float* src = inPtr + i * ch;
+                    size_t off = 0;
+                    inst.inF[0][i] = src[off++];
+                    inst.inF[1][i] = scMainMonoF ? inst.inF[0][i] : src[off++];
+                    const float scL = (off < ch) ? src[off++] : 0.0f;
+                    inst.inF[2][i] = scL;
+                    inst.inF[3][i] = scChMonoF ? scL : ((off < ch) ? src[off] : scL);
+                }
+            } else {
+                for (uint32_t i = 0; i < n; ++i) {
+                    for (uint16_t c = 0; c < ch; ++c) inst.inF[c][i] = inPtr[i * ch + c];
+                    for (uint16_t c = ch; c < 4; ++c) inst.inF[c][i] = inst.inF[c % ch][i];
+                }
             }
             const bool isSandboxJob = (job.flags & remotejsfx::kFlagSandboxReverb) != 0;
             std::vector<remotejsfx::ChainSlotEntry> chainCopyF;
@@ -483,9 +517,10 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                         inst.outF[1].swap(inst.inF[1]);
                     } else if (slot.instance_id == job.instanceId) {
                         if (inst.fx) {
-                            const float* ins[4] = { inst.outF[0].data(), inst.outF[1].data(), inst.outF[0].data(), inst.outF[1].data() };
+                            const uint32_t procInChChainF = std::max<uint16_t>(effChF, 2);
+                            const float* ins[4] = { inst.outF[0].data(), inst.outF[1].data(), inst.inF[2].data(), inst.inF[3].data() };
                             float* outs[2] = { inst.inF[0].data(), inst.inF[1].data() };
-                            ysfx_process_float(inst.fx.get(), ins, outs, 2, 2, n);
+                            ysfx_process_float(inst.fx.get(), ins, outs, procInChChainF, 2, n);
                             inst.outF[0].swap(inst.inF[0]);
                             inst.outF[1].swap(inst.inF[1]);
                         }
@@ -499,9 +534,10 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
                         if (sub) {
                             std::lock_guard<std::mutex> slock(sub->mutex);
                             if (sub->fx) {
-                                const float* ins[4] = { inst.outF[0].data(), inst.outF[1].data(), inst.outF[0].data(), inst.outF[1].data() };
+                                const uint32_t procInChSubF = std::max<uint16_t>(effChF, 2);
+                                const float* ins[4] = { inst.outF[0].data(), inst.outF[1].data(), inst.inF[2].data(), inst.inF[3].data() };
                                 float* outs[2] = { inst.inF[0].data(), inst.inF[1].data() };
-                                ysfx_process_float(sub->fx.get(), ins, outs, 2, 2, n);
+                                ysfx_process_float(sub->fx.get(), ins, outs, procInChSubF, 2, n);
                                 inst.outF[0].swap(inst.inF[0]);
                                 inst.outF[1].swap(inst.inF[1]);
                             }
@@ -520,7 +556,7 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
             } else if (inst.fx) {
                 const float* ins[4] = { inst.inF[0].data(), inst.inF[1].data(), inst.inF[2].data(), inst.inF[3].data() };
                 float* outs[2] = { inst.outF[0].data(), inst.outF[1].data() };
-                const uint32_t procInChF = std::max<uint16_t>(ch, 2);
+                const uint32_t procInChF = std::max<uint16_t>(effChF, 2);
                 ysfx_process_float(inst.fx.get(), ins, outs, procInChF, 2, n);
             } else {
                 inst.outF[0] = inst.inF[0];

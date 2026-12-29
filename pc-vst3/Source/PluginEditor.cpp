@@ -1108,15 +1108,32 @@ void RemoteJSFXEditor::timerCallback()
                 gfxInR_.resize(static_cast<size_t>(nSamples));
                 gfxOutL_.resize(static_cast<size_t>(nSamples));
                 gfxOutR_.resize(static_cast<size_t>(nSamples));
+                const int procCh = (nCh > 2) ? 4 : 2;
+                std::vector<float> gfxScL, gfxScR;
+                if (procCh == 4)
+                {
+                    gfxScL.resize(static_cast<size_t>(nSamples), 0.0f);
+                    gfxScR.resize(static_cast<size_t>(nSamples), 0.0f);
+                }
                 for (int i = 0; i < nSamples; ++i)
                 {
                     gfxInL_[static_cast<size_t>(i)] = gfxInterleaved_[static_cast<size_t>(i * nCh)];
                     gfxInR_[static_cast<size_t>(i)] = (nCh > 1) ? gfxInterleaved_[static_cast<size_t>(i * nCh + 1)]
                                                                  : gfxInL_[static_cast<size_t>(i)];
+                    if (procCh == 4)
+                    {
+                        gfxScL[static_cast<size_t>(i)] = (nCh > 2) ? gfxInterleaved_[static_cast<size_t>(i * nCh + 2)] : 0.0f;
+                        gfxScR[static_cast<size_t>(i)] = (nCh > 3) ? gfxInterleaved_[static_cast<size_t>(i * nCh + 3)] : 0.0f;
+                    }
                 }
-                const float* ins[2] = { gfxInL_.data(), gfxInR_.data() };
+                const float* ins[4] = {
+                    gfxInL_.data(),
+                    gfxInR_.data(),
+                    procCh == 4 ? gfxScL.data() : gfxInL_.data(),
+                    procCh == 4 ? gfxScR.data() : gfxInR_.data()
+                };
                 float* outs[2] = { gfxOutL_.data(), gfxOutR_.data() };
-                ysfx_process_float(gfxFx_.get(), ins, outs, 2, 2, static_cast<uint32_t>(nSamples));
+                ysfx_process_float(gfxFx_.get(), ins, outs, static_cast<uint32_t>(procCh), 2, static_cast<uint32_t>(nSamples));
             }
             ++blocksFed;
             if (juce::Time::getMillisecondCounterHiRes() - tickStartMs > 12.0)
@@ -1230,7 +1247,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.10", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.12", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
