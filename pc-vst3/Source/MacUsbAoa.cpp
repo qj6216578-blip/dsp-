@@ -7,6 +7,7 @@
 #include <IOKit/usb/IOUSBLib.h>
 #include <AvailabilityMacros.h>
 #include <algorithm>
+#include <unistd.h>
 #include <cstring>
 
 namespace remotejsfx {
@@ -326,6 +327,19 @@ bool MacUsbAoa::writeAll(const void* src, int bytes, uint32_t timeoutMs)
                                            const_cast<uint8_t*>(ptr + sent),
                                            static_cast<UInt32>(chunk),
                                            timeoutMs, timeoutMs);
+        // v8.16: Single in-place retry on transient USB timeout/not-ready/stall without altering byte framing
+        if (kr == kIOUSBTransactionTimeout || kr == kIOReturnNotReady || kr == kIOUSBPipeStalled)
+        {
+            (*intf)->ClearPipeStall(intf, outPipe_);
+            usleep(10000);
+            if (open_.load(std::memory_order_acquire))
+            {
+                kr = (*intf)->WritePipeTO(intf, outPipe_,
+                                          const_cast<uint8_t*>(ptr + sent),
+                                          static_cast<UInt32>(chunk),
+                                          timeoutMs, timeoutMs);
+            }
+        }
         if (kr != kIOReturnSuccess)
         {
             lastKr_.store(static_cast<int>(kr), std::memory_order_relaxed);

@@ -1261,7 +1261,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     // Sends OFFLINE_PREPARE before block 0 to clear residual tail & warm up CPU.
     // Sandbox Reverb uses 32-bit float (matches internal engine, half AOA packet size).
     // Regular JSFX uses uncompressed 64-bit double.
-    if (isOffline && connReady)
+    if (isOffline && (connReady || offlineWasActive_))
     {
         if (!offlineWasActive_)
         {
@@ -1298,19 +1298,53 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         std::vector<uint8_t> syncOut;
         bool gotOffline = false;
         const int64_t startWaitMs = juce::Time::currentTimeMillis();
+        uint32_t lastEpoch = mux.getConnectionEpoch();
+        bool waitingReconn = false;
         int retryCount = 0;
-        while (!gotOffline && mux.isConnected() && (juce::Time::currentTimeMillis() - startWaitMs) < 30000)
+        // v8.16: Wait through transient AOA/USB drops (up to 30s) so offline export resumes cleanly without writing silence!
+        while (!gotOffline && (juce::Time::currentTimeMillis() - startWaitMs) < 30000)
         {
+            const bool readyNow = mux.isConnected() && (scriptConfirmedOnPhone_.load() || isReverbMode);
+            if (!readyNow)
+            {
+                if (!waitingReconn)
+                {
+                    waitingReconn = true;
+                    RJ_LOG("OFFLINE_WAIT_RECONN", "inst=" + juce::String(instanceId_) + " seq=" + juce::String(curSeq)
+                        + " conn=" + juce::String(mux.isConnected() ? 1 : 0)
+                        + " scriptOk=" + juce::String(scriptConfirmedOnPhone_.load() ? 1 : 0));
+                }
+                juce::Thread::sleep(50);
+                continue;
+            }
+            if (waitingReconn)
+            {
+                waitingReconn = false;
+                const uint32_t curEpoch = mux.getConnectionEpoch();
+                if (curEpoch != lastEpoch)
+                {
+                    lastEpoch = curEpoch;
+                    // Brief settle so RACK_SYNC SetParam replay completes before processing this block
+                    juce::Thread::sleep(120);
+                }
+                RJ_LOG("OFFLINE_RECONN_OK", "inst=" + juce::String(instanceId_) + " seq=" + juce::String(curSeq)
+                    + " epoch=" + juce::String(lastEpoch));
+            }
+
             gotOffline = mux.processOfflineSync(instanceId_, curSeq, numSamples, useCh,
                                                 isHeavyTrack_.load() || isReverbMode,
-                                                txPtr, txBytes, syncOut, 2500,
+                                                txPtr, txBytes, syncOut, 3000,
                                                 isReverbMode ? remotejsfx::kFlagSandboxReverb : 0,
                                                 sendDouble);
-            if (!gotOffline && mux.isConnected())
+            if (!gotOffline)
             {
                 ++retryCount;
+                const bool stillConn = mux.isConnected();
                 RJ_LOG("OFFLINE_RETRY", "inst=" + juce::String(instanceId_) + " seq=" + juce::String(curSeq)
-                    + " retry=" + juce::String(retryCount));
+                    + " retry=" + juce::String(retryCount)
+                    + " conn=" + juce::String(stillConn ? 1 : 0));
+                if (stillConn)
+                    juce::Thread::sleep(std::min(50 + retryCount * 25, 250));
             }
         }
 
