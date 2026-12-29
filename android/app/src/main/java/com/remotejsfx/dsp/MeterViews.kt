@@ -325,6 +325,9 @@ class LoudnessRadarView(context: Context) : View(context) {
     private var cachedTlGrad: LinearGradient? = null
     private var cachedTlKey = ""
     private val lastTimelineRect = RectF()
+    private val lastRadarCardRect = RectF()
+    private val lastTimelineCardRect = RectF()
+    private var timelinePrimary = false
     private var inspectTimelineFrac = -1f // 0..1 when user taps/drags timeline
     private val hideTimelineProbeRunnable = Runnable {
         if (inspectTimelineFrac >= 0f) {
@@ -521,6 +524,20 @@ class LoudnessRadarView(context: Context) : View(context) {
                         return true
                     }
                 }
+                if (width > height) {
+                    if (!timelinePrimary && lastTimelineCardRect.contains(event.x, event.y)) {
+                        timelinePrimary = true
+                        inspectTimelineFrac = -1f
+                        invalidate()
+                        return true
+                    }
+                    if (timelinePrimary && lastRadarCardRect.contains(event.x, event.y)) {
+                        timelinePrimary = false
+                        inspectTimelineFrac = -1f
+                        invalidate()
+                        return true
+                    }
+                }
                 if (lastTimelineRect.contains(event.x, event.y) && timelineCount > 1) {
                     removeCallbacks(hideTimelineProbeRunnable)
                     inspectTimelineFrac = ((event.x - lastTimelineRect.left) / max(1f, lastTimelineRect.width())).coerceIn(0f, 1f)
@@ -572,25 +589,47 @@ class LoudnessRadarView(context: Context) : View(context) {
         val isLandscape = w > h
         if (isLandscape) {
             val pad = max(12f, h * 0.03f)
-            val leftW = w * 0.38f
-            val pillsH = max(34f, h * 0.11f)
-            val radarCx = leftW * 0.5f
-            val radarCy = (h - pillsH - pad) * 0.5f + pad * 0.3f
-            val radarR = min(leftW * 0.43f, (h - pillsH - pad * 2f) * 0.46f)
-            scratchRect.set(pad, pad, leftW, h - pad)
-            drawFrostedCard(canvas, scratchRect, 16f, pal, cardBgPaint, cardStrokePaint)
-            drawRadar(canvas, radarCx + pad * 0.35f, radarCy, radarR * 0.94f)
-            drawPeriodPills(canvas, pad + 10f, h - pillsH - pad * 0.75f, leftW - pad - 20f, pillsH * 0.72f)
+            if (!timelinePrimary) {
+                val leftW = w * 0.38f
+                val pillsH = max(34f, h * 0.11f)
+                val radarCx = leftW * 0.5f
+                val radarCy = (h - pillsH - pad) * 0.5f + pad * 0.3f
+                val radarR = min(leftW * 0.43f, (h - pillsH - pad * 2f) * 0.46f)
+                lastRadarCardRect.set(pad, pad, leftW, h - pad)
+                drawFrostedCard(canvas, lastRadarCardRect, 16f, pal, cardBgPaint, cardStrokePaint)
+                drawRadar(canvas, radarCx + pad * 0.35f, radarCy, radarR * 0.94f)
+                drawPeriodPills(canvas, pad + 10f, h - pillsH - pad * 0.75f, leftW - pad - 20f, pillsH * 0.72f)
 
-            // Right side: compact 5-card strip + large Global Loudness Timeline
-            val rightLeft = leftW + pad * 0.6f
-            val rightW = w - rightLeft - pad
-            val cardH = max(62f, min(86f, h * 0.20f))
-            drawCompactMetricRow(canvas, rightLeft, pad, rightW, cardH)
+                val rightLeft = leftW + pad * 0.6f
+                val rightW = w - rightLeft - pad
+                val cardH = max(62f, min(86f, h * 0.20f))
+                drawCompactMetricRow(canvas, rightLeft, pad, rightW, cardH)
 
-            val tlTop = pad + cardH + pad * 0.8f
-            val tlH = h - tlTop - pad
-            drawGlobalTimeline(canvas, rightLeft, tlTop, rightW, tlH)
+                val tlTop = pad + cardH + pad * 0.8f
+                val tlH = h - tlTop - pad
+                lastTimelineCardRect.set(rightLeft, tlTop, rightLeft + rightW, tlTop + tlH)
+                drawGlobalTimeline(canvas, rightLeft, tlTop, rightW, tlH)
+            } else {
+                // Swapped: Global Loudness Timeline on the large left pane, Radar + cards on the right
+                val leftW = w * 0.62f
+                val cardH = max(62f, min(86f, h * 0.20f))
+                val rightLeft = leftW + pad * 0.6f
+                val rightW = w - rightLeft - pad
+
+                drawCompactMetricRow(canvas, rightLeft, pad, rightW, cardH)
+
+                lastTimelineCardRect.set(pad, pad, leftW, h - pad)
+                drawGlobalTimeline(canvas, pad, pad, leftW - pad, h - pad * 2f)
+
+                val radarTop = pad + cardH + pad * 0.8f
+                val radarH = h - radarTop - pad
+                val pillsH = max(30f, min(38f, radarH * 0.14f))
+                lastRadarCardRect.set(rightLeft, radarTop, w - pad, h - pad)
+                drawFrostedCard(canvas, lastRadarCardRect, 16f, pal, cardBgPaint, cardStrokePaint)
+                val radarR = min(rightW * 0.41f, (radarH - pillsH - pad) * 0.46f)
+                drawRadar(canvas, lastRadarCardRect.centerX(), radarTop + (radarH - pillsH) * 0.5f, radarR)
+                drawPeriodPills(canvas, rightLeft + 10f, h - pillsH - pad * 0.7f, rightW - 20f, pillsH * 0.78f)
+            }
         } else {
             val pad = 16f
             val pillsH = 44f
@@ -1216,6 +1255,12 @@ class PazAnalyzerView(context: Context) : View(context) {
     private var dmgTrailCount = 0
     private var dmgLastCorr = 1f
     private var dmgLastValid = false
+    private val dmgSmoothBins = FloatArray(64)
+    private var dmgSmoothCorr = 1f
+    private var mainPanel = 0 // 0=Spectrum/Waterfall, 1=DMG Phase Spectrum, 2=Phase Fan
+    private val lastSpecRect = RectF()
+    private val lastCorrRect = RectF()
+    private val lastFanRect = RectF()
     private val dmgColors = IntArray(63) { i ->
         val t = i / 62f
         when {
@@ -1266,7 +1311,7 @@ class PazAnalyzerView(context: Context) : View(context) {
     private val innerRect = RectF()
 
     private val bgPaint = Paint().apply { color = Color.parseColor("#0D1117") }
-    private val panelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#111722") }
+    private val panelBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#131922") }
     private val panelBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.4f
@@ -1338,8 +1383,10 @@ class PazAnalyzerView(context: Context) : View(context) {
         for (c in specHist) c.fill(-90f)
         specHistWrite = 0
         specHistFilled = 0
-        specPixels?.fill(Color.parseColor("#070B12"))
-        specBitmap?.eraseColor(Color.parseColor("#070B12"))
+        dmgSmoothBins.fill(0f)
+        dmgSmoothCorr = 1f
+        specPixels?.fill(Color.parseColor("#131922"))
+        specBitmap?.eraseColor(Color.parseColor("#131922"))
         invalidate()
     }
 
@@ -1455,7 +1502,7 @@ class PazAnalyzerView(context: Context) : View(context) {
             if (bmp == null || px == null) {
                 bmp = Bitmap.createBitmap(specHistCols, specBmpH, Bitmap.Config.ARGB_8888)
                 px = IntArray(specHistCols * specBmpH)
-                val bg = Color.parseColor("#070B12")
+                val bg = Color.parseColor("#131922")
                 px.fill(bg)
                 bmp.setPixels(px, 0, specHistCols, 0, 0, specHistCols, specBmpH)
                 specBitmap = bmp
@@ -1477,7 +1524,7 @@ class PazAnalyzerView(context: Context) : View(context) {
                 val p3 = localAvg[i3]
                 // Catmull-Rom cubic interpolation for crisp harmonic separation without banding
                 val db = 0.5f * ((2f * p1) + (-p0 + p2) * t + (2f * p0 - 5f * p1 + 4f * p2 - p3) * t2 + (-p0 + 3f * p1 - 3f * p2 + p3) * t3)
-                specColBuf[row] = if (db < -72f) Color.parseColor("#05080F") else spectrogramColor(db)
+                specColBuf[row] = if (db < -72f) Color.parseColor("#131922") else spectrogramColor(db)
             }
             // Shift bitmap pixels left by 1 column (fast arraycopy) and write newest column at right edge
             for (row in 0 until specBmpH) {
@@ -1487,20 +1534,25 @@ class PazAnalyzerView(context: Context) : View(context) {
             }
             bmp.setPixels(px, 0, specHistCols, 0, 0, specHistCols, specBmpH)
         }
-        if (now - lastCorrMs >= 65L) {
+        if (now - lastCorrMs >= 16L) {
             lastCorrMs = now
-            val c = m.phaseCorr.coerceIn(-1f, 1f)
-            dmgLastCorr = c
+            val cRaw = m.phaseCorr.coerceIn(-1f, 1f)
+            dmgSmoothCorr += (cRaw - dmgSmoothCorr) * 0.28f
+            dmgLastCorr = dmgSmoothCorr
             if (corrCount < corrCap) {
-                corrHist[corrCount++] = c
+                corrHist[corrCount++] = dmgSmoothCorr
             } else {
                 System.arraycopy(corrHist, 1, corrHist, 0, corrCap - 1)
-                corrHist[corrCap - 1] = c
+                corrHist[corrCap - 1] = dmgSmoothCorr
             }
             if (m.phaseLrValid) {
                 dmgLastValid = true
                 val dst = dmgTrail[dmgTrailHead]
-                for (i in 0 until 64) dst[i] = m.phaseLrDb.getOrElse(i) { 0f }.coerceIn(-72f, 72f)
+                for (i in 0 until 64) {
+                    val target = m.phaseLrDb.getOrElse(i) { 0f }.coerceIn(-72f, 72f)
+                    dmgSmoothBins[i] += (target - dmgSmoothBins[i]) * 0.32f
+                    dst[i] = dmgSmoothBins[i]
+                }
                 dmgTrailHead = (dmgTrailHead + 1) % dmgTrailCap
                 if (dmgTrailCount < dmgTrailCap) dmgTrailCount++
             }
@@ -1519,6 +1571,26 @@ class PazAnalyzerView(context: Context) : View(context) {
                     return true
                 }
                 lastTapMs = now
+                if (width > height) {
+                    if (mainPanel != 0 && lastSpecRect.contains(event.x, event.y)) {
+                        mainPanel = 0
+                        inspectSpecFrac = -1f
+                        invalidate()
+                        return true
+                    }
+                    if (mainPanel != 1 && lastCorrRect.contains(event.x, event.y)) {
+                        mainPanel = 1
+                        inspectSpecFrac = -1f
+                        invalidate()
+                        return true
+                    }
+                    if (mainPanel != 2 && lastFanRect.contains(event.x, event.y)) {
+                        mainPanel = 2
+                        inspectSpecFrac = -1f
+                        invalidate()
+                        return true
+                    }
+                }
                 if (innerRect.contains(event.x, event.y)) {
                     removeCallbacks(hideProbeRunnable)
                     inspectSpecFrac = ((event.x - innerRect.left) / max(1f, innerRect.width())).coerceIn(0f, 1f)
@@ -1576,16 +1648,33 @@ class PazAnalyzerView(context: Context) : View(context) {
             val midW = (w - meterW - pad * 4f) * 0.31f
             val specW = w - meterW - midW - pad * 4f
 
-            val specRect = RectF(pad, pad, pad + specW, h - pad)
-            val midLeft = specRect.right + pad
+            val bigRect = RectF(pad, pad, pad + specW, h - pad)
+            val midLeft = bigRect.right + pad
             val halfH = (h - pad * 3f) * 0.5f
-            val corrRect = RectF(midLeft, pad, midLeft + midW, pad + halfH)
-            val fanRect = RectF(midLeft, corrRect.bottom + pad, midLeft + midW, h - pad)
-            val meterRect = RectF(corrRect.right + pad, pad, w - pad, h - pad)
+            val topRightRect = RectF(midLeft, pad, midLeft + midW, pad + halfH)
+            val botRightRect = RectF(midLeft, topRightRect.bottom + pad, midLeft + midW, h - pad)
+            val meterRect = RectF(topRightRect.right + pad, pad, w - pad, h - pad)
 
-            drawSpectrum(canvas, specRect)
-            drawCorrelationTimeline(canvas, corrRect)
-            drawPhaseFan(canvas, fanRect)
+            when (mainPanel) {
+                1 -> {
+                    lastCorrRect.set(bigRect)
+                    lastSpecRect.set(topRightRect)
+                    lastFanRect.set(botRightRect)
+                }
+                2 -> {
+                    lastFanRect.set(bigRect)
+                    lastSpecRect.set(topRightRect)
+                    lastCorrRect.set(botRightRect)
+                }
+                else -> {
+                    lastSpecRect.set(bigRect)
+                    lastCorrRect.set(topRightRect)
+                    lastFanRect.set(botRightRect)
+                }
+            }
+            drawSpectrum(canvas, lastSpecRect)
+            drawCorrelationTimeline(canvas, lastCorrRect)
+            drawPhaseFan(canvas, lastFanRect)
             drawLevelMeters(canvas, meterRect)
         } else {
             // Portrait stack
@@ -1609,7 +1698,7 @@ class PazAnalyzerView(context: Context) : View(context) {
         return when {
             t < 0.12f -> {
                 val k = t / 0.12f
-                Color.rgb((5 + k * 8).toInt(), (8 + k * 42).toInt(), (15 + k * 34).toInt())
+                Color.rgb((19 + k * 8).toInt(), (25 + k * 30).toInt(), (34 + k * 24).toInt())
             }
             t < 0.36f -> {
                 val k = (t - 0.12f) / 0.24f
@@ -1643,7 +1732,7 @@ class PazAnalyzerView(context: Context) : View(context) {
         val iw = max(1f, r - l)
         val ih = max(1f, b - t)
 
-        barPaint.color = Color.parseColor("#070B12")
+        barPaint.color = Color.parseColor("#131922")
         canvas.drawRect(innerRect, barPaint)
 
         specBitmap?.let { bmp ->
@@ -1793,11 +1882,8 @@ class PazAnalyzerView(context: Context) : View(context) {
     }
 
     private fun drawCorrelationTimeline(canvas: Canvas, rect: RectF) {
-        // v8.6: DMG-style PHASE SPECTRUM (LR) with pitch-black backdrop, rainbow log-frequency trace & persistence trails
-        panelBgPaint.color = Color.parseColor("#000000")
-        canvas.drawRoundRect(rect, 14f, 14f, panelBgPaint)
-        panelBorderPaint.color = Color.parseColor("#2A3446")
-        canvas.drawRoundRect(rect, 14f, 14f, panelBorderPaint)
+        // Unified card background matching PAZ fan, spectrum & loudness panels
+        drawFrostedCard(canvas, rect, 16f, pal, panelBgPaint, panelBorderPaint)
 
         val l = rect.left + 38f
         val r = rect.right - 10f
