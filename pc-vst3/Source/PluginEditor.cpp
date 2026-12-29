@@ -1303,7 +1303,7 @@ std::vector<RemoteJSFXEditor::RackChainBar::ChipRect> RemoteJSFXEditor::RackChai
         juce::String nm = slots[static_cast<size_t>(i)].name;
         if (nm.length() > 14) nm = nm.substring(0, 13) + juce::String::fromUTF8(u8"…");
         if (nm.isEmpty()) nm = "Slot " + juce::String(i + 1);
-        const int textW = juce::jlimit(34, 118, static_cast<int>(font.getStringWidthFloat(nm)) + 6);
+        const int textW = juce::jlimit(34, 118, static_cast<int>(juce::GlyphArrangement::getStringWidth(font, nm)) + 6);
         const int chipW = 16 + textW + 16; // bypass dot + name + close 'x'
         ChipRect cr;
         cr.idx = i;
