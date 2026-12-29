@@ -33,6 +33,8 @@ struct RackSlot {
     juce::String path;
     juce::String source;
     std::vector<DepFileEntry> deps;
+    std::array<float, 128> sliderValues{};
+    bool sliderValuesInit = false;
     bool bypassed = false;
     bool isSandbox = false;
     bool scriptSynced = false;
@@ -53,6 +55,7 @@ class RemoteJSFXProcessor : public juce::AudioProcessor,
 public:
     static constexpr int kMaxSliders = 128;
     static juce::String sanitizeJsfxForYsfx(const juce::String& src);
+    static std::array<SliderMeta, kMaxSliders> parseSliderMetasFromSource(const juce::String& source);
     static std::vector<DepFileEntry> collectDependenciesForFile(const juce::File& scriptFile, const juce::String& source);
     static constexpr int kRingCapacity = 32;
     static constexpr int kGfxFifoCapacity = 8;
@@ -106,6 +109,8 @@ public:
     juce::String getActiveSlotName() const;
     uint32_t getActiveSlotSubId() const;
     bool isActiveSlotSandbox() const;
+    std::array<SliderMeta, kMaxSliders> getActiveSlotSliderMetas() const;
+    float getActiveSlotSliderRawValue(int sliderIndex) const;
     void setActiveSlotSliderFromUi(int sliderIndex, float rawValue);
     bool isConnected() const { return remotejsfx::MultiplexedTransport::instance().isConnected(); }
     bool isUsingAndroid() const { return activeRouteAndroid_.load(); }

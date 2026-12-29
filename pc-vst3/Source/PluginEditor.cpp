@@ -744,9 +744,10 @@ void RemoteJSFXEditor::reloadGfxEffect()
 
     if (gfxOk)
     {
+        // v8.14: Initialize @init with the ACTIVE Rack slot's own sliders, never the primary slot's!
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
             ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
-                                  static_cast<ysfx_real>(processor_.getSliderRawValue(i)));
+                                  static_cast<ysfx_real>(processor_.getActiveSlotSliderRawValue(i)));
         ysfx_init(gfxFx_.get());
         hasGfx_ = ysfx_has_section(gfxFx_.get(), ysfx_section_gfx);
     }
@@ -755,7 +756,7 @@ void RemoteJSFXEditor::reloadGfxEffect()
     {
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
             ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
-                                  static_cast<ysfx_real>(processor_.getSliderRawValue(i)));
+                                  static_cast<ysfx_real>(processor_.getActiveSlotSliderRawValue(i)));
 
         uint32_t dim[2] = { 0, 0 };
         ysfx_get_gfx_dim(gfxFx_.get(), dim);
@@ -788,7 +789,8 @@ void RemoteJSFXEditor::rebuildParamRows()
     paramRows_.clear();
     paramContainer_.removeAllChildren();
 
-    auto metas = processor_.getSliderMetas();
+    const bool isPrimarySlot = (processor_.getActiveSlotSubId() == processor_.getInstanceId());
+    auto metas = processor_.getActiveSlotSliderMetas();
     bool anyActive = false;
     for (const auto& m : metas)
     {
@@ -824,21 +826,31 @@ void RemoteJSFXEditor::rebuildParamRows()
             for (int k = 0; k < row->meta.enumLabels.size(); ++k)
                 row->combo->addItem(row->meta.enumLabels[k], k + 1);
 
-            float raw = processor_.getSliderRawValue(i);
+            float raw = processor_.getActiveSlotSliderRawValue(i);
             int sel = juce::jlimit(0, row->meta.enumLabels.size() - 1, juce::roundToInt(raw - row->meta.minVal));
             row->combo->setSelectedId(sel + 1, juce::dontSendNotification);
 
             int idx = i;
             SliderMeta metaCopy = row->meta;
             juce::ComboBox* cbPtr = row->combo.get();
-            row->combo->onChange = [this, idx, metaCopy, cbPtr] {
+            row->combo->onChange = [this, idx, metaCopy, cbPtr, isPrimarySlot] {
                 int sIdx = cbPtr->getSelectedId() - 1;
                 if (sIdx < 0)
                     return;
-                float denom = juce::jmax(1.0f, metaCopy.maxVal - metaCopy.minVal);
-                float norm = juce::jlimit(0.0f, 1.0f, static_cast<float>(sIdx) / denom);
-                if (auto* p = processor_.apvts.getParameter("slider_" + juce::String(idx)))
-                    p->setValueNotifyingHost(norm);
+                if (isPrimarySlot)
+                {
+                    float denom = juce::jmax(1.0f, metaCopy.maxVal - metaCopy.minVal);
+                    float norm = juce::jlimit(0.0f, 1.0f, static_cast<float>(sIdx) / denom);
+                    if (auto* p = processor_.apvts.getParameter("slider_" + juce::String(idx)))
+                        p->setValueNotifyingHost(norm);
+                }
+                else
+                {
+                    float rawVal = metaCopy.minVal + static_cast<float>(sIdx);
+                    processor_.setActiveSlotSliderFromUi(idx, rawVal);
+                    if (gfxFx_)
+                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(idx), static_cast<ysfx_real>(rawVal));
+                }
             };
             paramContainer_.addAndMakeVisible(row->combo.get());
         }
@@ -848,27 +860,60 @@ void RemoteJSFXEditor::rebuildParamRows()
                                                          juce::Slider::TextBoxRight);
             row->slider->setTextBoxStyle(juce::Slider::TextBoxRight, false, 82, 22);
             paramContainer_.addAndMakeVisible(row->slider.get());
-            row->attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
-                processor_.apvts, "slider_" + juce::String(i), *row->slider);
 
-            // Must be assigned AFTER SliderAttachment because JUCE overwrites these callbacks
-            SliderMeta metaCopy = row->meta;
-            row->slider->textFromValueFunction = [metaCopy](double norm) {
-                double raw = metaCopy.minVal + norm * (metaCopy.maxVal - metaCopy.minVal);
-                int dec = 2;
-                if (metaCopy.step >= 1.0f)
-                    dec = 0;
-                else if (metaCopy.step >= 0.1f)
-                    dec = 1;
-                return juce::String(raw, dec);
-            };
-            row->slider->valueFromTextFunction = [metaCopy](const juce::String& txt) {
-                double raw = txt.getDoubleValue();
-                if (metaCopy.maxVal > metaCopy.minVal)
-                    return juce::jlimit(0.0, 1.0, (raw - metaCopy.minVal) / (metaCopy.maxVal - metaCopy.minVal));
-                return 0.0;
-            };
-            row->slider->updateText();
+            if (isPrimarySlot)
+            {
+                row->attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
+                    processor_.apvts, "slider_" + juce::String(i), *row->slider);
+
+                // Must be assigned AFTER SliderAttachment because JUCE overwrites these callbacks
+                SliderMeta metaCopy = row->meta;
+                row->slider->textFromValueFunction = [metaCopy](double norm) {
+                    double raw = metaCopy.minVal + norm * (metaCopy.maxVal - metaCopy.minVal);
+                    int dec = 2;
+                    if (metaCopy.step >= 1.0f)
+                        dec = 0;
+                    else if (metaCopy.step >= 0.1f)
+                        dec = 1;
+                    return juce::String(raw, dec);
+                };
+                row->slider->valueFromTextFunction = [metaCopy](const juce::String& txt) {
+                    double raw = txt.getDoubleValue();
+                    if (metaCopy.maxVal > metaCopy.minVal)
+                        return juce::jlimit(0.0, 1.0, (raw - metaCopy.minVal) / (metaCopy.maxVal - metaCopy.minVal));
+                    return 0.0;
+                };
+                row->slider->updateText();
+            }
+            else
+            {
+                // v8.13: Non-primary Rack slots use their own raw slider range and send directly to subInstanceId
+                const double mn = static_cast<double>(row->meta.minVal);
+                const double mx = (row->meta.maxVal > row->meta.minVal)
+                    ? static_cast<double>(row->meta.maxVal) : (mn + 1.0);
+                const double st = (row->meta.step > 0.0f) ? static_cast<double>(row->meta.step) : 0.0;
+                row->slider->setRange(mn, mx, st);
+                const double initVal = juce::jlimit(mn, mx, static_cast<double>(processor_.getActiveSlotSliderRawValue(i)));
+                row->slider->setValue(initVal, juce::dontSendNotification);
+                int idx = i;
+                SliderMeta metaCopy = row->meta;
+                juce::Slider* slPtr = row->slider.get();
+                row->slider->textFromValueFunction = [metaCopy](double raw) {
+                    int dec = 2;
+                    if (metaCopy.step >= 1.0f)
+                        dec = 0;
+                    else if (metaCopy.step >= 0.1f)
+                        dec = 1;
+                    return juce::String(raw, dec);
+                };
+                row->slider->onValueChange = [this, idx, slPtr] {
+                    const float rawVal = static_cast<float>(slPtr->getValue());
+                    processor_.setActiveSlotSliderFromUi(idx, rawVal);
+                    if (gfxFx_)
+                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(idx), static_cast<ysfx_real>(rawVal));
+                };
+                row->slider->updateText();
+            }
         }
 
         paramRows_.push_back(std::move(row));
@@ -1247,7 +1292,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.12", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.15", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off

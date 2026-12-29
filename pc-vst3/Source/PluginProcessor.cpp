@@ -74,7 +74,13 @@ RemoteJSFXProcessor::RemoteJSFXProcessor()
                 scriptRetryCount_.store(0);
                 nextScriptRetryMs_.store(0);
             }
-            RJ_LOG("SCRIPT_ACK", "inst=" + juce::String(instanceId_) + " ok=" + juce::String(ok ? 1 : 0));
+            int depCount = 0;
+            {
+                std::lock_guard<std::mutex> lock(metaMutex_);
+                depCount = static_cast<int>(depFiles_.size());
+            }
+            RJ_LOG("SCRIPT_ACK", "inst=" + juce::String(instanceId_) + " ok=" + juce::String(ok ? 1 : 0)
+                + " deps=" + juce::String(depCount));
             if (ok)
                 remotejsfx::GlobalScheduler::instance().reportScriptLoadGrace(
                     remotejsfx::kDefaultPort, ackNow);
@@ -691,6 +697,19 @@ void RemoteJSFXProcessor::syncScriptAndParams()
             std::memcpy(buf.data() + sizeof(*lhdr), utf8, len);
             if (mux.sendPacket(remotejsfx::MsgType::LoadScript, 0, sl.subInstanceId, buf.data(), static_cast<uint32_t>(buf.size())))
             {
+                // v8.14: Replay non-primary slot's own slider values to Android so project restore / reconnect stays in sync
+                if (sl.sliderValuesInit)
+                {
+                    auto metas = parseSliderMetasFromSource(sl.source);
+                    for (int si = 0; si < kMaxSliders; ++si)
+                    {
+                        if (!metas[static_cast<size_t>(si)].active) continue;
+                        remotejsfx::SetParamPayload sp{};
+                        sp.slider_index = static_cast<uint16_t>(si);
+                        sp.value = sl.sliderValues[static_cast<size_t>(si)];
+                        mux.sendPacket(remotejsfx::MsgType::SetParam, 0, sl.subInstanceId, &sp, sizeof(sp));
+                    }
+                }
                 RJ_LOG("RACK_SYNC", "inst=" + juce::String(instanceId_) + " sub=" + juce::String(sl.subInstanceId)
                     + " name=" + sl.name + " deps=" + juce::String(static_cast<int>(sl.deps.size())));
                 std::lock_guard<std::mutex> rlk(rackMutex_);
@@ -786,7 +805,7 @@ void RemoteJSFXProcessor::timerCallback()
     }
 }
 
-void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source, bool applyDefaults)
+std::array<SliderMeta, RemoteJSFXProcessor::kMaxSliders> RemoteJSFXProcessor::parseSliderMetasFromSource(const juce::String& source)
 {
     std::array<SliderMeta, kMaxSliders> parsed;
     juce::StringArray lines;
@@ -844,6 +863,12 @@ void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source, bool appl
         }
         if (meta.name.isEmpty()) meta.name = "Slider " + juce::String(sliderNum);
     }
+    return parsed;
+}
+
+void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source, bool applyDefaults)
+{
+    auto parsed = parseSliderMetasFromSource(source);
 
     {
         std::lock_guard<std::mutex> lock(metaMutex_);
@@ -892,9 +917,15 @@ std::vector<DepFileEntry> RemoteJSFXProcessor::collectDependenciesForFile(const 
                 if (!candidate.existsAsFile() || candidate.getSize() >= 8 * 1024 * 1024)
                     return;
 
-                seen.add(clean);
+                // v8.15: Keep exact path relative to script root (baseDir) so nested imports inside subdirs
+                // (e.g. S2GFX/tk_lib.jsfx-inc importing another file) land in the right directory on Android.
+                juce::String relOut = candidate.getRelativePathFrom(baseDir).replaceCharacter('\\', '/');
+                if (relOut.isEmpty() || relOut.startsWith("../"))
+                    relOut = clean;
+                if (seen.contains(relOut)) return;
+                seen.add(relOut);
                 DepFileEntry e;
-                e.relPath = clean;
+                e.relPath = relOut;
                 const bool isJsfxInc = (ext == ".jsfx-inc" || ext == ".jsfx" || ext == ".txt-inc");
                 if (isJsfxInc)
                 {
@@ -1766,6 +1797,11 @@ bool RemoteJSFXProcessor::addRackSlotFromFile(const juce::File& file)
         sl.path = file.getFullPathName();
         sl.source = src;
         sl.deps = collectDependenciesForFile(file, src);
+        auto parsedMetas = parseSliderMetasFromSource(src);
+        for (int si = 0; si < kMaxSliders; ++si)
+            sl.sliderValues[static_cast<size_t>(si)] = parsedMetas[static_cast<size_t>(si)].active
+                ? parsedMetas[static_cast<size_t>(si)].defaultVal : 0.0f;
+        sl.sliderValuesInit = true;
         sl.bypassed = false;
         sl.isSandbox = false;
         sl.scriptSynced = false;
@@ -1928,6 +1964,61 @@ bool RemoteJSFXProcessor::isActiveSlotSandbox() const
     return sandboxEnabled_.load(std::memory_order_relaxed) && scriptVersion_.load(std::memory_order_relaxed) == 0;
 }
 
+std::array<SliderMeta, RemoteJSFXProcessor::kMaxSliders> RemoteJSFXProcessor::getActiveSlotSliderMetas() const
+{
+    juce::String src;
+    bool isPrimary = true;
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        const int sel = selectedRackSlot_.load(std::memory_order_relaxed);
+        if (sel >= 0 && sel < static_cast<int>(rackSlots_.size()))
+        {
+            const auto& sl = rackSlots_[static_cast<size_t>(sel)];
+            if (sl.subInstanceId != instanceId_ && !sl.isSandbox)
+            {
+                isPrimary = false;
+                src = sl.source;
+            }
+        }
+    }
+    if (isPrimary)
+        return getSliderMetas();
+    return parseSliderMetasFromSource(src);
+}
+
+float RemoteJSFXProcessor::getActiveSlotSliderRawValue(int sliderIndex) const
+{
+    if (sliderIndex < 0 || sliderIndex >= kMaxSliders)
+        return 0.0f;
+    bool isPrimary = true;
+    float slotVal = 0.0f;
+    bool hasInit = false;
+    juce::String src;
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        const int sel = selectedRackSlot_.load(std::memory_order_relaxed);
+        if (sel >= 0 && sel < static_cast<int>(rackSlots_.size()))
+        {
+            const auto& sl = rackSlots_[static_cast<size_t>(sel)];
+            if (sl.subInstanceId != instanceId_ && !sl.isSandbox)
+            {
+                isPrimary = false;
+                hasInit = sl.sliderValuesInit;
+                slotVal = sl.sliderValues[static_cast<size_t>(sliderIndex)];
+                if (!hasInit)
+                    src = sl.source;
+            }
+        }
+    }
+    if (isPrimary)
+        return getSliderRawValue(sliderIndex);
+    if (hasInit)
+        return slotVal;
+    auto parsed = parseSliderMetasFromSource(src);
+    return parsed[static_cast<size_t>(sliderIndex)].active
+        ? parsed[static_cast<size_t>(sliderIndex)].defaultVal : 0.0f;
+}
+
 void RemoteJSFXProcessor::setActiveSlotSliderFromUi(int sliderIndex, float rawValue)
 {
     const uint32_t subId = getActiveSlotSubId();
@@ -1936,8 +2027,20 @@ void RemoteJSFXProcessor::setActiveSlotSliderFromUi(int sliderIndex, float rawVa
         setSliderRawValueFromUi(sliderIndex, rawValue);
         return;
     }
-    // v8.3: Forward extra Rack slot knob edits directly to that slot's subInstanceId on Android
+    // v8.3/v8.13: Persist and forward extra Rack slot knob edits directly to that slot's subInstanceId on Android
     if (sliderIndex < 0 || sliderIndex >= kMaxSliders) return;
+    {
+        std::lock_guard<std::mutex> rlk(rackMutex_);
+        for (auto& sl : rackSlots_)
+        {
+            if (sl.subInstanceId == subId)
+            {
+                sl.sliderValues[static_cast<size_t>(sliderIndex)] = rawValue;
+                sl.sliderValuesInit = true;
+                break;
+            }
+        }
+    }
     remotejsfx::SetParamPayload p{};
     p.slider_index = static_cast<uint16_t>(sliderIndex);
     p.value = rawValue;
@@ -1979,6 +2082,13 @@ void RemoteJSFXProcessor::getStateInformation(juce::MemoryBlock& destData)
                 item.setProperty("source", sl.source, nullptr);
                 item.setProperty("bypassed", sl.bypassed, nullptr);
                 item.setProperty("isSandbox", sl.isSandbox, nullptr);
+                if (sl.subInstanceId != instanceId_ && !sl.isSandbox && sl.sliderValuesInit)
+                {
+                    juce::StringArray vals;
+                    for (int vi = 0; vi < kMaxSliders; ++vi)
+                        vals.add(juce::String(sl.sliderValues[static_cast<size_t>(vi)], 6));
+                    item.setProperty("sliderVals", vals.joinIntoString(","), nullptr);
+                }
                 rackTree.appendChild(item, nullptr);
             }
             state.appendChild(rackTree, nullptr);
@@ -2052,11 +2162,26 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
                 sl.bypassed = static_cast<bool>(item.getProperty("bypassed", false));
                 sl.isSandbox = static_cast<bool>(item.getProperty("isSandbox", false));
                 sl.scriptSynced = false;
-                if (!sl.isSandbox && sl.path.isNotEmpty())
+                if (!sl.isSandbox)
                 {
-                    juce::File sf(sl.path);
-                    if (sf.existsAsFile())
-                        sl.deps = collectDependenciesForFile(sf, sl.source);
+                    auto parsedMetas = parseSliderMetasFromSource(sl.source);
+                    for (int vi = 0; vi < kMaxSliders; ++vi)
+                        sl.sliderValues[static_cast<size_t>(vi)] = parsedMetas[static_cast<size_t>(vi)].active
+                            ? parsedMetas[static_cast<size_t>(vi)].defaultVal : 0.0f;
+                    const auto sv = item.getProperty("sliderVals", "").toString();
+                    if (sv.isNotEmpty())
+                    {
+                        auto toks = juce::StringArray::fromTokens(sv, ",", "");
+                        for (int vi = 0; vi < juce::jmin(kMaxSliders, toks.size()); ++vi)
+                            sl.sliderValues[static_cast<size_t>(vi)] = toks[vi].getFloatValue();
+                    }
+                    sl.sliderValuesInit = true;
+                    if (sl.path.isNotEmpty())
+                    {
+                        juce::File sf(sl.path);
+                        if (sf.existsAsFile())
+                            sl.deps = collectDependenciesForFile(sf, sl.source);
+                    }
                 }
                 rackSlots_.push_back(std::move(sl));
             }

@@ -767,11 +767,15 @@ void handleMuxConnection(int fd) {
             auto* dh = reinterpret_cast<const remotejsfx::LoadDepFileHeader*>(payload.data());
             if (sizeof(*dh) + dh->rel_path_len + dh->data_len <= payload.size()) {
                 std::string rel(reinterpret_cast<const char*>(payload.data() + sizeof(*dh)), dh->rel_path_len);
+                std::replace(rel.begin(), rel.end(), '\\', '/');
+                while (rel.rfind("./", 0) == 0) rel.erase(0, 2);
                 std::string fullPath = gCacheDir + "/jsfx_cache/" + rel;
                 auto slash = fullPath.find_last_of('/');
                 if (slash != std::string::npos) ensureDirRecursive(fullPath.substr(0, slash));
-                std::ofstream out(fullPath, std::ios::binary);
+                std::ofstream out(fullPath, std::ios::binary | std::ios::trunc);
                 out.write(reinterpret_cast<const char*>(payload.data() + sizeof(*dh) + dh->rel_path_len), dh->data_len);
+                out.flush();
+                out.close();
             }
         } else if (type == remotejsfx::MsgType::LoadScript && payload.size() >= sizeof(remotejsfx::LoadScriptPayloadHeader)) {
             auto inst = getOrCreateInstance(hdr.instance_id);
