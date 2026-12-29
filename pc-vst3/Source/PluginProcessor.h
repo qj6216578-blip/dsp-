@@ -32,6 +32,7 @@ struct RackSlot {
     juce::String name;
     juce::String path;
     juce::String source;
+    std::vector<DepFileEntry> deps;
     bool bypassed = false;
     bool isSandbox = false;
     bool scriptSynced = false;
@@ -52,6 +53,7 @@ class RemoteJSFXProcessor : public juce::AudioProcessor,
 public:
     static constexpr int kMaxSliders = 128;
     static juce::String sanitizeJsfxForYsfx(const juce::String& src);
+    static std::vector<DepFileEntry> collectDependenciesForFile(const juce::File& scriptFile, const juce::String& source);
     static constexpr int kRingCapacity = 32;
     static constexpr int kGfxFifoCapacity = 8;
     static constexpr int kPrimeBlocks = 6;

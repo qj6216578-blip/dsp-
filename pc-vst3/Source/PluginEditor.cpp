@@ -1146,13 +1146,18 @@ void RemoteJSFXEditor::timerCallback()
 
             ysfx_gfx_setup(gfxFx_.get(), &gc);
             const bool doMenuReplay = replayMenuClick_ && (pendingMenuResult_ != 0);
+            inGfxRun_ = true;
             if (doMenuReplay)
             {
                 replayMenuClick_ = false;
+                // v8.9: Emit a clean 0 -> 1 -> 0 click edge so scripts using edge-detection
+                // (e.g. SumChannel S2: mouseClick = mouseHold - lastCap) always re-enter gfx_showmenu()
+                // and consume pendingMenuResult_ immediately.
+                ysfx_gfx_update_mouse(gfxFx_.get(), 0, menuClickX_, menuClickY_, 0, 0, 0);
+                dirty = ysfx_gfx_run(gfxFx_.get()) || dirty;
                 ysfx_gfx_update_mouse(gfxFx_.get(), menuClickMods_, menuClickX_, menuClickY_, menuClickButtons_, 0, 0);
             }
-            inGfxRun_ = true;
-            dirty = ysfx_gfx_run(gfxFx_.get());
+            dirty = ysfx_gfx_run(gfxFx_.get()) || dirty;
             if (doMenuReplay)
             {
                 // Release simulated click immediately and redraw so switched module panel appears instantaneously
@@ -1225,7 +1230,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.8", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.10", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off

@@ -276,7 +276,7 @@ class MainActivity : AppCompatActivity() {
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v8.8 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v8.10 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
@@ -672,7 +672,7 @@ class MainActivity : AppCompatActivity() {
         stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
-            text = "RemoteJSFX v8.8 详情"
+            text = "RemoteJSFX v8.10 详情"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8B949E"))
@@ -859,38 +859,15 @@ class MainActivity : AppCompatActivity() {
                 })
             }
         }
-        val scroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = true
-            isScrollbarFadingEnabled = false
-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            background = box.background
-            box.background = null
-            addView(box, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        }
-        box.measure(
-            View.MeasureSpec.makeMeasureSpec(dp(228), View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-        )
-        val maxMenuH = (resources.displayMetrics.heightPixels - dp(72)).coerceAtLeast(dp(180))
-        val menuH = box.measuredHeight.coerceAtMost(maxMenuH)
-        val pw = PopupWindow(
-            scroll,
-            dp(228),
-            menuH,
-            true
-        ).apply {
-            isOutsideTouchable = true
-            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-            elevation = dp(12).toFloat()
-        }
         val textCol = Color.parseColor(if (isDarkUi) "#F1F5F9" else "#0F172A")
         val greenCol = Color.parseColor(if (isDarkUi) "#34D399" else "#059669")
+        var pwRef: PopupWindow? = null
         for ((label, active, action) in items) {
             val row = TextView(this).apply {
                 text = (if (active) "●  " else "    ") + label
                 textSize = 13f
                 setTextColor(if (active) greenCol else textCol)
-                setPadding(dp(12), dp(8), dp(12), dp(8))
+                setPadding(dp(12), dp(9), dp(12), dp(9))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(9).toFloat()
@@ -901,17 +878,62 @@ class MainActivity : AppCompatActivity() {
                     )
                 }
                 setOnClickListener {
-                    pw.dismiss()
+                    pwRef?.dismiss()
                     action()
                 }
             }
-            box.addView(row)
+            box.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
         }
+        val bg = box.background
+        box.background = null
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            isFillViewport = false
+            isNestedScrollingEnabled = true
+            overScrollMode = View.OVER_SCROLL_ALWAYS
+            clipToOutline = true
+            background = bg
+            addView(
+                box,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        val menuW = dp(228)
         box.measure(
-            View.MeasureSpec.makeMeasureSpec(dp(228), View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
         )
-        pw.height = box.measuredHeight.coerceAtMost(maxMenuH)
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val availBelow = (resources.displayMetrics.heightPixels - (loc[1] + anchor.height) - dp(20))
+            .coerceAtLeast(dp(120))
+        val pw = PopupWindow(
+            scroll,
+            menuW,
+            box.measuredHeight.coerceAtMost(availBelow),
+            true
+        ).apply {
+            isOutsideTouchable = true
+            isClippingEnabled = true
+            isFocusable = true
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            elevation = dp(12).toFloat()
+        }
+        // Further tighten to WindowManager's exact available height below anchor (handles landscape nav bar/cutouts)
+        val wmAvail = pw.getMaxAvailableHeight(anchor, dp(4), true) - dp(12)
+        val finalMaxH = minOf(availBelow, wmAvail.coerceAtLeast(dp(120)))
+        pw.height = box.measuredHeight.coerceAtMost(finalMaxH)
+        pwRef = pw
         pw.showAsDropDown(anchor, -dp(188), dp(4))
     }
 

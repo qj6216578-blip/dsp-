@@ -664,10 +664,25 @@ void RemoteJSFXProcessor::syncScriptAndParams()
         }
         for (const auto& sl : toSend)
         {
+            std::vector<uint8_t> buf;
+            for (const auto& dep : sl.deps)
+            {
+                auto relUtf8 = dep.relPath.toRawUTF8();
+                auto relLen = static_cast<uint16_t>(std::strlen(relUtf8));
+                auto dataLen = static_cast<uint32_t>(dep.data.getSize());
+                buf.resize(sizeof(remotejsfx::LoadDepFileHeader) + relLen + dataLen);
+                auto* dh = reinterpret_cast<remotejsfx::LoadDepFileHeader*>(buf.data());
+                dh->rel_path_len = relLen;
+                dh->reserved = 0;
+                dh->data_len = dataLen;
+                std::memcpy(buf.data() + sizeof(*dh), relUtf8, relLen);
+                if (dataLen > 0) std::memcpy(buf.data() + sizeof(*dh) + relLen, dep.data.getData(), dataLen);
+                mux.sendPacket(remotejsfx::MsgType::LoadDepFile, 0, sl.subInstanceId, buf.data(), static_cast<uint32_t>(buf.size()));
+            }
             juce::String clean = sanitizeJsfxForYsfx(sl.source);
             auto utf8 = clean.toRawUTF8();
             auto len = static_cast<uint32_t>(std::strlen(utf8));
-            std::vector<uint8_t> buf(sizeof(remotejsfx::LoadScriptPayloadHeader) + len);
+            buf.resize(sizeof(remotejsfx::LoadScriptPayloadHeader) + len);
             auto* lhdr = reinterpret_cast<remotejsfx::LoadScriptPayloadHeader*>(buf.data());
             lhdr->sample_rate = currentSampleRate_.load();
             lhdr->block_size = static_cast<uint32_t>(currentBlockSize_.load());
@@ -676,9 +691,12 @@ void RemoteJSFXProcessor::syncScriptAndParams()
             std::memcpy(buf.data() + sizeof(*lhdr), utf8, len);
             if (mux.sendPacket(remotejsfx::MsgType::LoadScript, 0, sl.subInstanceId, buf.data(), static_cast<uint32_t>(buf.size())))
             {
+                RJ_LOG("RACK_SYNC", "inst=" + juce::String(instanceId_) + " sub=" + juce::String(sl.subInstanceId)
+                    + " name=" + sl.name + " deps=" + juce::String(static_cast<int>(sl.deps.size())));
                 std::lock_guard<std::mutex> rlk(rackMutex_);
                 for (auto& rs : rackSlots_)
                     if (rs.subInstanceId == sl.subInstanceId) rs.scriptSynced = true;
+                chainOrderDirty_.store(true, std::memory_order_relaxed);
             }
         }
         if (chainOrderDirty_.exchange(false, std::memory_order_relaxed))
@@ -847,7 +865,7 @@ void RemoteJSFXProcessor::parseJsfxSliders(const juce::String& source, bool appl
     }
 }
 
-void RemoteJSFXProcessor::scanDependencies(const juce::File& scriptFile, const juce::String& source)
+std::vector<DepFileEntry> RemoteJSFXProcessor::collectDependenciesForFile(const juce::File& scriptFile, const juce::String& source)
 {
     std::vector<DepFileEntry> deps;
     auto baseDir = scriptFile.getParentDirectory();
@@ -909,6 +927,12 @@ void RemoteJSFXProcessor::scanDependencies(const juce::File& scriptFile, const j
 
     walk(scriptFile, source, 0);
 
+    return deps;
+}
+
+void RemoteJSFXProcessor::scanDependencies(const juce::File& scriptFile, const juce::String& source)
+{
+    auto deps = collectDependenciesForFile(scriptFile, source);
     std::lock_guard<std::mutex> lock(metaMutex_);
     depFiles_ = std::move(deps);
 }
@@ -931,6 +955,8 @@ bool RemoteJSFXProcessor::loadJsfxFile(const juce::File& file)
         ensurePrimaryRackSlotLocked();
         rackVersion_.fetch_add(1, std::memory_order_relaxed);
     }
+    scriptRetryCount_.store(0);
+    nextScriptRetryMs_.store(0);
     scriptVersion_.fetch_add(1);
     pendingLocalReload_.store(true);
     pendingScriptSend_.store(true);
@@ -1703,6 +1729,7 @@ bool RemoteJSFXProcessor::addRackSlotFromFile(const juce::File& file)
         sl.name = file.getFileNameWithoutExtension();
         sl.path = file.getFullPathName();
         sl.source = src;
+        sl.deps = collectDependenciesForFile(file, src);
         sl.bypassed = false;
         sl.isSandbox = false;
         sl.scriptSynced = false;
@@ -1989,6 +2016,12 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
                 sl.bypassed = static_cast<bool>(item.getProperty("bypassed", false));
                 sl.isSandbox = static_cast<bool>(item.getProperty("isSandbox", false));
                 sl.scriptSynced = false;
+                if (!sl.isSandbox && sl.path.isNotEmpty())
+                {
+                    juce::File sf(sl.path);
+                    if (sf.existsAsFile())
+                        sl.deps = collectDependenciesForFile(sf, sl.source);
+                }
                 rackSlots_.push_back(std::move(sl));
             }
             chainOrderDirty_.store(true, std::memory_order_relaxed);
