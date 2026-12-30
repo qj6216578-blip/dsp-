@@ -34,6 +34,7 @@
 #include "protocol.h"
 #include "wire_codec.h"
 #include "audio_codecs.h"
+#include "ysfx.h"
 
 // Auto-adapt between 3-arg and 4-arg ysfx_slider_set_value across ysfx revisions
 template <typename Fn>
@@ -45,7 +46,6 @@ inline void rjfxCallSliderSetValue(Fn fn, ysfx_t* fx, uint32_t index, ysfx_real 
         fn(fx, index, value);
     }
 }
-#include "ysfx.h"
 #include "SandboxReverbEngine.h"
 
 #define LOG_TAG "RemoteJSFXv5"
