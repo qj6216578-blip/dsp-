@@ -615,8 +615,10 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
 
     setResizable(true, false);
     reloadGfxEffect();
+    lastRackVersion_ = processor_.getRackVersion();
     rebuildParamRows();
     updateEditorLayoutSize();
+    resized();
     startTimerHz(30);
 }
 
@@ -636,7 +638,8 @@ void RemoteJSFXEditor::syncUiFromProcessorState()
     meterButton_.setToggleState(meterOn, juce::dontSendNotification);
     spkButton_.setToggleState(spkOn, juce::dontSendNotification);
     reverbButton_.setToggleState(revOn, juce::dontSendNotification);
-    forceReverbView_ = revOn;
+    // v8.27: Derive view mode from active Rack slot so reopening a JSFX plugin never gets stuck on Sandbox view
+    forceReverbView_ = processor_.isActiveSlotSandbox();
 
     remotejsfx::SandboxParamsPayload cached{};
     if (processor_.getSavedSandboxParams(cached))
@@ -690,10 +693,12 @@ void RemoteJSFXEditor::reloadGfxEffect()
     ysfx_register_builtin_audio_formats(gfxConfig_.get());
 
     juce::File targetFile(scriptPath);
+    const juce::String tempSuffix = "_" + juce::String(processor_.getInstanceId())
+                                  + "_" + juce::String(lastRenderedSubId_);
     if (!targetFile.existsAsFile())
     {
         targetFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
-                         .getChildFile("remotejsfx_ui_tmp.jsfx");
+                         .getChildFile("remotejsfx_ui_tmp" + tempSuffix + ".jsfx");
         targetFile.replaceWithText(scriptSource);
     }
     else
@@ -727,13 +732,14 @@ void RemoteJSFXEditor::reloadGfxEffect()
             // Write compat file directly inside origDir so jpcima/ysfx resolves relative import and
             // filename:N,*.png sprites natively against the original script directory, then delete.
             const juce::File origDir = juce::File(scriptPath).getParentDirectory();
+            const juce::String compatName = ".remotejsfx_ui_compat" + tempSuffix + ".jsfx";
             juce::File compatFile = origDir.isDirectory()
-                ? origDir.getChildFile(".remotejsfx_ui_compat.jsfx")
-                : juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("remotejsfx_ui_compat.jsfx");
+                ? origDir.getChildFile(compatName)
+                : juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile(compatName);
             bool wroteCompat = compatFile.replaceWithText(sanitized);
             if (!wroteCompat && origDir.isDirectory())
             {
-                compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile("remotejsfx_ui_compat.jsfx");
+                compatFile = juce::File::getSpecialLocation(juce::File::tempDirectory).getChildFile(compatName);
                 wroteCompat = compatFile.replaceWithText(sanitized);
             }
             if (wroteCompat)
@@ -762,7 +768,7 @@ void RemoteJSFXEditor::reloadGfxEffect()
     {
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
             ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
-                                  static_cast<ysfx_real>(processor_.getActiveSlotSliderRawValue(i)), false);
+                                  static_cast<ysfx_real>(processor_.getActiveSlotSliderRawValue(i)), true);
 
         uint32_t dim[2] = { 0, 0 };
         ysfx_get_gfx_dim(gfxFx_.get(), dim);
@@ -916,7 +922,7 @@ void RemoteJSFXEditor::rebuildParamRows()
                     const float rawVal = static_cast<float>(slPtr->getValue());
                     processor_.setActiveSlotSliderFromUi(idx, rawVal);
                     if (gfxFx_)
-                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(idx), static_cast<ysfx_real>(rawVal), false);
+                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(idx), static_cast<ysfx_real>(rawVal), true);
                 };
                 row->slider->updateText();
             }
@@ -1036,9 +1042,21 @@ void RemoteJSFXEditor::timerCallback()
     }
     if (processor_.getScriptVersion() != lastScriptVersion_)
     {
-        reloadGfxEffect();
+        // v8.27: Reconcile view mode and force resized()/repaint() even when window dimensions are unchanged
+        forceReverbView_ = processor_.isActiveSlotSandbox();
+        if (!forceReverbView_)
+            reloadGfxEffect();
+        else
+        {
+            gfxFx_.reset();
+            hasGfx_ = false;
+        }
+        lastRackVersion_ = processor_.getRackVersion();
+        lastRenderedSubId_ = processor_.getActiveSlotSubId();
         rebuildParamRows();
         updateEditorLayoutSize();
+        resized();
+        repaint();
     }
 
     const bool locked = RemoteJSFXProcessor::isGlobalExportLocked();
@@ -1126,21 +1144,22 @@ void RemoteJSFXEditor::timerCallback()
         const bool uiActive = gfxMouseDragging_ || (gfxMouseGraceTicks_ > 0);
         const bool isPrimarySlot = (processor_.getActiveSlotSubId() == processor_.getInstanceId());
         if (gfxMouseGraceTicks_ > 0) --gfxMouseGraceTicks_;
-        const auto sliderMetas = processor_.getSliderMetas();
+        const auto sliderMetas = isPrimarySlot ? processor_.getSliderMetas() : processor_.getActiveSlotSliderMetas();
         std::array<ysfx_real, RemoteJSFXProcessor::kMaxSliders> preRunSliders{};
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
         {
             const ysfx_real curVal = ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i));
             preRunSliders[static_cast<size_t>(i)] = curVal;
-            if (!uiActive && isPrimarySlot)
+            if (!uiActive)
             {
-                const ysfx_real procVal = static_cast<ysfx_real>(processor_.getSliderRawValue(i));
+                const ysfx_real procVal = static_cast<ysfx_real>(
+                    isPrimarySlot ? processor_.getSliderRawValue(i) : processor_.getActiveSlotSliderRawValue(i));
                 const auto& sm = sliderMetas[static_cast<size_t>(i)];
                 const double range = std::max(0.0, static_cast<double>(sm.maxVal - sm.minVal));
                 const double tol = std::max(1e-4, range * 2e-4);
                 if (std::abs(curVal - procVal) > tol)
                 {
-                    ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i), procVal, false);
+                    ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i), procVal, true);
                     preRunSliders[static_cast<size_t>(i)] = procVal;
                 }
             }
@@ -1300,7 +1319,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.26", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.31", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
@@ -1675,6 +1694,11 @@ void RemoteJSFXEditor::resized()
     {
         if (rowCount > 0)
             area.removeFromTop(10);
+        gfxCanvas_.setVisible(true);
         gfxCanvas_.setBounds(area);
+    }
+    else
+    {
+        gfxCanvas_.setVisible(false);
     }
 }

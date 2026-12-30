@@ -216,6 +216,8 @@ public:
         hasNewFrame_ = true;
     }
 
+    double getSampleRate() const { return sampleRate_; }
+
     bool consumeFrame(MeterFramePayload& out)
     {
         std::lock_guard<std::mutex> lock(mutex_);

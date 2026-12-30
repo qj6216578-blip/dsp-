@@ -326,6 +326,8 @@ class LoudnessRadarView(context: Context) : View(context) {
     private var cachedTlKey = ""
     private val lastTimelineRect = RectF()
     private var inspectTimelineFrac = -1f // 0..1 when user taps/drags timeline
+    private var displayMomLufs = -70f
+    private var lastMomDisplayMs = 0L
     private val hideTimelineProbeRunnable = Runnable {
         if (inspectTimelineFrac >= 0f) {
             inspectTimelineFrac = -1f
@@ -430,6 +432,8 @@ class LoudnessRadarView(context: Context) : View(context) {
         displayTpHold = -90f
         displayTpHoldMs = 0L
         lastTpUpdateMs = 0L
+        displayMomLufs = -70f
+        lastMomDisplayMs = 0L
         timelineInt.fill(-70f)
         timelineVocalWarn.fill(0)
         inspectTimelineFrac = -1f
@@ -494,6 +498,18 @@ class LoudnessRadarView(context: Context) : View(context) {
             displayTpHoldMs = now
         } else if (now - displayTpHoldMs > 1500L) {
             displayTpHold = max(tpNow, displayTpHold - 0.003f * dtTp)
+        }
+
+        // Calm M (Momentary) readout: refresh displayed number every ~300ms with gentle smoothing
+        if (m.momentaryLufs <= -69f) {
+            displayMomLufs = -70f
+            lastMomDisplayMs = now
+        } else if (lastMomDisplayMs == 0L || displayMomLufs <= -69f) {
+            displayMomLufs = m.momentaryLufs
+            lastMomDisplayMs = now
+        } else if (now - lastMomDisplayMs >= 300L) {
+            displayMomLufs += (m.momentaryLufs - displayMomLufs) * 0.55f
+            lastMomDisplayMs = now
         }
 
         if (redraw) invalidate()
@@ -831,10 +847,11 @@ class LoudnessRadarView(context: Context) : View(context) {
     private fun drawCompactMetricRow(canvas: Canvas, left: Float, top: Float, totalW: Float, h: Float) {
         updateArrangementDensity()
         val tpMax = if (displayTpHold > -89f) displayTpHold else max(snap.truePeakL, snap.truePeakR)
-        val rawVals = floatArrayOf(snap.momentaryLufs, snap.shortTermLufs, snap.integratedLufs, snap.lraLu, tpMax)
+        val momShow = if (displayMomLufs > -69f) displayMomLufs else snap.momentaryLufs
+        val rawVals = floatArrayOf(momShow, snap.shortTermLufs, snap.integratedLufs, snap.lraLu, tpMax)
         val labels = arrayOf("M", "S", "I", "LRA", "TP")
         val valStrs = arrayOf(
-            fmtLufs(snap.momentaryLufs),
+            fmtLufs(momShow),
             fmtLufs(snap.shortTermLufs),
             fmtLufs(snap.integratedLufs),
             String.format(Locale.US, "%.1f", snap.lraLu),
@@ -1113,15 +1130,17 @@ class LoudnessRadarView(context: Context) : View(context) {
                 val sVal = timelineShort[idx]
                 val mVal = timelineMom[idx]
                 val tip = String.format(Locale.US, "S %.1f  M %.1f LUFS", sVal, mVal)
-                textPaint.textSize = 12f
-                val tw = textPaint.measureText(tip) + 18f
-                val bx = (cx - tw * 0.5f).coerceIn(innerL + 2f, innerR - tw - 2f)
-                val by = max(innerT + 4f, cy - 34f)
-                val tipRect = RectF(bx, by, bx + tw, by + 24f)
-                drawFrostedCard(canvas, tipRect, 8f, pal, cardBgPaint, cardStrokePaint)
-                textPaint.textAlign = Paint.Align.CENTER
-                textPaint.color = pal.textPrimary
-                canvas.drawText(tip, bx + tw * 0.5f, by + 16f, textPaint)
+                valuePaint.textSize = max(22f, min(32f, innerH * 0.14f))
+                val tw = valuePaint.measureText(tip) + 34f
+                val th = valuePaint.textSize + 20f
+                val bx = (cx - tw * 0.5f).coerceIn(innerL + 4f, innerR - tw - 4f)
+                val by = (cy - th - 22f).coerceIn(innerT + 4f, innerB - th - 4f)
+                val tipRect = RectF(bx, by, bx + tw, by + th)
+                drawFrostedCard(canvas, tipRect, 12f, pal, cardBgPaint, cardStrokePaint)
+                valuePaint.textAlign = Paint.Align.CENTER
+                valuePaint.color = pal.textPrimary
+                val fmTip = valuePaint.fontMetrics
+                canvas.drawText(tip, bx + tw * 0.5f, by + th * 0.5f - (fmTip.ascent + fmTip.descent) * 0.5f, valuePaint)
             }
         } else {
             textPaint.textAlign = Paint.Align.CENTER
@@ -1134,10 +1153,11 @@ class LoudnessRadarView(context: Context) : View(context) {
     private fun drawPortraitMetricStack(canvas: Canvas, left: Float, top: Float, width: Float, totalH: Float) {
         updateArrangementDensity()
         val tpMax = max(snap.truePeakL, snap.truePeakR)
-        val rawVals = floatArrayOf(snap.momentaryLufs, snap.shortTermLufs, snap.integratedLufs, snap.lraLu, tpMax)
+        val momShow = if (displayMomLufs > -69f) displayMomLufs else snap.momentaryLufs
+        val rawVals = floatArrayOf(momShow, snap.shortTermLufs, snap.integratedLufs, snap.lraLu, tpMax)
         val labels = arrayOf("MOMENTARY", "SHORT-TERM", "INTEGRATED", "RANGE (LRA)", "TRUE PEAK L/R")
         val valStrs = arrayOf(
-            "${fmtLufs(snap.momentaryLufs)} LUFS",
+            "${fmtLufs(momShow)} LUFS",
             "${fmtLufs(snap.shortTermLufs)} LUFS",
             "${fmtLufs(snap.integratedLufs)} LUFS",
             String.format(Locale.US, "%.1f LU", snap.lraLu),
@@ -1829,15 +1849,20 @@ class PazAnalyzerView(context: Context) : View(context) {
             val fStr = if (freqHz >= 1000f) String.format(Locale.US, "%.2f kHz", freqHz / 1000f)
                        else String.format(Locale.US, "%.0f Hz", freqHz)
             val tip = String.format(Locale.US, "%s  |  %.1f dB  (Max %.1f)", fStr, liveDb, maxDb)
-            textPaint.textSize = 12f
-            val tw = textPaint.measureText(tip) + 20f
-            val bx = (ix - tw * 0.5f).coerceIn(innerRect.left + 4f, innerRect.right - tw - 4f)
-            val by = (iy - 36f).coerceIn(innerRect.top + 4f, innerRect.bottom - 30f)
-            val tipRect = RectF(bx, by, bx + tw, by + 26f)
-            drawFrostedCard(canvas, tipRect, 8f, pal, panelBgPaint, panelBorderPaint)
+            val oldBold = textPaint.isFakeBoldText
+            textPaint.isFakeBoldText = true
+            textPaint.textSize = max(22f, min(32f, innerRect.height() * 0.085f))
+            val tw = textPaint.measureText(tip) + 34f
+            val th = textPaint.textSize + 20f
+            val bx = (ix - tw * 0.5f).coerceIn(innerRect.left + 6f, innerRect.right - tw - 6f)
+            val by = (iy - th - 26f).coerceIn(innerRect.top + 6f, innerRect.bottom - th - 6f)
+            val tipRect = RectF(bx, by, bx + tw, by + th)
+            drawFrostedCard(canvas, tipRect, 12f, pal, panelBgPaint, panelBorderPaint)
             textPaint.textAlign = Paint.Align.CENTER
             textPaint.color = pal.textPrimary
-            canvas.drawText(tip, bx + tw * 0.5f, by + 17f, textPaint)
+            val fmTip = textPaint.fontMetrics
+            canvas.drawText(tip, bx + tw * 0.5f, by + th * 0.5f - (fmTip.ascent + fmTip.descent) * 0.5f, textPaint)
+            textPaint.isFakeBoldText = oldBold
         }
     }
 

@@ -872,15 +872,23 @@ void handleMuxConnection(int fd) {
                 std::lock_guard<std::mutex> ilock(inst->mutex);
                 if (inst->fx) ysfx_init(inst->fx.get());
             }
-            // Warm up CPU governor once per offline session (flagged with kFlagHeavyCore)
+            // v8.31: Warm up CPU governor at most once per offline session burst
+            // (avoid blocking the reader thread for 18 x 90ms on multi-track export start).
             if ((hdr.flags & remotejsfx::kFlagHeavyCore) != 0) {
-                const auto tEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(90);
-                volatile float acc = 0.1234f;
-                while (std::chrono::steady_clock::now() < tEnd) {
-                    for (int k = 0; k < 2048; ++k)
-                        acc = acc * 0.99991f + 0.00017f;
+                static std::atomic<int64_t> gLastOfflineWarmupMs{0};
+                const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                const int64_t prevMs = gLastOfflineWarmupMs.load(std::memory_order_relaxed);
+                if (prevMs == 0 || (nowMs - prevMs) > 3000) {
+                    gLastOfflineWarmupMs.store(nowMs, std::memory_order_relaxed);
+                    const auto tEnd = std::chrono::steady_clock::now() + std::chrono::milliseconds(90);
+                    volatile float acc = 0.1234f;
+                    while (std::chrono::steady_clock::now() < tEnd) {
+                        for (int k = 0; k < 2048; ++k)
+                            acc = acc * 0.99991f + 0.00017f;
+                    }
+                    (void)acc;
                 }
-                (void)acc;
             }
             sendPacket(fd, remotejsfx::MsgType::OfflineReady, remotejsfx::kFlagOffline, hdr.instance_id, nullptr, 0);
         } else if (type == remotejsfx::MsgType::ChainOrder && payload.size() >= sizeof(remotejsfx::ChainOrderHeader)) {

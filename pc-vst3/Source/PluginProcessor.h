@@ -258,6 +258,8 @@ private:
     bool offlineWasActive_ = false;
     bool offlineAbortedByDisconnect_ = false;
     bool offlineSeenAudio_ = false;
+    bool offlineMeterSawAudio_ = false;
+    bool meterHoldAfterOffline_ = false;
     bool prevTransportPlaying_ = false;
     int64_t lastTransportSample_ = -1;
     int transportDropGraceBlocks_ = 0;

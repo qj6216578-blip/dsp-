@@ -143,6 +143,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout RemoteJSFXProcessor::createP
 
 void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
+    const double prevSr = currentSampleRate_.load();
+    const int prevBs = currentBlockSize_.load();
+    const bool srChanged = std::abs(sampleRate - prevSr) > 1.0;
+    const bool bsChanged = (samplesPerBlock != prevBs);
     currentSampleRate_.store(sampleRate);
     currentBlockSize_.store(samplesPerBlock);
 
@@ -180,13 +184,26 @@ void RemoteJSFXProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 
     reportedLatencySamples_ = -1;
     updateReportedLatency();
-    masterMeter_.reset(sampleRate);
+    if (!meterHoldAfterOffline_ || std::abs(sampleRate - masterMeter_.getSampleRate()) > 1.0)
+    {
+        masterMeter_.reset(sampleRate);
+        meterHoldAfterOffline_ = false;
+        offlineMeterSawAudio_ = false;
+    }
     meterL_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock)), 0.0f);
     meterR_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock)), 0.0f);
     monitorInterleaved_.resize(static_cast<size_t>(juce::jmax(4096, samplesPerBlock) * 2), 0.0f);
-    pendingLocalReload_.store(true);
-    pendingScriptSend_.store(true);
-    scriptSyncedOnConn_.store(false);
+    // v8.31: Skip redundant script re-upload & local reload when REAPER calls
+    // prepareToPlay() entering/exiting offline export on the same connection/SR/BS.
+    const bool epochChanged = (remotejsfx::MultiplexedTransport::instance().getConnectionEpoch() != lastSyncedEpoch_);
+    const bool needScriptResync = srChanged || epochChanged || !scriptConfirmedOnPhone_.load();
+    if (srChanged || bsChanged || needScriptResync)
+        pendingLocalReload_.store(true);
+    if (needScriptResync)
+    {
+        pendingScriptSend_.store(true);
+        scriptSyncedOnConn_.store(false);
+    }
 }
 
 void RemoteJSFXProcessor::updateReportedLatency()
@@ -265,10 +282,32 @@ void RemoteJSFXProcessor::pushMeterAndMonitorPostFx(const juce::AudioBuffer<doub
         }
         if (doMeter)
         {
-            masterMeter_.pushBlock(meterL_.data(), meterR_.data(), numSamples, doMon);
             const int64_t nowMs = juce::Time::currentTimeMillis();
-            if (nowMs - lastMeterSendMs_ >= 35)
+            bool blockHasAudio = false;
+            for (int i = 0; i < numSamples; ++i)
             {
+                if (std::fabs(meterL_[static_cast<size_t>(i)]) > 1e-6f
+                    || std::fabs(meterR_[static_cast<size_t>(i)]) > 1e-6f)
+                {
+                    blockHasAudio = true;
+                    break;
+                }
+            }
+
+            if (isOffline)
+            {
+                if (blockHasAudio && !offlineMeterSawAudio_)
+                {
+                    if (meterHoldAfterOffline_)
+                        masterMeter_.reset(currentSampleRate_.load());
+                    offlineMeterSawAudio_ = true;
+                    meterHoldAfterOffline_ = true;
+                }
+            }
+            else if (offlineMeterSawAudio_)
+            {
+                // Flush the very last offline export frame immediately (bypass 35ms throttle)
+                // so Android locks onto the exact final Integrated LUFS / LRA / True Peak.
                 remotejsfx::MeterFramePayload mf{};
                 if (masterMeter_.consumeFrame(mf))
                 {
@@ -280,6 +319,37 @@ void RemoteJSFXProcessor::pushMeterAndMonitorPostFx(const juce::AudioBuffer<doub
                     mf.vocal_active = vActive ? 1u : 0u;
                     lastMeterSendMs_ = nowMs;
                     mux.sendMeterFrame(mf);
+                }
+                offlineMeterSawAudio_ = false;
+            }
+
+            if (!isOffline && meterHoldAfterOffline_)
+            {
+                if (blockHasAudio)
+                {
+                    // User resumed real playback with audio: unfreeze and meter normally.
+                    meterHoldAfterOffline_ = false;
+                }
+            }
+
+            const bool shouldPush = isOffline ? (offlineMeterSawAudio_ || blockHasAudio) : !meterHoldAfterOffline_;
+            if (shouldPush)
+            {
+                masterMeter_.pushBlock(meterL_.data(), meterR_.data(), numSamples, doMon);
+                if (nowMs - lastMeterSendMs_ >= 35)
+                {
+                    remotejsfx::MeterFramePayload mf{};
+                    if (masterMeter_.consumeFrame(mf))
+                    {
+                        bool vValid = false, vActive = false;
+                        float vDelta = 0.0f;
+                        mux.computeVocalBlend(nowMs, vValid, vActive, vDelta);
+                        if (vValid) mf.flags |= 2u;
+                        mf.vocal_delta_db = vDelta;
+                        mf.vocal_active = vActive ? 1u : 0u;
+                        lastMeterSendMs_ = nowMs;
+                        mux.sendMeterFrame(mf);
+                    }
                 }
             }
         }
@@ -990,6 +1060,7 @@ bool RemoteJSFXProcessor::loadJsfxFile(const juce::File& file)
     {
         std::lock_guard<std::mutex> rlk(rackMutex_);
         ensurePrimaryRackSlotLocked();
+        selectedRackSlot_.store(0, std::memory_order_relaxed);
         rackVersion_.fetch_add(1, std::memory_order_relaxed);
     }
     scriptRetryCount_.store(0);
@@ -2131,8 +2202,15 @@ void RemoteJSFXProcessor::setActiveSlotSliderFromUi(int sliderIndex, float rawVa
         {
             if (sl.subInstanceId == subId)
             {
+                if (!sl.sliderValuesInit)
+                {
+                    const auto metas = parseSliderMetasFromSource(sl.source);
+                    for (int m = 0; m < kMaxSliders; ++m)
+                        if (metas[static_cast<size_t>(m)].active)
+                            sl.sliderValues[static_cast<size_t>(m)] = metas[static_cast<size_t>(m)].defaultVal;
+                    sl.sliderValuesInit = true;
+                }
                 sl.sliderValues[static_cast<size_t>(sliderIndex)] = rawValue;
-                sl.sliderValuesInit = true;
                 break;
             }
         }
