@@ -256,6 +256,8 @@ private:
     std::array<std::vector<double>, 2> offlineDelayBuf_;
     int offlineDelayWritePos_ = 0;
     bool offlineWasActive_ = false;
+    bool offlineAbortedByDisconnect_ = false;
+    bool offlineSeenAudio_ = false;
     bool prevTransportPlaying_ = false;
     int64_t lastTransportSample_ = -1;
     int transportDropGraceBlocks_ = 0;

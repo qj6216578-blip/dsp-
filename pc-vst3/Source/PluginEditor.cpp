@@ -708,8 +708,14 @@ void RemoteJSFXEditor::reloadGfxEffect()
     ysfx_set_block_size(gfxFx_.get(), bs > 0 ? static_cast<uint32_t>(bs) : 2048);
 
     bool usedSanitizer = false;
-    bool loadedOk = ysfx_load_file(gfxFx_.get(), targetFile.getFullPathName().toRawUTF8(), 0);
-    bool gfxOk = loadedOk && ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
+    bool loadedOk = false;
+    bool gfxOk = false;
+    const bool needsProactiveSanitize = scriptSource.contains("comp_selection_old = selection_type");
+    if (!needsProactiveSanitize)
+    {
+        loadedOk = ysfx_load_file(gfxFx_.get(), targetFile.getFullPathName().toRawUTF8(), 0);
+        gfxOk = loadedOk && ysfx_compile(gfxFx_.get(), ysfx_compile_no_serialize);
+    }
     if (!gfxOk)
     {
         // Fallback for REAPER 6/7-only APIs rejected by jpcima/ysfx (e.g. 2-arg slider_automate,
@@ -1292,7 +1298,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.18", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.22", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off

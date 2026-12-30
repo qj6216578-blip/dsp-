@@ -434,6 +434,12 @@ juce::String RemoteJSFXProcessor::sanitizeJsfxForYsfx(const juce::String& src)
     cur = replaceCallWithExpr(cur, "get_host_placement", "0");
     cur = replaceCallWithExpr(cur, "get_host_numchan", "num_ch");
     cur = replaceCallWithExpr(cur, "set_host_numchan", "0");
+
+    // 3. Tukan SumChannel S2 typo: `selection_type` is never assigned (always 0), so
+    //    `comp_selection != comp_selection_old` stays true and calls init_knobs() every @gfx frame
+    //    for any compressor other than Strip Compressor (comp_selection == 0).
+    if (cur.contains("comp_selection_old = selection_type"))
+        cur = cur.replace("comp_selection_old = selection_type", "comp_selection_old = comp_selection");
     return cur;
 }
 
@@ -1144,7 +1150,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     const bool isReverbMode = (scriptVersion_.load(std::memory_order_relaxed) == 0)
                               && !meterOnlyMode_.load(std::memory_order_relaxed)
                               && sandboxEnabled_.load(std::memory_order_relaxed);
-    const bool connReady = mux.isConnected() && (scriptConfirmedOnPhone_.load() || isReverbMode);
+    const bool hasActiveDsp = (scriptVersion_.load(std::memory_order_relaxed) > 0) || isReverbMode;
+    const bool connReady = hasActiveDsp && mux.isConnected() && (scriptConfirmedOnPhone_.load() || isReverbMode);
 
 
     // Sync reverse phone-speaker monitor toggle from Android ONLY on the active '频谱/响度' (meterOnly) bus
@@ -1253,14 +1260,61 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             updateReportedLatency();
     }
 
-    // Reset offline flag cleanly on falling edge so a second export always starts fresh!
-    if (!isOffline && offlineWasActive_)
-        offlineWasActive_ = false;
+    // Reset offline flags cleanly on falling edge so a second export always starts fresh!
+    if (!isOffline)
+    {
+        if (offlineWasActive_) offlineWasActive_ = false;
+        if (offlineAbortedByDisconnect_) offlineAbortedByDisconnect_ = false;
+        if (offlineSeenAudio_) offlineSeenAudio_ = false;
+    }
 
     // --- OFFLINE RENDER: Strictly locked on Android (NO fall-through to online/PC!) ---
     // Sends OFFLINE_PREPARE before block 0 to clear residual tail & warm up CPU.
     // Sandbox Reverb uses 32-bit float (matches internal engine, half AOA packet size).
     // Regular JSFX uses uncompressed 64-bit double.
+    // v8.22: Empty-track fast path during offline export.
+    // Only engage Android offline DSP (and disconnect wait) once the track actually receives non-silent audio
+    // (> -120 dBFS), while still processing all subsequent reverb/delay tail blocks once audio has started.
+    if (isOffline && !offlineSeenAudio_)
+    {
+        const int nIn = buffer.getNumChannels();
+        double maxAbs = 0.0;
+        for (int ch = 0; ch < nIn; ++ch)
+        {
+            const auto* r = buffer.getReadPointer(ch);
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const double a = std::fabs(r[i]);
+                if (a > maxAbs) { maxAbs = a; if (maxAbs > 1e-6) break; }
+            }
+            if (maxAbs > 1e-6) break;
+        }
+        if (maxAbs > 1e-6)
+        {
+            offlineSeenAudio_ = true;
+        }
+        else
+        {
+            // Pure silent track so far: skip Android handshake & never wait if USB is unplugged
+            buffer.clear();
+            activeRouteAndroid_.store(false);
+            pushMeterAndMonitorPostFx(buffer, numSamples, numOut, isOffline);
+            return;
+        }
+    }
+
+    // v8.21: If a prior block in this offline export already aborted due to physical disconnect,
+    // immediately return silence (0 ms wait) so REAPER never hangs 30s per block!
+    if (isOffline && offlineAbortedByDisconnect_ && !mux.isConnected())
+    {
+        buffer.clear();
+        activeRouteAndroid_.store(false);
+        pushMeterAndMonitorPostFx(buffer, numSamples, numOut, isOffline);
+        return;
+    }
+    if (isOffline && offlineAbortedByDisconnect_ && mux.isConnected())
+        offlineAbortedByDisconnect_ = false;
+
     if (isOffline && (connReady || offlineWasActive_))
     {
         if (!offlineWasActive_)
@@ -1301,8 +1355,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
         uint32_t lastEpoch = mux.getConnectionEpoch();
         bool waitingReconn = false;
         int retryCount = 0;
-        // v8.16: Wait through transient AOA/USB drops (up to 30s) so offline export resumes cleanly without writing silence!
-        while (!gotOffline && (juce::Time::currentTimeMillis() - startWaitMs) < 30000)
+        // v8.21: Wait through transient AOA/USB drops (single 5s grace window) so brief glitches resume
+        // cleanly, but if the cable is actually unplugged abort immediately and latch so later blocks don't hang.
+        while (!gotOffline && (juce::Time::currentTimeMillis() - startWaitMs) < 5000)
         {
             const bool readyNow = mux.isConnected() && (scriptConfirmedOnPhone_.load() || isReverbMode);
             if (!readyNow)
@@ -1381,7 +1436,13 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             return;
         }
 
-        // Safety exit only on physical disconnect or 30s hard timeout — NEVER fall through to online/PC!
+        // Safety exit only on physical disconnect or timeout — NEVER fall through to online/PC!
+        // Latch disconnect abort & clear offlineWasActive_ so remaining blocks never re-enter the wait loop.
+        if (!mux.isConnected())
+        {
+            offlineAbortedByDisconnect_ = true;
+            offlineWasActive_ = false;
+        }
         buffer.clear();
         activeRouteAndroid_.store(false);
         {
@@ -1389,7 +1450,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             exportWarning_ = "Offline export interrupted: phone disconnected or timed out.";
         }
         RJ_LOG("OFFLINE_ABORT", "inst=" + juce::String(instanceId_) + " seq=" + juce::String(curSeq)
-            + " conn=" + juce::String(mux.isConnected() ? 1 : 0));
+            + " conn=" + juce::String(mux.isConnected() ? 1 : 0)
+            + " latched=" + juce::String(offlineAbortedByDisconnect_ ? 1 : 0));
         return;
     }
 

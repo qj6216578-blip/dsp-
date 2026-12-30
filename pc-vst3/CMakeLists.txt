@@ -4,7 +4,7 @@ if(APPLE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "Minimum macOS deployment version")
 endif()
 
-project(RemoteJSFX VERSION 0.8.18)
+project(RemoteJSFX VERSION 0.8.22)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -27,7 +27,7 @@ set(YSFX_PLUGIN OFF CACHE BOOL "" FORCE)
 set(YSFX_GFX ON CACHE BOOL "" FORCE)
 FetchContent_Declare(
     ysfx
-    GIT_REPOSITORY https://github.com/jpcima/ysfx.git
+    GIT_REPOSITORY https://github.com/JoepVanlier/ysfx.git
     GIT_TAG master
     GIT_SHALLOW TRUE
 )
