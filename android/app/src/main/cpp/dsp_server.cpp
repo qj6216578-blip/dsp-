@@ -27,12 +27,24 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "protocol.h"
 #include "wire_codec.h"
 #include "audio_codecs.h"
+
+// Auto-adapt between 3-arg and 4-arg ysfx_slider_set_value across ysfx revisions
+template <typename Fn>
+inline void rjfxCallSliderSetValue(Fn fn, ysfx_t* fx, uint32_t index, ysfx_real value, bool notify) {
+    if constexpr (std::is_invocable_v<Fn, ysfx_t*, uint32_t, ysfx_real, bool>) {
+        fn(fx, index, value, notify);
+    } else {
+        (void)notify;
+        fn(fx, index, value);
+    }
+}
 #include "ysfx.h"
 #include "SandboxReverbEngine.h"
 
@@ -814,7 +826,7 @@ void handleMuxConnection(int fd) {
             auto inst = getOrCreateInstance(hdr.instance_id);
             auto* p = reinterpret_cast<const remotejsfx::SetParamPayload*>(payload.data());
             std::lock_guard<std::mutex> ilock(inst->mutex);
-            if (inst->fx) ysfx_slider_set_value(inst->fx.get(), p->slider_index, p->value, true);
+            if (inst->fx) rjfxCallSliderSetValue(&ysfx_slider_set_value, inst->fx.get(), p->slider_index, p->value, true);
         } else if (type == remotejsfx::MsgType::Heartbeat) {
             decayIfIdle();
             remotejsfx::HeartbeatResPayload hb{};
