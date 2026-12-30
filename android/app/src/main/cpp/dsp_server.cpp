@@ -814,7 +814,7 @@ void handleMuxConnection(int fd) {
             auto inst = getOrCreateInstance(hdr.instance_id);
             auto* p = reinterpret_cast<const remotejsfx::SetParamPayload*>(payload.data());
             std::lock_guard<std::mutex> ilock(inst->mutex);
-            if (inst->fx) ysfx_slider_set_value(inst->fx.get(), p->slider_index, p->value);
+            if (inst->fx) ysfx_slider_set_value(inst->fx.get(), p->slider_index, p->value, true);
         } else if (type == remotejsfx::MsgType::Heartbeat) {
             decayIfIdle();
             remotejsfx::HeartbeatResPayload hb{};

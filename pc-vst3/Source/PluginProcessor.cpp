@@ -513,7 +513,7 @@ void RemoteJSFXProcessor::reloadLocalFx()
         // Push saved slider values BEFORE ysfx_init so @init & initial @slider see exact saved state
         for (int i = 0; i < kMaxSliders; ++i)
             ysfx_slider_set_value(localFx_.get(), static_cast<uint32_t>(i),
-                                  static_cast<double>(getSliderRawValue(i)));
+                                  static_cast<double>(getSliderRawValue(i)), true);
         ysfx_init(localFx_.get());
     }
     else
@@ -1057,7 +1057,7 @@ void RemoteJSFXProcessor::processLocalDouble(const double* const* inChs, double*
     {
         if (localParamDirty_[static_cast<size_t>(i)].exchange(false))
             ysfx_slider_set_value(localFx_.get(), static_cast<uint32_t>(i),
-                                  static_cast<double>(getSliderRawValue(i)));
+                                  static_cast<double>(getSliderRawValue(i)), true);
     }
 
     const double* ins[4] = { inChs[0], inChs[1], numCh > 2 ? inChs[2] : inChs[0], numCh > 3 ? inChs[3] : inChs[1] };

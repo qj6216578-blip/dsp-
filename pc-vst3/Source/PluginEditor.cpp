@@ -753,7 +753,7 @@ void RemoteJSFXEditor::reloadGfxEffect()
         // v8.14: Initialize @init with the ACTIVE Rack slot's own sliders, never the primary slot's!
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
             ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
-                                  static_cast<ysfx_real>(processor_.getActiveSlotSliderRawValue(i)));
+                                  static_cast<ysfx_real>(processor_.getActiveSlotSliderRawValue(i)), false);
         ysfx_init(gfxFx_.get());
         hasGfx_ = ysfx_has_section(gfxFx_.get(), ysfx_section_gfx);
     }
@@ -762,7 +762,7 @@ void RemoteJSFXEditor::reloadGfxEffect()
     {
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
             ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i),
-                                  static_cast<ysfx_real>(processor_.getActiveSlotSliderRawValue(i)));
+                                  static_cast<ysfx_real>(processor_.getActiveSlotSliderRawValue(i)), false);
 
         uint32_t dim[2] = { 0, 0 };
         ysfx_get_gfx_dim(gfxFx_.get(), dim);
@@ -855,7 +855,7 @@ void RemoteJSFXEditor::rebuildParamRows()
                     float rawVal = metaCopy.minVal + static_cast<float>(sIdx);
                     processor_.setActiveSlotSliderFromUi(idx, rawVal);
                     if (gfxFx_)
-                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(idx), static_cast<ysfx_real>(rawVal));
+                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(idx), static_cast<ysfx_real>(rawVal), false);
                 }
             };
             paramContainer_.addAndMakeVisible(row->combo.get());
@@ -916,7 +916,7 @@ void RemoteJSFXEditor::rebuildParamRows()
                     const float rawVal = static_cast<float>(slPtr->getValue());
                     processor_.setActiveSlotSliderFromUi(idx, rawVal);
                     if (gfxFx_)
-                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(idx), static_cast<ysfx_real>(rawVal));
+                        ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(idx), static_cast<ysfx_real>(rawVal), false);
                 };
                 row->slider->updateText();
             }
@@ -1140,7 +1140,7 @@ void RemoteJSFXEditor::timerCallback()
                 const double tol = std::max(1e-4, range * 2e-4);
                 if (std::abs(curVal - procVal) > tol)
                 {
-                    ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i), procVal);
+                    ysfx_slider_set_value(gfxFx_.get(), static_cast<uint32_t>(i), procVal, false);
                     preRunSliders[static_cast<size_t>(i)] = procVal;
                 }
             }
@@ -1236,7 +1236,8 @@ void RemoteJSFXEditor::timerCallback()
             inGfxRun_ = false;
         }
 
-        uint64_t changed = ysfx_fetch_slider_changes(gfxFx_.get()) | ysfx_fetch_slider_automations(gfxFx_.get());
+        const uint64_t changed0 = ysfx_fetch_slider_changes(gfxFx_.get(), 0) | ysfx_fetch_slider_automations(gfxFx_.get(), 0);
+        const uint64_t changed1 = ysfx_fetch_slider_changes(gfxFx_.get(), 1) | ysfx_fetch_slider_automations(gfxFx_.get(), 1);
         for (int i = 0; i < RemoteJSFXProcessor::kMaxSliders; ++i)
         {
             const ysfx_real val = ysfx_slider_get_value(gfxFx_.get(), static_cast<uint32_t>(i));
@@ -1244,7 +1245,8 @@ void RemoteJSFXEditor::timerCallback()
             const double range = std::max(0.0, static_cast<double>(sm.maxVal - sm.minVal));
             const double tol = std::max(1e-4, range * 2e-4);
             const bool directMoved = uiActive && (std::abs(val - preRunSliders[static_cast<size_t>(i)]) > tol);
-            const bool bitChanged = (i < 64) && ((changed & (uint64_t(1) << i)) != 0);
+            const uint64_t groupMask = (i < 64) ? changed0 : changed1;
+            const bool bitChanged = (i < 128) && ((groupMask & (uint64_t(1) << (i & 63))) != 0);
             if (bitChanged || directMoved)
             {
                 processor_.setActiveSlotSliderFromUi(i, static_cast<float>(val));
@@ -1298,7 +1300,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.22", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.23", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
