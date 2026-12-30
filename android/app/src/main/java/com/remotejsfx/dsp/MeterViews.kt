@@ -325,9 +325,6 @@ class LoudnessRadarView(context: Context) : View(context) {
     private var cachedTlGrad: LinearGradient? = null
     private var cachedTlKey = ""
     private val lastTimelineRect = RectF()
-    private val lastRadarCardRect = RectF()
-    private val lastTimelineCardRect = RectF()
-    private var timelinePrimary = false
     private var inspectTimelineFrac = -1f // 0..1 when user taps/drags timeline
     private val hideTimelineProbeRunnable = Runnable {
         if (inspectTimelineFrac >= 0f) {
@@ -524,20 +521,6 @@ class LoudnessRadarView(context: Context) : View(context) {
                         return true
                     }
                 }
-                if (width > height) {
-                    if (!timelinePrimary && lastTimelineCardRect.contains(event.x, event.y)) {
-                        timelinePrimary = true
-                        inspectTimelineFrac = -1f
-                        invalidate()
-                        return true
-                    }
-                    if (timelinePrimary && lastRadarCardRect.contains(event.x, event.y)) {
-                        timelinePrimary = false
-                        inspectTimelineFrac = -1f
-                        invalidate()
-                        return true
-                    }
-                }
                 if (lastTimelineRect.contains(event.x, event.y) && timelineCount > 1) {
                     removeCallbacks(hideTimelineProbeRunnable)
                     inspectTimelineFrac = ((event.x - lastTimelineRect.left) / max(1f, lastTimelineRect.width())).coerceIn(0f, 1f)
@@ -589,47 +572,24 @@ class LoudnessRadarView(context: Context) : View(context) {
         val isLandscape = w > h
         if (isLandscape) {
             val pad = max(12f, h * 0.03f)
-            if (!timelinePrimary) {
-                val leftW = w * 0.38f
-                val pillsH = max(34f, h * 0.11f)
-                val radarCx = leftW * 0.5f
-                val radarCy = (h - pillsH - pad) * 0.5f + pad * 0.3f
-                val radarR = min(leftW * 0.43f, (h - pillsH - pad * 2f) * 0.46f)
-                lastRadarCardRect.set(pad, pad, leftW, h - pad)
-                drawFrostedCard(canvas, lastRadarCardRect, 16f, pal, cardBgPaint, cardStrokePaint)
-                drawRadar(canvas, radarCx + pad * 0.35f, radarCy, radarR * 0.94f)
-                drawPeriodPills(canvas, pad + 10f, h - pillsH - pad * 0.75f, leftW - pad - 20f, pillsH * 0.72f)
+            val leftW = w * 0.38f
+            val pillsH = max(34f, h * 0.11f)
+            val radarCx = leftW * 0.5f
+            val radarCy = (h - pillsH - pad) * 0.5f + pad * 0.3f
+            val radarR = min(leftW * 0.43f, (h - pillsH - pad * 2f) * 0.46f)
+            scratchRect.set(pad, pad, leftW, h - pad)
+            drawFrostedCard(canvas, scratchRect, 16f, pal, cardBgPaint, cardStrokePaint)
+            drawRadar(canvas, radarCx + pad * 0.35f, radarCy, radarR * 0.94f)
+            drawPeriodPills(canvas, pad + 10f, h - pillsH - pad * 0.75f, leftW - pad - 20f, pillsH * 0.72f)
 
-                val rightLeft = leftW + pad * 0.6f
-                val rightW = w - rightLeft - pad
-                val cardH = max(62f, min(86f, h * 0.20f))
-                drawCompactMetricRow(canvas, rightLeft, pad, rightW, cardH)
+            val rightLeft = leftW + pad * 0.6f
+            val rightW = w - rightLeft - pad
+            val cardH = max(62f, min(86f, h * 0.20f))
+            drawCompactMetricRow(canvas, rightLeft, pad, rightW, cardH)
 
-                val tlTop = pad + cardH + pad * 0.8f
-                val tlH = h - tlTop - pad
-                lastTimelineCardRect.set(rightLeft, tlTop, rightLeft + rightW, tlTop + tlH)
-                drawGlobalTimeline(canvas, rightLeft, tlTop, rightW, tlH)
-            } else {
-                // Swapped: Global Loudness Timeline on the large left pane, Radar + cards on the right
-                val leftW = w * 0.62f
-                val cardH = max(62f, min(86f, h * 0.20f))
-                val rightLeft = leftW + pad * 0.6f
-                val rightW = w - rightLeft - pad
-
-                drawCompactMetricRow(canvas, rightLeft, pad, rightW, cardH)
-
-                lastTimelineCardRect.set(pad, pad, leftW, h - pad)
-                drawGlobalTimeline(canvas, pad, pad, leftW - pad, h - pad * 2f)
-
-                val radarTop = pad + cardH + pad * 0.8f
-                val radarH = h - radarTop - pad
-                val pillsH = max(30f, min(38f, radarH * 0.14f))
-                lastRadarCardRect.set(rightLeft, radarTop, w - pad, h - pad)
-                drawFrostedCard(canvas, lastRadarCardRect, 16f, pal, cardBgPaint, cardStrokePaint)
-                val radarR = min(rightW * 0.41f, (radarH - pillsH - pad) * 0.46f)
-                drawRadar(canvas, lastRadarCardRect.centerX(), radarTop + (radarH - pillsH) * 0.5f, radarR)
-                drawPeriodPills(canvas, rightLeft + 10f, h - pillsH - pad * 0.7f, rightW - 20f, pillsH * 0.78f)
-            }
+            val tlTop = pad + cardH + pad * 0.8f
+            val tlH = h - tlTop - pad
+            drawGlobalTimeline(canvas, rightLeft, tlTop, rightW, tlH)
         } else {
             val pad = 16f
             val pillsH = 44f

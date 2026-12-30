@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.res.Configuration
 import android.content.Intent
 import android.graphics.Color
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.drawable.GradientDrawable
 import android.graphics.Typeface
 import android.hardware.usb.UsbAccessory
@@ -88,6 +90,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pazView: PazAnalyzerView
     private lateinit var sandboxView: SandboxReverbView
     private lateinit var rootLayoutView: LinearLayout
+    private lateinit var meterHostView: FrameLayout
+    private var isMenuOpen = false
+    private var activeMenuPopup: PopupWindow? = null
+    private var menuDimOverlay: View? = null
     private lateinit var topBarView: LinearLayout
     private var sysInsetTop = 0
     private var sysInsetLeft = 0
@@ -276,7 +282,7 @@ class MainActivity : AppCompatActivity() {
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v8.17 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v8.18 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
@@ -672,7 +678,7 @@ class MainActivity : AppCompatActivity() {
         stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
-            text = "RemoteJSFX v8.17 详情"
+            text = "RemoteJSFX v8.18 详情"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8B949E"))
@@ -741,6 +747,7 @@ class MainActivity : AppCompatActivity() {
         meterHost.addView(radarView)
         meterHost.addView(pazView)
         meterHost.addView(sandboxView)
+        meterHostView = meterHost
 
         // 4. Bottom 1-click Phone Speaker Monitor bar + independent volume slider
         val bottomBar = LinearLayout(this).apply {
@@ -827,17 +834,67 @@ class MainActivity : AppCompatActivity() {
 
 
 
+    private fun applyMenuFocusEffect() {
+        if (!::meterHostView.isInitialized) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val blur = RenderEffect.createBlurEffect(22f, 22f, Shader.TileMode.CLAMP)
+            radarView.setRenderEffect(blur)
+            pazView.setRenderEffect(blur)
+            sandboxView.setRenderEffect(blur)
+        }
+        if (menuDimOverlay == null) {
+            val scrim = View(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(Color.parseColor(if (isDarkUi) "#59080C12" else "#3D0F172A"))
+                alpha = 0f
+                isClickable = false
+                isFocusable = false
+            }
+            meterHostView.addView(scrim)
+            menuDimOverlay = scrim
+            scrim.animate().alpha(1f).setDuration(150L).setInterpolator(DecelerateInterpolator()).start()
+        } else {
+            menuDimOverlay?.apply {
+                animate().cancel()
+                setBackgroundColor(Color.parseColor(if (isDarkUi) "#59080C12" else "#3D0F172A"))
+                animate().alpha(1f).setDuration(120L).setInterpolator(DecelerateInterpolator()).start()
+            }
+        }
+    }
+
+    private fun clearMenuFocusEffect() {
+        isMenuOpen = false
+        activeMenuPopup = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (::radarView.isInitialized) radarView.setRenderEffect(null)
+            if (::pazView.isInitialized) pazView.setRenderEffect(null)
+            if (::sandboxView.isInitialized) sandboxView.setRenderEffect(null)
+        }
+        val scrim = menuDimOverlay
+        menuDimOverlay = null
+        if (scrim != null) {
+            scrim.animate().cancel()
+            scrim.animate().alpha(0f).setDuration(120L).withEndAction {
+                if (::meterHostView.isInitialized) meterHostView.removeView(scrim)
+            }.start()
+        }
+    }
+
     private fun showMacGlassMenu(anchor: View) {
+        activeMenuPopup?.dismiss()
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dp(14).toFloat()
-                setColor(Color.parseColor(if (isDarkUi) "#CC141B26" else "#CCEBF0F5"))
-                setStroke(dp(1), Color.parseColor(if (isDarkUi) "#55E2E8F0" else "#BBFFFFFF"))
+                setColor(Color.parseColor(if (isDarkUi) "#D8161E2B" else "#DCF0F4F8"))
+                setStroke(dp(1), Color.parseColor(if (isDarkUi) "#66FFFFFF" else "#CCFFFFFF"))
             }
-            elevation = dp(12).toFloat()
+            elevation = dp(14).toFloat()
         }
         val items = mutableListOf<Triple<String, Boolean, () -> Unit>>()
         items.add(Triple("雷达响度", activeTab == 0) { switchTab(0) })
@@ -933,7 +990,19 @@ class MainActivity : AppCompatActivity() {
         val wmAvail = pw.getMaxAvailableHeight(anchor, dp(4), true) - dp(12)
         val finalMaxH = minOf(availBelow, wmAvail.coerceAtLeast(dp(120)))
         pw.height = box.measuredHeight.coerceAtMost(finalMaxH)
+        pw.setOnDismissListener {
+            clearMenuFocusEffect()
+            if (!isFinishing && !isDestroyed) {
+                handler.removeCallbacks(meterPollRunnable)
+                handler.post(meterPollRunnable)
+            }
+        }
         pwRef = pw
+        activeMenuPopup = pw
+        isMenuOpen = true
+        applyMenuFocusEffect()
+        handler.removeCallbacks(meterPollRunnable)
+        handler.post(meterPollRunnable)
         pw.showAsDropDown(anchor, -dp(188), dp(4))
     }
 
@@ -1036,8 +1105,9 @@ class MainActivity : AppCompatActivity() {
             hideSystemNavBar()
             handler.removeCallbacks(meterPollRunnable)
             handler.post(meterPollRunnable)
-        } else {
-            // Pause 60 FPS meter redraws immediately when system swipe-home gesture takes focus
+        } else if (!isMenuOpen) {
+            // Pause 60 FPS meter redraws when system swipe-home gesture takes focus,
+            // but keep live blurred meters running while the in-app frosted menu is open.
             handler.removeCallbacks(meterPollRunnable)
         }
     }
@@ -1239,6 +1309,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        activeMenuPopup?.dismiss()
+        clearMenuFocusEffect()
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(meterPollRunnable)
     }
