@@ -284,7 +284,7 @@ class MainActivity : AppCompatActivity() {
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v8.32 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v8.33 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
@@ -340,7 +340,7 @@ class MainActivity : AppCompatActivity() {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
-                    .setBufferSizeInBytes(if (awayMode) max(minBuf * 4, 48000 * 2 * 4) else max(minBuf * 3, 48000 * 2 * 4 / 5)) // v8.32: ~1.0s jitter buffer in Away mode
+                    .setBufferSizeInBytes(if (awayMode) max(minBuf * 4, 48000 * 2 * 4) else max(minBuf * 3, 48000 * 2 * 4 / 5)) // v8.33: ~1.0s jitter buffer in Away mode
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
             } catch (_: Throwable) {
@@ -357,7 +357,7 @@ class MainActivity : AppCompatActivity() {
                     val got = pullMonitorAudio(buf)
                     if (got > 0) {
                         val vol = monitorVolume
-                        // v8.32: Smooth 32-sample fade-in after underrun to prevent Wi-Fi clicks/pops
+                        // v8.33: Smooth 32-sample fade-in after underrun to prevent Wi-Fi clicks/pops
                         val fadeFrames = if (wasUnderrun && awayMode) minOf(32, got / 2) else 0
                         if (vol != 1f || fadeFrames > 0) {
                             for (i in 0 until got) {
@@ -688,7 +688,7 @@ class MainActivity : AppCompatActivity() {
         stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
-            text = "RemoteJSFX v8.32 详情"
+            text = "RemoteJSFX v8.33 详情"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8B949E"))

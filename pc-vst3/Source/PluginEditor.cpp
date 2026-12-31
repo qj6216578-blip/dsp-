@@ -358,7 +358,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     targetHostEditor_.setFont(juce::Font(juce::FontOptions(12.0f)));
     targetHostEditor_.setJustification(juce::Justification::centredLeft);
     addAndMakeVisible(loadButton_);
-    // v8.32: Visual JSFX Browser overlay (single library folder + incremental scan + auto-cached @gfx thumbnails)
+    // v8.33: Visual JSFX Browser overlay (single library folder + incremental scan + auto-cached @gfx thumbnails)
     addChildComponent(jsfxBrowser_);
     jsfxBrowser_.onClose = [this] { jsfxBrowser_.setVisible(false); };
     jsfxBrowser_.onSelectLoad = [this](const juce::File& file) {
@@ -386,7 +386,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         jsfxBrowser_.openAndRefresh();
     };
 
-    // v8.32: Wi-Fi Listen-Only ("Away") toggle button
+    // v8.33: Wi-Fi Listen-Only ("Away") toggle button
     addAndMakeVisible(awayButton_);
     awayButton_.setTooltip("Wi-Fi Listen-Only Mode: pause heavy DSP offloading while away from desk");
     awayButton_.setToggleState(processor_.isListenOnlyMode(), juce::dontSendNotification);
@@ -1346,7 +1346,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.32", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.33", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off

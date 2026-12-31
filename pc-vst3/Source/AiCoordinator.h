@@ -1106,7 +1106,7 @@ private:
         getPluginDbFile().replaceWithText(txt);
     }
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::unordered_map<uint32_t, TrackEntry> tracks_;
     std::unordered_map<int, PhoneEntry> phones_;
     struct PluginCostFp { float medianMs = 0.0f; float p95Ms = 0.0f; int samples = 0; };
