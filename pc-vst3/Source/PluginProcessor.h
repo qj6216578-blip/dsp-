@@ -124,6 +124,8 @@ public:
     void clearExportWarning();
 
     void setMeterOnlyMode(bool enabled);
+    void setListenOnlyMode(bool enabled);
+    bool isListenOnlyMode() const;
     void updateReportedLatency();
     bool isMeterOnlyMode() const { return meterOnlyMode_.load(std::memory_order_relaxed); }
     uint32_t getInstanceId() const { return instanceId_; }

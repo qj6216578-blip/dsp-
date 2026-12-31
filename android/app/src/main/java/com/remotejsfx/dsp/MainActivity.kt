@@ -140,6 +140,8 @@ class MainActivity : AppCompatActivity() {
     // 1-click Phone Speaker Monitor (AudioTrack float32 stereo 48kHz)
     @Volatile private var monitorPlaying = false
     @Volatile private var monitorVolume = 1.0f
+    @Volatile private var awayMode = false
+    private lateinit var awayToggleBtn: Button
     private var monitorThread: Thread? = null
     @Volatile private var sandboxAudioPlaying = false
     @Volatile private var sandboxAuditionUntilMs = 0L
@@ -282,7 +284,7 @@ class MainActivity : AppCompatActivity() {
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v8.31 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v8.32 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
@@ -338,7 +340,7 @@ class MainActivity : AppCompatActivity() {
                             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                             .build()
                     )
-                    .setBufferSizeInBytes(max(minBuf * 3, 48000 * 2 * 4 / 5)) // ~200ms jitter-safe buffer
+                    .setBufferSizeInBytes(if (awayMode) max(minBuf * 4, 48000 * 2 * 4) else max(minBuf * 3, 48000 * 2 * 4 / 5)) // v8.32: ~1.0s jitter buffer in Away mode
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build()
             } catch (_: Throwable) {
@@ -350,13 +352,21 @@ class MainActivity : AppCompatActivity() {
             try {
                 track.play()
                 val buf = FloatArray(2048) // 1024 stereo frames (~21.3ms)
+                var wasUnderrun = false
                 while (monitorPlaying) {
                     val got = pullMonitorAudio(buf)
                     if (got > 0) {
                         val vol = monitorVolume
-                        if (vol != 1f) {
-                            for (i in 0 until got) buf[i] = (buf[i] * vol).coerceIn(-1f, 1f)
+                        // v8.32: Smooth 32-sample fade-in after underrun to prevent Wi-Fi clicks/pops
+                        val fadeFrames = if (wasUnderrun && awayMode) minOf(32, got / 2) else 0
+                        if (vol != 1f || fadeFrames > 0) {
+                            for (i in 0 until got) {
+                                val frameIdx = i / 2
+                                val g = if (fadeFrames > 0 && frameIdx < fadeFrames) frameIdx.toFloat() / fadeFrames else 1f
+                                buf[i] = (buf[i] * vol * g).coerceIn(-1f, 1f)
+                            }
                         }
+                        wasUnderrun = false
                         var written = 0
                         while (written < got && monitorPlaying) {
                             val w = track.write(buf, written, got - written, AudioTrack.WRITE_BLOCKING)
@@ -364,7 +374,7 @@ class MainActivity : AppCompatActivity() {
                             written += w
                         }
                     } else {
-                        // Gentle poll without resetting or stalling playback between DAW blocks
+                        wasUnderrun = true
                         Thread.sleep(4)
                     }
                 }
@@ -678,7 +688,7 @@ class MainActivity : AppCompatActivity() {
         stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
-            text = "RemoteJSFX v8.31 详情"
+            text = "RemoteJSFX v8.32 详情"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8B949E"))
@@ -790,7 +800,21 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#21262D"))
             setOnClickListener { radarView.resetHistory() }
         }
+        awayToggleBtn = Button(this).apply {
+            text = "离席"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.parseColor("#21262D"))
+            setOnClickListener {
+                awayMode = !awayMode
+                text = if (awayMode) "离席: 开" else "离席"
+                setBackgroundColor(Color.parseColor(if (awayMode) "#1F6FEB" else "#21262D"))
+                if (monitorPlaying) { stopMonitorAudio(); startMonitorAudio() }
+                else if (awayMode) { startMonitorAudio() }
+            }
+        }
         bottomBar.addView(spkToggleBtn)
+        bottomBar.addView(awayToggleBtn)
         bottomBar.addView(volLabel)
         bottomBar.addView(volSeek)
         bottomBar.addView(resetBtn)

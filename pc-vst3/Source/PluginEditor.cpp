@@ -358,27 +358,40 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     targetHostEditor_.setFont(juce::Font(juce::FontOptions(12.0f)));
     targetHostEditor_.setJustification(juce::Justification::centredLeft);
     addAndMakeVisible(loadButton_);
+    // v8.32: Visual JSFX Browser overlay (single library folder + incremental scan + auto-cached @gfx thumbnails)
+    addChildComponent(jsfxBrowser_);
+    jsfxBrowser_.onClose = [this] { jsfxBrowser_.setVisible(false); };
+    jsfxBrowser_.onSelectLoad = [this](const juce::File& file) {
+        if (!file.existsAsFile()) return;
+        jsfxBrowser_.setVisible(false);
+        forceReverbView_ = false;
+        reverbButton_.setToggleState(false, juce::dontSendNotification);
+        processor_.setSandboxEnabled(false);
+        processor_.loadJsfxFile(file);
+        thumbCaptureTicks_ = 16; // ~480ms auto-snapshot once @gfx settles
+        reloadGfxEffect();
+        rebuildParamRows();
+        updateEditorLayoutSize();
+    };
+    jsfxBrowser_.onSelectAddToRack = [this](const juce::File& file) {
+        if (!file.existsAsFile()) return;
+        jsfxBrowser_.setVisible(false);
+        processor_.addRackSlotFromFile(file);
+        thumbCaptureTicks_ = 16;
+        resized();
+        rackChainBar_.repaint();
+    };
     loadButton_.onClick = [this] {
-        juce::Component::SafePointer<RemoteJSFXEditor> safeThis(this);
-        fileChooser_ = std::make_unique<juce::FileChooser>(
-            "Select a JSFX script", juce::File(), "*");
-        fileChooser_->launchAsync(
-            juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-            [safeThis](const juce::FileChooser& fc) {
-                if (safeThis == nullptr)
-                    return;
-                auto file = fc.getResult();
-                if (file.existsAsFile())
-                {
-                    safeThis->forceReverbView_ = false;
-                    safeThis->reverbButton_.setToggleState(false, juce::dontSendNotification);
-                    safeThis->processor_.setSandboxEnabled(false);
-                    safeThis->processor_.loadJsfxFile(file);
-                    safeThis->reloadGfxEffect();
-                    safeThis->rebuildParamRows();
-                    safeThis->updateEditorLayoutSize();
-                }
-            });
+        jsfxBrowser_.setBounds(contentRect_.isEmpty() ? getLocalBounds().reduced(8) : contentRect_);
+        jsfxBrowser_.openAndRefresh();
+    };
+
+    // v8.32: Wi-Fi Listen-Only ("Away") toggle button
+    addAndMakeVisible(awayButton_);
+    awayButton_.setTooltip("Wi-Fi Listen-Only Mode: pause heavy DSP offloading while away from desk");
+    awayButton_.setToggleState(processor_.isListenOnlyMode(), juce::dontSendNotification);
+    awayButton_.onClick = [this] {
+        processor_.setListenOnlyMode(awayButton_.getToggleState());
     };
 
     lockButton_.setToggleState(RemoteJSFXProcessor::isGlobalExportLocked(), juce::dontSendNotification);
@@ -955,6 +968,20 @@ void RemoteJSFXEditor::updateEditorLayoutSize()
 
 void RemoteJSFXEditor::timerCallback()
 {
+    if (thumbCaptureTicks_ > 0)
+    {
+        if (--thumbCaptureTicks_ == 0 && hasGfx_ && gfxCanvas_.isVisible()
+            && gfxCanvas_.getWidth() > 40 && gfxCanvas_.getHeight() > 30)
+        {
+            auto sp = processor_.getLoadedScriptPath();
+            if (sp.isNotEmpty())
+            {
+                auto snap = gfxCanvas_.createComponentSnapshot(gfxCanvas_.getLocalBounds());
+                remotejsfx::JsfxLibraryIndex::instance().saveSnapshotIfMissing(sp, snap);
+            }
+        }
+    }
+    awayButton_.setToggleState(processor_.isListenOnlyMode(), juce::dontSendNotification);
     sandboxPanel_.pushAudioEnergy(processor_.takeInputEnvL(), processor_.takeInputEnvR());
     remotejsfx::SandboxParamsPayload rSp{};
     if (remotejsfx::MultiplexedTransport::instance().pollRemoteSandboxParams(lastRemoteSandboxSeq_, rSp))
@@ -1319,7 +1346,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.31", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        g.drawText("v8.32", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off
@@ -1612,6 +1639,8 @@ void RemoteJSFXEditor::resized()
     top.removeFromRight(4);
     meterButton_.setBounds(top.removeFromRight(60));
     top.removeFromRight(8);
+    awayButton_.setBounds(top.removeFromRight(52));
+    top.removeFromRight(4);
     codecCombo_.setBounds(top.removeFromRight(64));
     top.removeFromRight(6);
     applyHostButton_.setBounds(top.removeFromRight(54));
@@ -1641,6 +1670,7 @@ void RemoteJSFXEditor::resized()
         area.removeFromTop(10);
     }
     contentRect_ = area;
+    if (jsfxBrowser_.isVisible()) jsfxBrowser_.setBounds(area);
 
     int rowCount = static_cast<int>(paramRows_.size());
     const bool showSandbox = forceReverbView_;

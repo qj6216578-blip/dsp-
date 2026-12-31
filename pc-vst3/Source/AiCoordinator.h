@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <JuceHeader.h>
 #include "DiagnosticLog.h"
 #include <algorithm>
@@ -161,13 +162,78 @@ public:
         }
     }
 
+    // v8.32: Scene-semantic isolation & Wi-Fi Listen-Only Mode
+    void setListenOnlyMode(bool enabled)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        listenOnlyMode_ = enabled;
+    }
+    bool isListenOnlyMode() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return listenOnlyMode_;
+    }
+    void reportOfflineActivity(int port, bool entering, int64_t nowMs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = phones_[port];
+        if (!entering)
+        {
+            dev.lastOfflineEndMs = nowMs;
+            dev.playbackWakeGraceUntilMs = std::max(dev.playbackWakeGraceUntilMs, nowMs + 2500);
+        }
+    }
+    void reportTransportSeek(int port, int64_t nowMs)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = phones_[port];
+        dev.lastTransportSeekMs = nowMs;
+        dev.playbackWakeGraceUntilMs = std::max(dev.playbackWakeGraceUntilMs, nowMs + 1200);
+    }
+    void reportPluginCost(const juce::String& scriptKey, float costMs)
+    {
+        if (scriptKey.isEmpty() || !(costMs > 0.0f && std::isfinite(costMs))) return;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& fp = pluginCostMap_[scriptKey];
+        if (fp.samples == 0) { fp.medianMs = costMs; fp.p95Ms = costMs; }
+        else
+        {
+            fp.medianMs = fp.medianMs * 0.90f + costMs * 0.10f;
+            fp.p95Ms = (costMs > fp.p95Ms) ? (fp.p95Ms * 0.70f + costMs * 0.30f)
+                                           : (fp.p95Ms * 0.985f + costMs * 0.015f);
+        }
+        ++fp.samples;
+    }
+
+    static float calcPercentile(const float* buf, int count, float pct)
+    {
+        if (count <= 0) return 0.0f;
+        float tmp[32];
+        const int n = std::min(count, 32);
+        for (int i = 0; i < n; ++i) tmp[i] = buf[i];
+        std::sort(tmp, tmp + n);
+        const int idx = std::max(0, std::min(n - 1, static_cast<int>(pct * (n - 1) + 0.5f)));
+        return tmp[idx];
+    }
+
     // v6.3 BBR-style closed-loop RTT/BW estimator + deadlock-free recovery/probing.
     void reportStableBlock(int port, float rttMs, float budgetMs, float curBandwidthMBs)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& dev = phones_[port];
         const int64_t nowMs = juce::Time::currentTimeMillis();
-        const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs || nowMs < dev.playbackWakeGraceUntilMs);
+        const bool inOfflineCooldown = (dev.lastOfflineEndMs > 0 && (nowMs - dev.lastOfflineEndMs) < 2500);
+        const bool inSeekGrace = (dev.lastTransportSeekMs > 0 && (nowMs - dev.lastTransportSeekMs) < 1200);
+        const bool inGrace = (nowMs < dev.scriptLoadGraceUntilMs || nowMs < dev.playbackWakeGraceUntilMs || inOfflineCooldown || inSeekGrace);
+        if (inOfflineCooldown) return; // v8.32: never pollute EWMA/maxGoodBW with offline export burst
+        if (!inGrace && curBandwidthMBs > 0.1f && curBandwidthMBs < 100.0f)
+        {
+            dev.recentBws[dev.histIdx] = curBandwidthMBs;
+            if (rttMs > 0.5f && rttMs < 500.0f) dev.recentRtts[dev.histIdx] = rttMs;
+            dev.recentLoads[dev.histIdx] = dev.ewmaLoad;
+            dev.histIdx = (dev.histIdx + 1) % 32;
+            if (dev.histCount < 32) ++dev.histCount;
+        }
 
         if (rttMs > 0.5f && rttMs < 500.0f && !(inGrace && rttMs > 120.0f))
         {
@@ -213,10 +279,11 @@ public:
         // Track BBR-style verified healthy bandwidth (maxGoodBW) when queuing delay stays low.
         const float bwCap = maxBwCap(dev.isAoaLink);
         const float baseBw = defaultBaseBw(dev.isAoaLink);
-        if (!inGrace && margin > budgetMs * 0.25f && ewmaQDelay < 40.0f
-            && dev.tripStreak == 0 && dev.ewmaBandwidthMBs > dev.maxGoodBW)
+        const float p90Bw = (dev.histCount >= 8) ? calcPercentile(dev.recentBws.data(), dev.histCount, 0.90f) : dev.ewmaBandwidthMBs;
+        if (!inGrace && margin > budgetMs * 0.25f && ewmaQDelay < 35.0f
+            && dev.tripStreak == 0 && p90Bw > dev.maxGoodBW && p90Bw < bwCap)
         {
-            dev.maxGoodBW = juce::jmin(bwCap, dev.ewmaBandwidthMBs);
+            dev.maxGoodBW = juce::jmin(bwCap, dev.maxGoodBW * 0.70f + p90Bw * 0.30f);
             dev.profileDirty = true;
         }
 
@@ -635,6 +702,13 @@ private:
         int64_t      playbackWakeGraceUntilMs = 0;
         int64_t      bwBackoffGraceUntilMs   = 0;
         int64_t      lastCongestionMs        = 0;
+        int64_t      lastOfflineEndMs        = 0;
+        int64_t      lastTransportSeekMs     = 0;
+        std::array<float, 32> recentLoads{};
+        std::array<float, 32> recentRtts{};
+        std::array<float, 32> recentBws{};
+        int          histIdx                 = 0;
+        int          histCount               = 0;
         int64_t      congestionWindowStartMs = 0;
         int64_t      congestionDangerUntilMs = 0;
         int64_t      lastBwBackoffMs         = 0;
@@ -847,31 +921,36 @@ private:
                     }
                 }
             }
-            else if (!thermalDanger && !memDanger && !congDanger
-                     && (dev.lastCongestionMs == 0 || nowMs - dev.lastCongestionMs >= 3500)
+            else if (!listenOnlyMode_ && !thermalDanger && !memDanger && !congDanger
+                     && (dev.lastCongestionMs == 0 || nowMs - dev.lastCongestionMs >= 8000)
+                     && (dev.lastOfflineEndMs == 0 || nowMs - dev.lastOfflineEndMs >= 3000)
                      && nowMs >= dev.reclaimHoldUntilMs
-                     && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1200 : 700))
+                     && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1800 : 1200))
             {
-                const bool rttSpiking = (ewmaQDelay > 60.0f);
+                const float p90Load = (dev.histCount >= 8) ? calcPercentile(dev.recentLoads.data(), dev.histCount, 0.90f) : dev.ewmaLoad;
+                const float effLoad = std::max(dev.ewmaLoad, p90Load);
+                const bool rttSpiking = (ewmaQDelay > 50.0f);
                 const bool riskHigh   = (glitchRisk > 0.72f);
-                const float cpuHeadroom = (dev.safeLoadCeiling - 5.0f) - dev.ewmaLoad;
-                const float bwHeadroom  = (dev.safeBandwidthMBs - 1.5f) - dev.ewmaBandwidthMBs;
+                const float cpuHeadroom = (dev.safeLoadCeiling - 12.0f) - effLoad;
+                const float bwHeadroom  = (dev.safeBandwidthMBs - 2.0f) - dev.ewmaBandwidthMBs;
+                const float minRoi = (nowMs < dev.reclaimRampUntilMs || (dev.lastCongestionMs > 0 && nowMs - dev.lastCongestionMs < 15000)) ? 0.40f : 0.0f;
                 if (!rttSpiking && !riskHigh && cpuHeadroom > 0.5f && bwHeadroom > 0.4f)
                 {
-                    // Value-density reclaiming: ALWAYS put the HIGHEST ROI (heaviest) track on Android first!
+                    // Value-density reclaiming: ALWAYS put at most 1 HIGHEST ROI (heaviest) track on Android per cycle!
                     TrackEntry* best = nullptr;
                     for (auto& kv : tracks_)
                     {
                         auto& tr = kv.second;
                         if (tr.port != port || !tr.connected || tr.targetAndroid || tr.isSilent || tr.isOfflineRender) continue;
                         if (tr.preWarmUntilMs > 0 || nowMs < tr.cooldownUntilMs || nowMs < tr.pcFallbackUntilMs) continue;
+                        if (tr.roiScore < minRoi) continue;
                         if (tr.estLoadPct <= cpuHeadroom && tr.estBwMBs <= bwHeadroom)
                         {
                             if (!best || tr.roiScore > best->roiScore)
                                 best = &tr;
                         }
                     }
-                    const bool qCalm = (ewmaQDelay < 35.0f) && (cpuHeadroom >= 4.0f);
+                    const bool qCalm = (ewmaQDelay < 30.0f) && (cpuHeadroom >= 4.0f);
                     if (best && qCalm)
                     {
                         best->targetAndroid = true;
@@ -1030,6 +1109,9 @@ private:
     std::mutex mutex_;
     std::unordered_map<uint32_t, TrackEntry> tracks_;
     std::unordered_map<int, PhoneEntry> phones_;
+    struct PluginCostFp { float medianMs = 0.0f; float p95Ms = 0.0f; int samples = 0; };
+    std::map<juce::String, PluginCostFp> pluginCostMap_;
+    bool listenOnlyMode_ = false;
     std::map<juce::String, PluginFingerprint> pluginDb_;
     bool pluginDbLoaded_ = false;
     bool pluginDbDirty_ = false;

@@ -84,6 +84,32 @@ public:
 
     bool isConnected() const { return connected_.load(); }
     uint32_t getConnectionEpoch() const { return connectionEpoch_.load(); }
+
+    // v8.32: Scene-semantic state shared across all instances (Wi-Fi Listen-Only + Offline BW isolation)
+    void setListenOnlyMode(bool enabled) { listenOnlyMode_.store(enabled, std::memory_order_relaxed); }
+    bool isListenOnlyMode() const { return listenOnlyMode_.load(std::memory_order_relaxed); }
+    void setOfflineActive(bool active, int64_t nowMs)
+    {
+        if (active)
+        {
+            offlineActiveCount_.fetch_add(1, std::memory_order_relaxed);
+        }
+        else
+        {
+            int cur = offlineActiveCount_.fetch_sub(1, std::memory_order_relaxed);
+            if (cur <= 1)
+            {
+                offlineActiveCount_.store(0, std::memory_order_relaxed);
+                lastOfflineEndMs_.store(nowMs, std::memory_order_relaxed);
+            }
+        }
+    }
+    bool isInOfflineOrCooldown(int64_t nowMs, int64_t cooldownMs = 2500) const
+    {
+        if (offlineActiveCount_.load(std::memory_order_relaxed) > 0) return true;
+        const int64_t endMs = lastOfflineEndMs_.load(std::memory_order_relaxed);
+        return (endMs > 0 && nowMs >= endMs && (nowMs - endMs) < cooldownMs);
+    }
     float getPhoneLoadPct() const { return phoneLoadPct_.load(); }
     float getBandwidthMBs() const { return bandwidthMBs_.load(); }
     int getCompRatioPct() const { return compRatioPct_.load(); }
@@ -1543,6 +1569,9 @@ private:
     std::atomic<bool> stopReader_{ false };
     std::atomic<bool> connected_{ false };
     std::atomic<uint32_t> connectionEpoch_{ 0 };
+    std::atomic<bool> listenOnlyMode_{ false };
+    std::atomic<int> offlineActiveCount_{ 0 };
+    std::atomic<int64_t> lastOfflineEndMs_{ 0 };
     std::atomic<bool> sessionVerified_{ false };
     std::atomic<bool> gracefulOffline_{ false };
     std::atomic<int64_t> sessionStartMs_{ 0 };

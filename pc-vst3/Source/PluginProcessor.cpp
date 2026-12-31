@@ -229,6 +229,17 @@ void RemoteJSFXProcessor::setMeterOnlyMode(bool enabled)
     updateReportedLatency();
 }
 
+void RemoteJSFXProcessor::setListenOnlyMode(bool enabled)
+{
+    remotejsfx::MultiplexedTransport::instance().setListenOnlyMode(enabled);
+    remotejsfx::GlobalScheduler::instance().setListenOnlyMode(enabled);
+}
+
+bool RemoteJSFXProcessor::isListenOnlyMode() const
+{
+    return remotejsfx::MultiplexedTransport::instance().isListenOnlyMode();
+}
+
 // v8.1: Always capture Spectrum/Loudness & Phone Monitor POST-FX (after this instance's DSP/Android writeback)
 void RemoteJSFXProcessor::pushMeterAndMonitorPostFx(const juce::AudioBuffer<double>& buffer, int numSamples, int numOut, bool isOffline)
 {
@@ -600,7 +611,10 @@ void RemoteJSFXProcessor::onRemoteAudio(uint32_t seqId, int numSamples, int numC
         androidCostMs_.store(androidCostMs_.load() > 0.01f ? (androidCostMs_.load() * 0.8f + procMs * 0.2f) : procMs);
     const double sr = currentSampleRate_.load();
     const float budget = (sr > 0.0) ? static_cast<float>((numSamples / sr) * 1000.0) : 42.67f;
-    remotejsfx::GlobalScheduler::instance().reportStableBlock(remotejsfx::kDefaultPort, rttMs, budget, remotejsfx::MultiplexedTransport::instance().getBandwidthMBs());
+    const int64_t nowMs = juce::Time::currentTimeMillis();
+    auto& muxRef = remotejsfx::MultiplexedTransport::instance();
+    if (!muxRef.isInOfflineOrCooldown(nowMs, 2500))
+        remotejsfx::GlobalScheduler::instance().reportStableBlock(remotejsfx::kDefaultPort, rttMs, budget, muxRef.getBandwidthMBs());
 
     int wStart1, wSize1, wStart2, wSize2;
     rxFifo_.prepareToWrite(1, wStart1, wSize1, wStart2, wSize2);
@@ -1262,6 +1276,12 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     bool transportResetNeeded = false;
     if (!isOffline)
     {
+        if (offlineWasActive_)
+        {
+            const int64_t endNow = juce::Time::currentTimeMillis();
+            mux.setOfflineActive(false, endNow);
+            remotejsfx::GlobalScheduler::instance().reportOfflineActivity(remotejsfx::kDefaultPort, false, endNow);
+        }
         offlineWasActive_ = false;
         if (auto* ph = getPlayHead())
         {
@@ -1315,6 +1335,7 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             reverbResumeFadeSamples_ = isTransportPlaying ? (isReverbMode ? 256 : 128) : 0;
             // v8.0 (#3): Absorb loop/seek/play-stop discontinuities without incrementing fake drops
             transportDropGraceBlocks_ = isTransportPlaying ? 14 : 0; // v8.1: absorb wake/seek rxQ refill
+            remotejsfx::GlobalScheduler::instance().reportTransportSeek(remotejsfx::kDefaultPort, juce::Time::currentTimeMillis());
         }
         else if (isTransportPlaying && transportDropGraceBlocks_ > 0)
         {
@@ -1393,7 +1414,8 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             for (int ch = 0; ch < 2; ++ch)
                 std::fill(offlineDelayBuf_[static_cast<size_t>(ch)].begin(), offlineDelayBuf_[static_cast<size_t>(ch)].end(), 0.0);
             offlineDelayWritePos_ = 0;
-            offlineWasActive_ = true;
+            if (!offlineWasActive_) { const int64_t sNow = juce::Time::currentTimeMillis(); mux.setOfflineActive(true, sNow); remotejsfx::GlobalScheduler::instance().reportOfflineActivity(remotejsfx::kDefaultPort, true, sNow); }
+        offlineWasActive_ = true;
             const bool prepOk = mux.prepareOfflineSync(instanceId_, 1500);
             RJ_LOG("OFFLINE_PREP", "inst=" + juce::String(instanceId_) + " ok=" + juce::String(prepOk ? 1 : 0));
         }
@@ -1724,7 +1746,9 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
     if (activeSend && !remoteReady && warmupBlocksLeft_ == 0 && transportDropGraceBlocks_ == 0 && rxPrimed_.load())
     {
         ++missStreak_;
-        const int resyncThreshold = isReverbMode ? 12 : 8;
+        const int readyNow = rxFifo_.getNumReady();
+        const bool pureEmptyFifo = (lastLag == 0 && readyNow == 0);
+        const int resyncThreshold = (isReverbMode ? 12 : 8) + (pureEmptyFifo ? 6 : 0);
         if (missStreak_ >= resyncThreshold)
         {
             reSyncCooldown_ = isReverbMode ? 2 : 8; // faster recovery for Reverb (~85ms vs ~340ms dead drop)
@@ -1733,14 +1757,17 @@ void RemoteJSFXProcessor::processBlock(juce::AudioBuffer<double>& buffer, juce::
             rxPrimed_.store(false);
             RJ_LOG("RX_RESYNC", "inst=" + juce::String(instanceId_)
                 + " lag=" + juce::String(lastLag)
-                + " rxQ=" + juce::String(rxFifo_.getNumReady())
+                + " rxQ=" + juce::String(readyNow)
                 + " rtt=" + juce::String(lastRttMs_.load(), 1) + "ms");
             remotejsfx::GlobalScheduler::instance().reportTrackGlitch(instanceId_, getLoadedScriptName());
-            remotejsfx::GlobalScheduler::instance().reportLinkCongestion(
-                remotejsfx::kDefaultPort,
-                juce::Time::currentTimeMillis(),
-                lastRttMs_.load(),
-                mux.getBandwidthMBs());
+            if (!pureEmptyFifo)
+            {
+                remotejsfx::GlobalScheduler::instance().reportLinkCongestion(
+                    remotejsfx::kDefaultPort,
+                    juce::Time::currentTimeMillis(),
+                    lastRttMs_.load(),
+                    mux.getBandwidthMBs());
+            }
         }
     }
 
@@ -2287,7 +2314,7 @@ void RemoteJSFXProcessor::setStateInformation(const void* data, int sizeInBytes)
         apvts.replaceState(tree);
         sandboxEnabled_.store(static_cast<bool>(tree.getProperty("sandboxEnabled", false)), std::memory_order_relaxed);
         savedSandboxPreset_.store(static_cast<int>(tree.getProperty("sandboxPreset", -1)), std::memory_order_relaxed);
-        meterOnlyMode_.store(static_cast<bool>(tree.getProperty("meterOnlyMode", false)), std::memory_order_relaxed);
+        setMeterOnlyMode(static_cast<bool>(tree.getProperty("meterOnlyMode", false))); // v8.32: claimMeterOwner on restore
         phoneMonitorEnabled_.store(static_cast<bool>(tree.getProperty("phoneMonitorEnabled", false)), std::memory_order_relaxed);
         for (int i = 0; i < kMaxSliders; ++i)
         {

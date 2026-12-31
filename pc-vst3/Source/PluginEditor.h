@@ -3,6 +3,7 @@
 #include "PluginProcessor.h"
 #include "ysfx.h"
 #include "SandboxReverbPanel.h"
+#include "JsfxBrowserOverlay.h"
 #include <memory>
 #include <vector>
 
@@ -88,6 +89,9 @@ private:
     uint32_t lastRackVersion_{ 0 };
     uint32_t lastRenderedSubId_{ 0 };
     juce::ToggleButton reverbButton_{ "Reverb" };
+    juce::ToggleButton awayButton_{ "Away" };
+    remotejsfx::JsfxBrowserOverlay jsfxBrowser_;
+    int thumbCaptureTicks_{ 0 };
     juce::ComboBox modeCombo_;
     juce::ComboBox codecCombo_;
     juce::ToggleButton meterButton_{ "Meter" };
