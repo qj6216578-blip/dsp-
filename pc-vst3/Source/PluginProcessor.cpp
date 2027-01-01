@@ -745,7 +745,8 @@ void RemoteJSFXProcessor::syncScriptAndParams()
         }
     }
 
-    // v8.2: Sync extra Rack slots (subInstanceId >= 10000) and ChainOrder to phone (1x USB bandwidth)
+    // v8.2 / v8.34: Sync extra Rack slots (subInstanceId >= 10000) and ChainOrder only after CONN_OK handshake
+    if (mux.isSessionVerified())
     {
         std::vector<RackSlot> toSend;
         {

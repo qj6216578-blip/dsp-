@@ -83,6 +83,7 @@ public:
     }
 
     bool isConnected() const { return connected_.load(); }
+    bool isSessionVerified() const { return sessionVerified_.load(std::memory_order_acquire); }
     uint32_t getConnectionEpoch() const { return connectionEpoch_.load(); }
 
     // v8.32: Scene-semantic state shared across all instances (Wi-Fi Listen-Only + Offline BW isolation)

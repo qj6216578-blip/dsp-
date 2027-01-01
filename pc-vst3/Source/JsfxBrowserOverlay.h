@@ -199,7 +199,44 @@ public:
         if (!thumbFile.isAChildOf(getThumbsDir())) return;
         if (thumbFile.existsAsFile()) return;
 
-        auto scaled = img.rescaled(240, 150, juce::Graphics::highResamplingQuality);
+        // v8.34: Trim near-black letterbox margins and preserve aspect ratio within 320x200
+        int minX = img.getWidth(), minY = img.getHeight(), maxX = -1, maxY = -1;
+        {
+            juce::Image::BitmapData bm(img, juce::Image::BitmapData::readOnly);
+            const int step = juce::jmax(1, juce::jmin(img.getWidth(), img.getHeight()) / 120);
+            for (int y = 0; y < img.getHeight(); y += step)
+            {
+                for (int x = 0; x < img.getWidth(); x += step)
+                {
+                    auto c = bm.getPixelColour(x, y);
+                    if (c.getAlpha() > 16 && (c.getRed() + c.getGreen() + c.getBlue()) > 18)
+                    {
+                        if (x < minX) minX = x;
+                        if (y < minY) minY = y;
+                        if (x > maxX) maxX = x;
+                        if (y > maxY) maxY = y;
+                    }
+                }
+            }
+        }
+        juce::Image src = img;
+        if (maxX > minX + 32 && maxY > minY + 24)
+        {
+            const int pad = 4;
+            const int cx = juce::jmax(0, minX - pad);
+            const int cy = juce::jmax(0, minY - pad);
+            const int cw = juce::jmin(img.getWidth() - cx, (maxX - minX) + pad * 2);
+            const int ch = juce::jmin(img.getHeight() - cy, (maxY - minY) + pad * 2);
+            src = img.getClippedImage(juce::Rectangle<int>(cx, cy, cw, ch));
+        }
+        const float maxW = 320.0f, maxH = 200.0f;
+        const float scale = juce::jmin(maxW / static_cast<float>(src.getWidth()),
+                                       maxH / static_cast<float>(src.getHeight()));
+        const int dstW = juce::jmax(1, juce::roundToInt(src.getWidth() * scale));
+        const int dstH = juce::jmax(1, juce::roundToInt(src.getHeight() * scale));
+        auto scaled = (dstW != src.getWidth() || dstH != src.getHeight())
+            ? src.rescaled(dstW, dstH, juce::Graphics::highResamplingQuality)
+            : src;
         juce::FileOutputStream os(thumbFile);
         if (os.openedOk())
         {
@@ -441,7 +478,7 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        g.fillAll(juce::Colour(0xf21e2430));
+        g.fillAll(juce::Colour(0xff1e2430));
         auto b = getLocalBounds().toFloat().reduced(1.0f);
         g.setColour(juce::Colour(0xff364152));
         g.drawRoundedRectangle(b, 8.0f, 1.0f);
@@ -468,12 +505,12 @@ public:
         if (scanning_.load())
             leftInfo = "Scanning library...";
         else
-            leftInfo = juce::String(filtered_.size()) + " scripts · "
+            leftInfo = juce::String(filtered_.size()) + juce::String::fromUTF8(" scripts \xc2\xb7 ")
                      + juce::String(JsfxLibraryIndex::instance().getLastNewCount()) + " newly added";
         g.setColour(juce::Colour(0xff8e9eb4));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftInfo, footerBounds_.reduced(12, 0), juce::Justification::centredLeft);
-        g.drawText("Click to load · Double-click to add to Rack",
+        g.drawText(juce::String::fromUTF8("Click to load \xc2\xb7 Double-click to add to Rack"),
                    footerBounds_.reduced(12, 0), juce::Justification::centredRight);
     }
 
@@ -570,7 +607,11 @@ private:
                 {
                     auto img = getCachedImage(thumbFile);
                     if (img.isValid())
-                        g.drawImage(img, thumbRect.toFloat(), juce::RectanglePlacement::centred | juce::RectanglePlacement::fillDestination);
+                    {
+                        g.setColour(juce::Colour(0xff161b24));
+                        g.fillRoundedRectangle(thumbRect.toFloat(), 4.0f);
+                        g.drawImage(img, thumbRect.toFloat().reduced(2.0f), juce::RectanglePlacement::centred);
+                    }
                     else
                         drawFallbackCard(g, thumbRect, e);
                 }
@@ -585,8 +626,16 @@ private:
                 g.setFont(juce::Font(juce::FontOptions(12.0f)));
                 g.drawFittedText(e.name, info.withWidth(info.getWidth() - 18).withHeight(17), juce::Justification::centredLeft, 1);
 
-                g.setColour(e.isFavorite ? juce::Colour(0xffffc857) : juce::Colour(0xff6b7a90));
-                g.drawText(e.isFavorite ? "*" : "o", info.withLeft(info.getRight() - 16).withHeight(17), juce::Justification::centred);
+                {
+                    auto sr = info.withLeft(info.getRight() - 16).withHeight(17).toFloat();
+                    juce::Path star;
+                    star.addStar(sr.getCentre(), 5, 2.8f, 6.2f, 0.0f);
+                    g.setColour(e.isFavorite ? juce::Colour(0xffffc857) : juce::Colour(0xff6b7a90));
+                    if (e.isFavorite)
+                        g.fillPath(star);
+                    else
+                        g.strokePath(star, juce::PathStrokeType(1.2f));
+                }
 
                 g.setColour(categoryAccent(e.category).withAlpha(0.22f));
                 auto pill = juce::Rectangle<int>(info.getX(), info.getY() + 18, 46, 13);
