@@ -172,7 +172,7 @@ public:
     void reportPhoneAiHandshake(int port, const AiHandshakePayload& p)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        auto& dev = devices_[port];
+        auto& dev = phones_[port];
         auto& ai = dev.phoneAi;
         ai.advice            = p.advice;
         ai.bigTracks         = p.big_track_count;
@@ -210,8 +210,8 @@ public:
         AiHandshakePayload out{};
         out.role = 1; // PC -> Phone policy consensus
         out.flags = 4u; // mixing efficiency mode
-        auto it = devices_.find(port);
-        if (it != devices_.end())
+        auto it = phones_.find(port);
+        if (it != phones_.end())
             out.safe_ceiling_pct = it->second.safeLoadCeiling;
         else
             out.safe_ceiling_pct = 86.0f;

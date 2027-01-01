@@ -11,8 +11,8 @@ android {
         applicationId = "com.remotejsfx.dsp"
         minSdk = 26
         targetSdk = 34
-        versionCode = 47
-        versionName = "0.8.35"
+        versionCode = 48
+        versionName = "0.8.36"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
