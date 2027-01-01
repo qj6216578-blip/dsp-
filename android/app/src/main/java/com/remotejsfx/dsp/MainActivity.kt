@@ -58,6 +58,7 @@ class MainActivity : AppCompatActivity() {
     external fun getDspStats(): DoubleArray
     external fun getMeterFrame(): FloatArray?
     external fun setRemoteMonitorEnabled(enabled: Boolean)
+    external fun setPowerStatus(adpfActive: Boolean, batteryExempt: Boolean)
     external fun pullMonitorAudio(dst: FloatArray): Int
     external fun sandboxSetEnabled(enabled: Boolean)
     external fun sandboxSetParams(params: FloatArray)
@@ -284,7 +285,7 @@ class MainActivity : AppCompatActivity() {
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v8.34 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v8.35 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
@@ -532,7 +533,6 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
         } else {
@@ -688,13 +688,14 @@ class MainActivity : AppCompatActivity() {
         stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
-            text = "RemoteJSFX v8.34 详情"
+            text = "RemoteJSFX v8.35 详情"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8B949E"))
             setBackgroundColor(Color.parseColor("#11161D"))
             setPadding(24, 10, 24, 10)
             visibility = View.GONE
+            setOnClickListener { requestBatteryExemptionIfNeeded() }
         }
 
         // 2. View switch tabs (Radar / PAZ)
@@ -1327,8 +1328,42 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshMemoryPressure()
         updateSystemTelemetry(currentThermal, memPressureLevel, prevCrashDetected, lastExitReasonCode, Build.MODEL ?: "Android")
+        pushPowerStatusToNative()
         handler.post(pollRunnable)
         handler.post(meterPollRunnable)
+    }
+
+    // v8.35: Universal Android power status (ADPF support + battery exemption) without forcing screen-on
+    private fun isBatteryOptimizationExempt(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(packageName) == true
+        } catch (_: Throwable) { false }
+    }
+
+    private fun isAdpfSupported(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val mgr = getSystemService("performance_hint")
+                mgr != null
+            } else false
+        } catch (_: Throwable) { false }
+    }
+
+    private fun pushPowerStatusToNative() {
+        try {
+            setPowerStatus(isAdpfSupported(), isBatteryOptimizationExempt())
+        } catch (_: Throwable) {}
+    }
+
+    private fun requestBatteryExemptionIfNeeded() {
+        if (isBatteryOptimizationExempt()) return
+        try {
+            val intent = android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                data = android.net.Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {}
     }
 
     override fun onPause() {

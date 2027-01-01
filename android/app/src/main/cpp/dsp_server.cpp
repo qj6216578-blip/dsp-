@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "protocol.h"
+#include "PhoneAiScheduler.h"
 #include "wire_codec.h"
 #include "audio_codecs.h"
 #include "ysfx.h"
@@ -148,6 +149,7 @@ std::string           gDeviceId = "AndroidDevice";
 
 std::vector<int>      gBigCores;
 std::vector<int>      gLittleCores;
+remotejsfx::PhoneAiScheduler gPhoneAi;
 
 struct InstanceState {
     std::mutex mutex;
@@ -223,6 +225,7 @@ void detectCpuTopology() {
         else gLittleCores.push_back(p.first);
     }
     if (gLittleCores.empty()) gLittleCores = gBigCores;
+    gPhoneAi.setTopology(static_cast<int>(gBigCores.size()), static_cast<int>(gLittleCores.size()));
     LOGI("v4 CPU topology: %zu big cores, %zu little cores (max %ld kHz)", gBigCores.size(), gLittleCores.size(), maxFreq);
 }
 
@@ -321,7 +324,7 @@ void decayIfIdle() {
     }
 }
 
-void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint8_t>& decompBuf, std::vector<uint8_t>& compOut, std::vector<uint8_t>& packed) {
+void processJob(DspJob& job, bool ranOnBig, std::vector<uint8_t>& respPayload, std::vector<uint8_t>& decompBuf, std::vector<uint8_t>& compOut, std::vector<uint8_t>& packed) {
     auto& inst = *job.inst;
     auto t0 = std::chrono::steady_clock::now();
     auto* ahdr = reinterpret_cast<const remotejsfx::AudioPayloadHeader*>(job.payload.data());
@@ -622,6 +625,7 @@ void processJob(DspJob& job, std::vector<uint8_t>& respPayload, std::vector<uint
     double prevMs = gLastLatencyMs.load();
     gLastLatencyMs.store(prevMs * 0.9 + procMs * 0.1);
     gJitterMs.store(gJitterMs.load() * 0.85 + std::abs(procMs - prevMs) * 0.15);
+    gPhoneAi.recordJob(job.instanceId, procMs, ranOnBig, 42.67);
     gPacketsProcessed.fetch_add(1, std::memory_order_relaxed);
 
     auto* rhdrOut = reinterpret_cast<remotejsfx::AudioPayloadHeader*>(respPayload.data());
@@ -697,7 +701,7 @@ void workerLoop(bool isBig) {
             continue;
         }
         if (job.inst && job.fd >= 0) {
-            processJob(job, respPayload, decompBuf, compOut, packed);
+            processJob(job, isBig, respPayload, decompBuf, compOut, packed);
         }
     }
 }
@@ -845,6 +849,14 @@ void handleMuxConnection(int fd) {
                 hb.device_id[sizeof(hb.device_id) - 1] = '\0';
             }
             sendPacket(fd, remotejsfx::MsgType::HeartbeatRes, 0, 0, &hb, sizeof(hb));
+            gPhoneAi.decayIfIdle(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            auto hs = gPhoneAi.buildHandshakePayload(hb.thermal_headroom, hb.mem_pressure);
+            sendPacket(fd, remotejsfx::MsgType::AiHandshake, 0, 0, &hs, sizeof(hs));
+        } else if (type == remotejsfx::MsgType::AiHandshake && payload.size() >= sizeof(remotejsfx::AiHandshakePayload)) {
+            remotejsfx::AiHandshakePayload pcHs{};
+            std::memcpy(&pcHs, payload.data(), sizeof(pcHs));
+            if (pcHs.role == 1) gPhoneAi.applyPcPolicy(pcHs);
         } else if (type == remotejsfx::MsgType::ControlHint && payload.size() >= sizeof(remotejsfx::ControlHintPayload)) {
             auto* h = reinterpret_cast<const remotejsfx::ControlHintPayload*>(payload.data());
             gWantAdpf.store(h->adpf_enabled ? 1 : 0);
@@ -928,7 +940,8 @@ void handleMuxConnection(int fd) {
             job.inst = std::move(inst);
             job.payload = std::move(payload);
 
-            const bool heavy = (hdr.flags & remotejsfx::kFlagHeavyCore) != 0;
+            const bool isOffReq = (hdr.flags & remotejsfx::kFlagOffline) != 0;
+            const bool heavy = gPhoneAi.decidePoolForTrack(hdr.instance_id, (hdr.flags & remotejsfx::kFlagHeavyCore) != 0, isOffReq);
             auto pushSafe = [](std::deque<DspJob>& q, DspJob&& j) {
                 const bool isOff = (j.flags & remotejsfx::kFlagOffline) != 0;
                 if (!isOff && q.size() >= 48) {
@@ -979,7 +992,8 @@ void handleMuxConnection(int fd) {
                         job.inst = std::move(inst);
                         job.payload.assign(payload.data() + off + sizeof(sh),
                                            payload.data() + off + sizeof(sh) + sh.payload_len);
-                        const bool heavy = (sh.flags & remotejsfx::kFlagHeavyCore) != 0;
+                        const bool isOffSub = (sh.flags & remotejsfx::kFlagOffline) != 0;
+                        const bool heavy = gPhoneAi.decidePoolForTrack(sh.instance_id, (sh.flags & remotejsfx::kFlagHeavyCore) != 0, isOffSub);
                         auto pushBatchSafe = [](std::deque<DspJob>& q, DspJob&& j) {
                             const bool isOff = (j.flags & remotejsfx::kFlagOffline) != 0;
                             if (!isOff && q.size() >= 48) {
@@ -1712,6 +1726,11 @@ Java_com_remotejsfx_dsp_MainActivity_sandboxTakeAudioLevels(JNIEnv* env, jobject
     jfloatArray arr = env->NewFloatArray(2);
     env->SetFloatArrayRegion(arr, 0, 2, out);
     return arr;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_remotejsfx_dsp_MainActivity_setPowerStatus(JNIEnv*, jobject, jboolean adpfActive, jboolean batteryExempt) {
+    gPhoneAi.setPowerStatus(adpfActive == JNI_TRUE, batteryExempt == JNI_TRUE);
 }
 
 extern "C" JNIEXPORT void JNICALL

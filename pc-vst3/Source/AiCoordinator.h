@@ -168,6 +168,56 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         listenOnlyMode_ = enabled;
     }
+    // v8.35: Receive Phone AI Scheduler handshake & log cooperative state changes
+    void reportPhoneAiHandshake(int port, const AiHandshakePayload& p)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto& dev = devices_[port];
+        auto& ai = dev.phoneAi;
+        ai.advice            = p.advice;
+        ai.bigTracks         = p.big_track_count;
+        ai.littleTracks      = p.little_track_count;
+        ai.rebalanceCount    = p.rebalance_count_lo;
+        ai.adpfActive        = (p.flags & 1u) != 0;
+        ai.batteryExempt     = (p.flags & 2u) != 0;
+        ai.bigLoadPct        = p.big_load_pct;
+        ai.littleLoadPct     = p.little_load_pct;
+        ai.bigHeadroomPct    = p.big_headroom_pct;
+        ai.littleHeadroomPct = p.little_headroom_pct;
+        ai.safeCeilingPct    = p.safe_ceiling_pct;
+        ai.heaviestTrackPct  = p.heaviest_track_pct;
+        const int64_t nowMs  = juce::Time::currentTimeMillis();
+        ai.lastRxMs          = nowMs;
+
+        if (ai.advice != ai.lastLoggedAdvice || (nowMs - ai.lastLogMs >= 10000))
+        {
+            ai.lastLoggedAdvice = ai.advice;
+            ai.lastLogMs = nowMs;
+            static const char* kAdvNames[] = { "HOLD", "EXPAND_ANY", "EXPAND_BIG", "EXPAND_LITTLE", "SHED_HEAVY" };
+            const char* aname = (ai.advice <= 4) ? kAdvNames[ai.advice] : "HOLD";
+            RJ_LOG("AI_HANDSHAKE", juce::String("adv=") + aname
+                + " big=" + juce::String(ai.bigLoadPct, 1) + "%(n=" + juce::String(ai.bigTracks) + ",h=" + juce::String(ai.bigHeadroomPct, 1) + ")"
+                + " lit=" + juce::String(ai.littleLoadPct, 1) + "%(n=" + juce::String(ai.littleTracks) + ",h=" + juce::String(ai.littleHeadroomPct, 1) + ")"
+                + " adpf=" + juce::String(ai.adpfActive ? 1 : 0)
+                + " batt=" + juce::String(ai.batteryExempt ? 1 : 0)
+                + " reb=" + juce::String(ai.rebalanceCount));
+        }
+    }
+
+    AiHandshakePayload buildHandshakePolicy(int port) const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        AiHandshakePayload out{};
+        out.role = 1; // PC -> Phone policy consensus
+        out.flags = 4u; // mixing efficiency mode
+        auto it = devices_.find(port);
+        if (it != devices_.end())
+            out.safe_ceiling_pct = it->second.safeLoadCeiling;
+        else
+            out.safe_ceiling_pct = 86.0f;
+        return out;
+    }
+
     bool isListenOnlyMode() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -728,6 +778,25 @@ private:
         int64_t      reclaimHoldUntilMs      = 0;
         int64_t      reclaimRampUntilMs      = 0;
         int64_t      lastSkipLogMs           = 0;
+        // v8.35: Phone-side AI Scheduler handshake state
+        struct PhoneAiState
+        {
+            uint8_t advice           = 0;
+            uint8_t bigTracks        = 0;
+            uint8_t littleTracks     = 0;
+            uint8_t rebalanceCount   = 0;
+            bool    adpfActive       = false;
+            bool    batteryExempt    = false;
+            float   bigLoadPct       = 0.0f;
+            float   littleLoadPct    = 0.0f;
+            float   bigHeadroomPct   = 0.0f;
+            float   littleHeadroomPct= 0.0f;
+            float   safeCeilingPct   = 86.0f;
+            float   heaviestTrackPct = 0.0f;
+            int64_t lastRxMs         = 0;
+            int64_t lastLogMs        = 0;
+            uint8_t lastLoggedAdvice = 255;
+        } phoneAi;
     };
 
     static float defaultBaseBw(bool isAoa) { return isAoa ? 26.0f : 18.0f; }
@@ -931,12 +1000,19 @@ private:
                 const float effLoad = std::max(dev.ewmaLoad, p90Load);
                 const bool rttSpiking = (ewmaQDelay > 50.0f);
                 const bool riskHigh   = (glitchRisk > 0.72f);
-                const float cpuHeadroom = (dev.safeLoadCeiling - 12.0f) - effLoad;
+                // v8.35: Cooperative PC + Phone AI consensus (mixing efficiency priority)
+                const bool phoneAiAlive = (dev.phoneAi.lastRxMs > 0 && (nowMs - dev.phoneAi.lastRxMs) < 5000);
+                const uint8_t phoneAdv = phoneAiAlive ? dev.phoneAi.advice : 1;
+                const float margin = (phoneAiAlive && dev.phoneAi.adpfActive) ? 6.0f : (phoneAiAlive ? 8.0f : 12.0f);
+                const float cpuHeadroom = (dev.safeLoadCeiling - margin) - effLoad;
                 const float bwHeadroom  = (dev.safeBandwidthMBs - 2.0f) - dev.ewmaBandwidthMBs;
+                const bool allowLittleFastPath = phoneAiAlive && (phoneAdv == 3) && (dev.phoneAi.littleHeadroomPct >= 18.0f);
+                const bool phoneSaysShed = phoneAiAlive && (phoneAdv == 4);
                 const float minRoi = (nowMs < dev.reclaimRampUntilMs || (dev.lastCongestionMs > 0 && nowMs - dev.lastCongestionMs < 15000)) ? 0.40f : 0.0f;
-                if (!rttSpiking && !riskHigh && cpuHeadroom > 0.5f && bwHeadroom > 0.4f)
+                if (!phoneSaysShed && !rttSpiking && !riskHigh && (cpuHeadroom > 0.5f || allowLittleFastPath) && bwHeadroom > 0.4f)
                 {
-                    // Value-density reclaiming: ALWAYS put at most 1 HIGHEST ROI (heaviest) track on Android per cycle!
+                    // Value-density reclaiming: ALWAYS put at most 1 HIGHEST ROI track on Android per cycle!
+                    // When Phone AI says EXPAND_LITTLE, allow a lightweight track onto idle little cores.
                     TrackEntry* best = nullptr;
                     for (auto& kv : tracks_)
                     {
@@ -944,13 +1020,15 @@ private:
                         if (tr.port != port || !tr.connected || tr.targetAndroid || tr.isSilent || tr.isOfflineRender) continue;
                         if (tr.preWarmUntilMs > 0 || nowMs < tr.cooldownUntilMs || nowMs < tr.pcFallbackUntilMs) continue;
                         if (tr.roiScore < minRoi) continue;
-                        if (tr.estLoadPct <= cpuHeadroom && tr.estBwMBs <= bwHeadroom)
+                        const bool fitsCpu = (tr.estLoadPct <= cpuHeadroom)
+                                          || (allowLittleFastPath && tr.estLoadPct <= 10.0f && tr.estLoadPct <= dev.phoneAi.littleHeadroomPct * 0.85f);
+                        if (fitsCpu && tr.estBwMBs <= bwHeadroom)
                         {
                             if (!best || tr.roiScore > best->roiScore)
                                 best = &tr;
                         }
                     }
-                    const bool qCalm = (ewmaQDelay < 30.0f) && (cpuHeadroom >= 4.0f);
+                    const bool qCalm = (ewmaQDelay < 30.0f) && (cpuHeadroom >= 4.0f || allowLittleFastPath);
                     if (best && qCalm)
                     {
                         best->targetAndroid = true;

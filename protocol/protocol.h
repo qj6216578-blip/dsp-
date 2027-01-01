@@ -57,7 +57,8 @@ enum class MsgType : uint16_t {
     MonitorCtrl   = 0x0D, // Reverse phone-speaker monitor toggle (Android -> PC, 1 byte)
     OfflinePrepare = 0x0E, // PC -> Android: clear residual DSP/reverb tail, drain stale queue, warm up CPU
     OfflineReady   = 0x8E, // Android -> PC: offline pre-roll warmup complete
-    ChainOrder     = 0x0F  // v8.2: PC -> Android single-link multi-slot Rack chain order
+    ChainOrder     = 0x0F, // v8.2: PC -> Android single-link multi-slot Rack chain order
+    AiHandshake    = 0x10  // v8.35: Dual-AI cooperative handshake & per-pool telemetry (PC <-> Android)
 };
 
 #pragma pack(push, 1)
@@ -125,6 +126,24 @@ struct ChainSlotEntry {
 struct ChainOrderHeader {
     uint32_t head_instance_id;
     uint32_t slot_count;
+};
+
+// v8.35: Phone AI <-> PC AI cooperative handshake & per-pool core telemetry (32 bytes packed)
+// advice: 0=HOLD, 1=EXPAND_ANY, 2=EXPAND_BIG, 3=EXPAND_LITTLE, 4=SHED_HEAVY
+struct AiHandshakePayload {
+    uint8_t  role;                 // 0 = Phone -> PC report, 1 = PC -> Phone policy hint
+    uint8_t  advice;               // Phone local verdict (0..4)
+    uint8_t  flags;                // bit0: adpf_active, bit1: battery_exempt, bit2: mixing_efficiency_mode
+    uint8_t  big_track_count;      // tracks currently assigned to big pool
+    uint8_t  little_track_count;   // tracks currently assigned to little pool
+    uint8_t  rebalance_count_lo;   // low 8 bits of local dynamic core migrations
+    uint8_t  reserved[2];
+    float    big_load_pct;         // measured big-core pool DSP load %
+    float    little_load_pct;      // measured little-core pool DSP load %
+    float    big_headroom_pct;     // estimated safe headroom left on big pool %
+    float    little_headroom_pct;  // estimated safe headroom left on little pool %
+    float    safe_ceiling_pct;     // consensus safe ceiling %
+    float    heaviest_track_pct;   // single heaviest serial track/chain % of block deadline
 };
 
 // Lightweight Master Meter telemetry (~560 bytes/frame @ ~25 Hz = ~14 KB/s one-way)

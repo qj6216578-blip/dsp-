@@ -1005,6 +1005,33 @@ std::vector<DepFileEntry> RemoteJSFXProcessor::collectDependenciesForFile(const 
                 juce::File candidate = curDir.getChildFile(clean);
                 if (!candidate.existsAsFile())
                     candidate = baseDir.getChildFile(clean);
+                // v8.35: Fallback recursive search up to Effects root (max 4 parent levels)
+                // Fixes Tukan / suite plugins importing shared .jsfx-inc from sibling/parent folders (e.g. EQT-2Kan S2).
+                if (!candidate.existsAsFile())
+                {
+                    const auto leafName = juce::File::createFileWithoutCheckingPath(clean).getFileName();
+                    juce::File searchRoot = baseDir;
+                    for (int up = 0; up < 4; ++up)
+                    {
+                        auto parent = searchRoot.getParentDirectory();
+                        if (!parent.isDirectory() || parent == searchRoot) break;
+                        searchRoot = parent;
+                        if (searchRoot.getFileName().equalsIgnoreCase("Effects")) break;
+                    }
+                    if (searchRoot.isDirectory() && leafName.isNotEmpty())
+                    {
+                        juce::Array<juce::File> matches;
+                        searchRoot.findChildFiles(matches, juce::File::findFiles, true, leafName);
+                        for (const auto& m : matches)
+                        {
+                            if (m.existsAsFile() && m.getSize() < 8 * 1024 * 1024)
+                            {
+                                candidate = m;
+                                break;
+                            }
+                        }
+                    }
+                }
                 if (!candidate.existsAsFile() || candidate.getSize() >= 8 * 1024 * 1024)
                     return;
 

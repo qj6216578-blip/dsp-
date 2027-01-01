@@ -849,6 +849,13 @@ private:
             }
             if (ack) ack((hdr.flags & 1u) != 0);
         }
+        else if (type == MsgType::AiHandshake && hdr.payload_len >= sizeof(AiHandshakePayload))
+        {
+            AiHandshakePayload hs{};
+            std::memcpy(&hs, rxBuf.data(), sizeof(hs));
+            if (hs.role == 0)
+                GlobalScheduler::instance().reportPhoneAiHandshake(kDefaultPort, hs);
+        }
         else if (type == MsgType::HeartbeatRes && hdr.payload_len >= sizeof(HeartbeatResPayload))
         {
             HeartbeatResPayload hb{};
@@ -1292,6 +1299,13 @@ private:
                 }
                 if (ack) ack((hdr.flags & 1u) != 0);
             }
+            else if (type == MsgType::AiHandshake && hdr.payload_len >= sizeof(AiHandshakePayload))
+            {
+                AiHandshakePayload hs{};
+                std::memcpy(&hs, rxBuf.data(), sizeof(hs));
+                if (hs.role == 0)
+                    GlobalScheduler::instance().reportPhoneAiHandshake(kDefaultPort, hs);
+            }
             else if (type == MsgType::HeartbeatRes && hdr.payload_len >= sizeof(HeartbeatResPayload))
             {
                 HeartbeatResPayload hb{};
@@ -1552,6 +1566,8 @@ private:
             {
                 lastHbMs = nowMs;
                 sendPacket(MsgType::Heartbeat, 0, 0, nullptr, 0);
+                auto pcHs = GlobalScheduler::instance().buildHandshakePolicy(kDefaultPort);
+                sendPacket(MsgType::AiHandshake, 0, 0, &pcHs, sizeof(pcHs));
             }
 
             wait(2);
