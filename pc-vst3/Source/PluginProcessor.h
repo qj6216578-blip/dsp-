@@ -46,6 +46,7 @@ struct RackSlotSummary {
     juce::String name;
     bool bypassed = false;
     bool isSandbox = false;
+    bool sourceMissing = false;
 };
 
 class RemoteJSFXProcessor : public juce::AudioProcessor,
@@ -95,6 +96,7 @@ public:
     // v8.2: Single-instance multi-slot Rack chain API
     int getRackSlotCount() const;
     std::vector<RackSlotSummary> getRackSlotSummaries() const;
+    bool isPrimarySourceMissing() const { return primarySourceMissing_.load(std::memory_order_relaxed); }
     int getSelectedRackSlot() const { return selectedRackSlot_.load(std::memory_order_relaxed); }
     void selectRackSlot(int idx);
     bool addRackSlotFromFile(const juce::File& file);
@@ -305,6 +307,7 @@ private:
     // v8.2: Rack chain state (extra slots beyond slot 0 use subInstanceId >= 10000)
     mutable std::mutex rackMutex_;
     std::vector<RackSlot> rackSlots_;
+    std::atomic<bool> primarySourceMissing_{false};
     std::atomic<int> selectedRackSlot_{ 0 };
     std::atomic<uint32_t> rackVersion_{ 0 };
     std::atomic<bool> chainOrderDirty_{ false };

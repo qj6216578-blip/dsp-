@@ -487,10 +487,10 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     addAndMakeVisible(applyHostButton_);
 
     addSlotButton_.setTooltip("Open JSFX Browser to add or load a plugin");
-    autoUpdater_.checkAsync("0.8.39");
+    autoUpdater_.checkAsync("0.8.40");
     addSlotButton_.onClick = [this] {
         jsfxBrowser_.setBounds(contentRect_.isEmpty() ? getLocalBounds().reduced(8) : contentRect_);
-        jsfxBrowser_.openAndRefresh();
+        jsfxBrowser_.openAndRefresh(true);
     };
     addAndMakeVisible(addSlotButton_);
     addChildComponent(rackChainBar_);
@@ -1338,26 +1338,26 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
         const auto uState = autoUpdater_.getState();
-        juce::String verTxt = "v8.39";
+        juce::String verTxt = "v8.40";
         if (uState == remotejsfx::AutoUpdater::State::Checking)
         {
             g.setColour(juce::Colour(0xff94a3b8));
-            verTxt = "检查更新中... · v8.39";
+            verTxt = "Checking update... | v8.40";
         }
         else if (uState == remotejsfx::AutoUpdater::State::UpdateAvailable)
         {
             g.setColour(juce::Colour(0xff3fb950));
-            verTxt = "点击更新到 v" + autoUpdater_.getLatestVersion() + " · v8.39";
+            verTxt = "Update to v" + autoUpdater_.getLatestVersion() + " | v8.40";
         }
         else if (uState == remotejsfx::AutoUpdater::State::Downloading)
         {
             g.setColour(juce::Colour(0xff58a6ff));
-            verTxt = "下载更新中... · v8.39";
+            verTxt = "Downloading update... | v8.40";
         }
         else if (uState == remotejsfx::AutoUpdater::State::ReadyRestart)
         {
             g.setColour(juce::Colour(0xffd29922));
-            verTxt = "已就绪,重启REAPER生效 · v8.39";
+            verTxt = "Ready (restart REAPER) | v8.40";
         }
         g.drawText(verTxt, footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
@@ -1514,10 +1514,12 @@ void RemoteJSFXEditor::RackChainBar::paint(juce::Graphics& g)
         g.setColour(isSel ? juce::Colour(0xff38bdf8) : juce::Colour(0xff334155));
         g.drawRoundedRectangle(rf.reduced(0.5f), 5.0f, isSel ? 1.4f : 1.0f);
 
-        // Bypass power dot
+        // Bypass power dot (amber warning when original JSFX file is missing)
         const float dotX = static_cast<float>(cr.bounds.getX() + 9);
         const float dotY = rf.getCentreY();
-        g.setColour(sl.bypassed ? juce::Colour(0xff64748b) : juce::Colour(0xff34d399));
+        const juce::Colour dotCol = sl.sourceMissing ? juce::Colour(0xfff59e0b)
+                                  : (sl.bypassed ? juce::Colour(0xff64748b) : juce::Colour(0xff34d399));
+        g.setColour(dotCol);
         g.fillEllipse(dotX - 3.2f, dotY - 3.2f, 6.4f, 6.4f);
 
         // Short plugin name
@@ -1635,7 +1637,7 @@ void RemoteJSFXEditor::mouseDown(const juce::MouseEvent& e)
         if (st == remotejsfx::AutoUpdater::State::UpdateAvailable)
             autoUpdater_.downloadAndInstallAsync();
         else if (st == remotejsfx::AutoUpdater::State::Idle || st == remotejsfx::AutoUpdater::State::Error)
-            autoUpdater_.checkAsync("0.8.39");
+            autoUpdater_.checkAsync("0.8.40");
         repaint(footerRect_);
         return;
     }

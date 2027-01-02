@@ -285,7 +285,7 @@ class MainActivity : AppCompatActivity() {
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v8.39 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v8.40 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
@@ -690,7 +690,7 @@ class MainActivity : AppCompatActivity() {
         stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
-            text = "RemoteJSFX v8.39 详情"
+            text = "RemoteJSFX v8.40 详情"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8B949E"))
@@ -1408,14 +1408,14 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         android.app.AlertDialog.Builder(this)
                             .setTitle("发现新版本 v$remoteVer")
-                            .setMessage("当前版本 v0.8.39，检测到配对新版（SHA-256 已就绪）。是否后台下载并原位覆盖更新？")
+                            .setMessage("当前版本 v0.8.40，检测到配对新版（SHA-256 已就绪）。是否后台下载并原位覆盖更新？")
                             .setPositiveButton("更新") { _, _ -> downloadAndInstallApk(dlUrl, shaExpected, remoteVer) }
                             .setNegativeButton("稍后", null)
                             .show()
                     }
                 } else if (!silent) {
                     runOnUiThread {
-                        android.widget.Toast.makeText(this, "已是最新版 v0.8.39", android.widget.Toast.LENGTH_SHORT).show()
+                        android.widget.Toast.makeText(this, "已是最新版 v0.8.40", android.widget.Toast.LENGTH_SHORT).show()
                     }
                 }
             } catch (_: Exception) {

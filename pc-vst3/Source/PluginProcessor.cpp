@@ -536,12 +536,25 @@ void RemoteJSFXProcessor::reloadLocalFx()
     std::lock_guard<std::mutex> fxLock(localFxMutex_);
     localFx_.reset();
     localConfig_.reset();
-    if (scriptSource.isEmpty()) return;
+    if (scriptSource.isEmpty())
+    {
+        primarySourceMissing_.store(false, std::memory_order_relaxed);
+        return;
+    }
+
+    // v8.40: If original JSFX file was deleted from disk, release DSP immediately instead of running a temp copy
+    juce::File targetFile(scriptPath);
+    if (scriptPath.isNotEmpty() && !targetFile.existsAsFile())
+    {
+        primarySourceMissing_.store(true, std::memory_order_relaxed);
+        RJ_LOG("JSFX_MISSING", "inst=" + juce::String(instanceId_) + " path=" + scriptPath);
+        return;
+    }
+    primarySourceMissing_.store(false, std::memory_order_relaxed);
 
     localConfig_.reset(ysfx_config_new());
     ysfx_register_builtin_audio_formats(localConfig_.get());
 
-    juce::File targetFile(scriptPath);
     if (!targetFile.existsAsFile())
     {
         targetFile = juce::File::getSpecialLocation(juce::File::tempDirectory)
@@ -2001,7 +2014,11 @@ std::vector<RackSlotSummary> RemoteJSFXProcessor::getRackSlotSummaries() const
     std::lock_guard<std::mutex> rlk(rackMutex_);
     out.reserve(rackSlots_.size());
     for (const auto& sl : rackSlots_)
-        out.push_back(RackSlotSummary{ sl.subInstanceId, sl.name, sl.bypassed, sl.isSandbox });
+    {
+        const bool isMissing = (!sl.isSandbox && sl.path.isNotEmpty()
+                                && !juce::File(sl.path).existsAsFile());
+        out.push_back(RackSlotSummary{ sl.subInstanceId, sl.name, sl.bypassed, sl.isSandbox, isMissing });
+    }
     return out;
 }
 

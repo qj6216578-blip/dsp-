@@ -57,8 +57,9 @@ public:
         bigWindowMs_ = 0.0;
         littleWindowMs_ = 0.0;
         windowStartMs_ = 0;
-        bigLoadPct_ *= 0.25;
-        littleLoadPct_ *= 0.25;
+        // v8.40: Zero stale load percentages on disconnect so reconnect never inherits phantom 90%+ lockup
+        bigLoadPct_ = 0.0;
+        littleLoadPct_ = 0.0;
         bigSlope_ = 0.0;
         littleSlope_ = 0.0;
     }
@@ -260,8 +261,9 @@ public:
         const float bigHead = std::max(0.0f, ceiling - std::max(bigLoad, projBig));
         const float litHead = std::max(0.0f, ceiling - std::max(litLoad, projLit));
 
-        out.big_load_pct = bigLoad;
-        out.little_load_pct = litLoad;
+        // v8.40: Suppress phantom little/big pool load readings when no tracks are active at all
+        out.big_load_pct = (bigCnt + litCnt == 0) ? 0.0f : bigLoad;
+        out.little_load_pct = (bigCnt + litCnt == 0) ? 0.0f : litLoad;
         out.big_headroom_pct = bigHead;
         out.little_headroom_pct = litHead;
         out.safe_ceiling_pct = ceiling;
@@ -283,9 +285,12 @@ public:
         const float teamR = BehaviorBrain::computeTeamReward(bigLoad, litLoad, thermalHeadroom, 20.0f, 0, 0, false);
         brain_->recordTeamFeedback(teamR, (bigLoad < 30.0f && litLoad < 30.0f));
 
+        // v8.40: Never trigger load-based SHED/veto when zero DSP tracks are actually running on phone
+        const bool hasActiveTracks = (bigCnt + litCnt) > 0;
         const bool hardRisk = (thermalHeadroom >= 0.92f) || (thermalSlope_ >= 0.03f && thermalHeadroom >= 0.78f)
-                           || (memPressure >= 2) || (projBig > 90.0f && projLit > 84.0f) || (heaviestPct > 92.0);
-        const bool riskVeto = hardRisk || prop.riskVeto;
+                           || (memPressure >= 2)
+                           || (hasActiveTracks && ((projBig > 90.0f && projLit > 84.0f) || (heaviestPct > 92.0)));
+        const bool riskVeto = hardRisk || (hasActiveTracks && prop.riskVeto);
 
         if (riskVeto)
             out.advice = kAdviceShedHeavy;

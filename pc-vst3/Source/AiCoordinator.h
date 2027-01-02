@@ -1050,7 +1050,7 @@ private:
                      && (dev.lastCongestionMs == 0 || nowMs - dev.lastCongestionMs >= 8000)
                      && (dev.lastOfflineEndMs == 0 || nowMs - dev.lastOfflineEndMs >= 3000)
                      && nowMs >= dev.reclaimHoldUntilMs
-                     && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 1800 : 1200))
+                     && nowMs - dev.lastReclaimMs >= ((nowMs < dev.reclaimRampUntilMs) ? 2400 : 1800))
             {
                 const float p90Load = (dev.histCount >= 8) ? calcPercentile(dev.recentLoads.data(), dev.histCount, 0.90f) : dev.ewmaLoad;
                 const float effLoad = std::max(dev.ewmaLoad, p90Load);

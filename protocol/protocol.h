@@ -5,7 +5,7 @@ namespace remotejsfx {
 
 constexpr uint32_t kMagic = 0x4A534658; // "JSFX"
 constexpr uint16_t kProtocolVersion = 6;
-constexpr uint8_t  kAppBuildCode = 50; // v8.38 (paired with Android versionCode)
+constexpr uint8_t  kAppBuildCode = 52; // v8.40 (paired with Android versionCode)
 constexpr int kDefaultPort = 19876;
 
 // PacketHeader::flags bits

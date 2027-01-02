@@ -482,8 +482,11 @@ public:
 
     void openFolderPicker() { setVisible(true); toFront(true); chooseLibraryFolder(); }
 
-    void openAndRefresh()
+    void openAndRefresh(bool addToRackMode = false)
     {
+        addToRackMode_ = addToRackMode;
+        if (addToRackMode_)
+            statusLabel_.setText("Add mode: click a plugin to append to chain", juce::dontSendNotification);
         setVisible(true);
         toFront(true);
         if (JsfxLibraryIndex::instance().getRootFolder().isEmpty())
@@ -746,7 +749,7 @@ private:
                 owner_->refreshFiltered();
                 return;
             }
-            if (ev.getNumberOfClicks() >= 2)
+            if (owner_->addToRackMode_ || ev.getNumberOfClicks() >= 2)
             {
                 JsfxLibraryIndex::instance().markRecent(e.path);
                 if (owner_->onSelectAddToRack) owner_->onSelectAddToRack(juce::File(e.path));
@@ -848,6 +851,7 @@ private:
     std::vector<JsfxLibraryEntry> filtered_;
     std::unique_ptr<juce::FileChooser> chooser_;
     std::atomic<bool> scanning_{ false };
+    bool addToRackMode_ = false;
 };
 
 } // namespace remotejsfx
