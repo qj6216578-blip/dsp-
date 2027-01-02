@@ -1158,7 +1158,7 @@ void RemoteJSFXEditor::timerCallback()
         const uint32_t activeSubId = processor_.getActiveSlotSubId();
         const bool isPrimarySlot = (activeSubId == processor_.getInstanceId());
         bool activeSlotBypassed = false;
-        for (const auto& sl : processor_.getRackSlotsSummary())
+        for (const auto& sl : processor_.getRackSlotSummaries())
             if (sl.subInstanceId == activeSubId) { activeSlotBypassed = sl.bypassed; break; }
         if (gfxMouseGraceTicks_ > 0) --gfxMouseGraceTicks_;
         const auto sliderMetas = isPrimarySlot ? processor_.getSliderMetas() : processor_.getActiveSlotSliderMetas();
