@@ -381,9 +381,16 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
         resized();
         rackChainBar_.repaint();
     };
+    jsfxBrowser_.onAddSandbox = [this] {
+        jsfxBrowser_.setVisible(false);
+        processor_.addRackSlotSandbox();
+        resized();
+        rackChainBar_.repaint();
+    };
+    loadButton_.setTooltip("Add or change JSFX library folder path");
     loadButton_.onClick = [this] {
         jsfxBrowser_.setBounds(contentRect_.isEmpty() ? getLocalBounds().reduced(8) : contentRect_);
-        jsfxBrowser_.openAndRefresh();
+        jsfxBrowser_.openFolderPicker();
     };
 
     // v8.33: Wi-Fi Listen-Only ("Away") toggle button
@@ -479,39 +486,11 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     };
     addAndMakeVisible(applyHostButton_);
 
-    addSlotButton_.setTooltip("Add a JSFX or Sandbox Reverb to this track's 1x-bandwidth Rack chain");
-    autoUpdater_.checkAsync("0.8.38");
+    addSlotButton_.setTooltip("Open JSFX Browser to add or load a plugin");
+    autoUpdater_.checkAsync("0.8.39");
     addSlotButton_.onClick = [this] {
-        juce::PopupMenu m;
-        m.addItem(1, "+ Add JSFX File...");
-        m.addItem(2, "+ Add Sandbox Reverb");
-        juce::Component::SafePointer<RemoteJSFXEditor> safeThis(this);
-        m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&addSlotButton_),
-            [safeThis](int r) {
-                if (safeThis == nullptr) return;
-                if (r == 1)
-                {
-                    safeThis->fileChooser_ = std::make_unique<juce::FileChooser>("Add JSFX to Rack", juce::File(), "*");
-                    safeThis->fileChooser_->launchAsync(
-                        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                        [safeThis](const juce::FileChooser& fc) {
-                            if (safeThis == nullptr) return;
-                            auto f = fc.getResult();
-                            if (f.existsAsFile())
-                            {
-                                safeThis->processor_.addRackSlotFromFile(f);
-                                safeThis->resized();
-                                safeThis->rackChainBar_.repaint();
-                            }
-                        });
-                }
-                else if (r == 2)
-                {
-                    safeThis->processor_.addRackSlotSandbox();
-                    safeThis->resized();
-                    safeThis->rackChainBar_.repaint();
-                }
-            });
+        jsfxBrowser_.setBounds(contentRect_.isEmpty() ? getLocalBounds().reduced(8) : contentRect_);
+        jsfxBrowser_.openAndRefresh();
     };
     addAndMakeVisible(addSlotButton_);
     addChildComponent(rackChainBar_);
@@ -977,8 +956,14 @@ void RemoteJSFXEditor::timerCallback()
             auto sp = processor_.getLoadedScriptPath();
             if (sp.isNotEmpty())
             {
-                auto snap = gfxCanvas_.createComponentSnapshot(gfxCanvas_.getLocalBounds());
-                remotejsfx::JsfxLibraryIndex::instance().saveSnapshotIfMissing(sp, snap);
+                // v8.39: Capture from the rendered @gfx framebuffer to preserve exact native aspect ratio
+                if (gfxImage_.isValid() && gfxImage_.getWidth() >= 32 && gfxImage_.getHeight() >= 24)
+                    remotejsfx::JsfxLibraryIndex::instance().saveSnapshotIfMissing(sp, gfxImage_);
+                else
+                {
+                    auto snap = gfxCanvas_.createComponentSnapshot(gfxCanvas_.getLocalBounds());
+                    remotejsfx::JsfxLibraryIndex::instance().saveSnapshotIfMissing(sp, snap);
+                }
             }
         }
     }
@@ -1170,7 +1155,11 @@ void RemoteJSFXEditor::timerCallback()
     if (hasGfx_ && gfxFx_ && gfxCanvas_.getWidth() > 0 && gfxCanvas_.getHeight() > 0)
     {
         const bool uiActive = gfxMouseDragging_ || (gfxMouseGraceTicks_ > 0);
-        const bool isPrimarySlot = (processor_.getActiveSlotSubId() == processor_.getInstanceId());
+        const uint32_t activeSubId = processor_.getActiveSlotSubId();
+        const bool isPrimarySlot = (activeSubId == processor_.getInstanceId());
+        bool activeSlotBypassed = false;
+        for (const auto& sl : processor_.getRackSlotsSummary())
+            if (sl.subInstanceId == activeSubId) { activeSlotBypassed = sl.bypassed; break; }
         if (gfxMouseGraceTicks_ > 0) --gfxMouseGraceTicks_;
         const auto sliderMetas = isPrimarySlot ? processor_.getSliderMetas() : processor_.getActiveSlotSliderMetas();
         std::array<ysfx_real, RemoteJSFXProcessor::kMaxSliders> preRunSliders{};
@@ -1231,7 +1220,8 @@ void RemoteJSFXEditor::timerCallback()
                     procCh == 4 ? gfxScR.data() : gfxInR_.data()
                 };
                 float* outs[2] = { gfxOutL_.data(), gfxOutR_.data() };
-                ysfx_process_float(gfxFx_.get(), ins, outs, static_cast<uint32_t>(procCh), 2, static_cast<uint32_t>(nSamples));
+                if (!activeSlotBypassed)
+                    ysfx_process_float(gfxFx_.get(), ins, outs, static_cast<uint32_t>(procCh), 2, static_cast<uint32_t>(nSamples));
             }
             ++blocksFed;
             if (juce::Time::getMillisecondCounterHiRes() - tickStartMs > 12.0)
@@ -1348,21 +1338,26 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
         const auto uState = autoUpdater_.getState();
-        juce::String verTxt = "v8.38";
-        if (uState == remotejsfx::AutoUpdater::State::UpdateAvailable)
+        juce::String verTxt = "v8.39";
+        if (uState == remotejsfx::AutoUpdater::State::Checking)
+        {
+            g.setColour(juce::Colour(0xff94a3b8));
+            verTxt = "检查更新中... · v8.39";
+        }
+        else if (uState == remotejsfx::AutoUpdater::State::UpdateAvailable)
         {
             g.setColour(juce::Colour(0xff3fb950));
-            verTxt = "有新版 v" + autoUpdater_.getLatestVersion() + " · v8.38";
+            verTxt = "点击更新到 v" + autoUpdater_.getLatestVersion() + " · v8.39";
         }
         else if (uState == remotejsfx::AutoUpdater::State::Downloading)
         {
             g.setColour(juce::Colour(0xff58a6ff));
-            verTxt = "下载更新中... · v8.38";
+            verTxt = "下载更新中... · v8.39";
         }
         else if (uState == remotejsfx::AutoUpdater::State::ReadyRestart)
         {
             g.setColour(juce::Colour(0xffd29922));
-            verTxt = "已就绪,重启REAPER生效 · v8.38";
+            verTxt = "已就绪,重启REAPER生效 · v8.39";
         }
         g.drawText(verTxt, footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
@@ -1444,7 +1439,7 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         };
 
         drawStep({{"1. 连接手机：USB 直连自动走 ", false}, {"AOA", true}, {" 通道，或同一 Wi-Fi 填 IP 点 ", false}, {"Apply", true}});
-        drawStep({{"2. 加载效果器：点击左上角 ", false}, {"Load .jsfx", true}, {" 选择任意 JSFX 脚本", false}});
+        drawStep({{"2. 加载效果器：点击 ", false}, {"Add Path", true}, {" 添加目录，点 ", false}, {"+", true}, {" 打开预览窗选插件", false}});
         drawStep({{"3. 混响室小模型：勾选 ", false}, {"Reverb", true}, {" 打开房间建模，基于真实脉冲数据训练的小模型在手机端实时算出空间衰减", false}});
         drawStep({{"4. 频谱与响度：勾选 ", false}, {"Meter", true}, {" 零延迟直通，在手机查看实时频谱与 LUFS", false}});
         drawStep({{"5. 手机监听：勾选 ", false}, {"Spk", true}, {" 一键将音轨推流到手机扬声器试听", false}});
@@ -1629,6 +1624,22 @@ void RemoteJSFXEditor::RackChainBar::mouseUp(const juce::MouseEvent&)
     isDragging_ = false;
     owner_.repaint();
     repaint();
+}
+
+void RemoteJSFXEditor::mouseDown(const juce::MouseEvent& e)
+{
+    if (!footerRect_.isEmpty() && footerRect_.contains(e.getPosition())
+        && e.getPosition().x >= footerRect_.getRight() - 220)
+    {
+        const auto st = autoUpdater_.getState();
+        if (st == remotejsfx::AutoUpdater::State::UpdateAvailable)
+            autoUpdater_.downloadAndInstallAsync();
+        else if (st == remotejsfx::AutoUpdater::State::Idle || st == remotejsfx::AutoUpdater::State::Error)
+            autoUpdater_.checkAsync("0.8.39");
+        repaint(footerRect_);
+        return;
+    }
+    juce::AudioProcessorEditor::mouseDown(e);
 }
 
 void RemoteJSFXEditor::resized()

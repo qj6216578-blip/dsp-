@@ -1158,6 +1158,21 @@ void RemoteJSFXProcessor::parameterChanged(const juce::String& parameterID, floa
 
 void RemoteJSFXProcessor::processLocalDouble(const double* const* inChs, double* const* outChs, int numSamples, int numCh)
 {
+    bool primaryBypassed = false;
+    {
+        std::unique_lock<std::mutex> rlk(rackMutex_, std::try_to_lock);
+        if (rlk.owns_lock())
+        {
+            for (const auto& sl : rackSlots_)
+                if (sl.subInstanceId == instanceId_) { primaryBypassed = sl.bypassed; break; }
+        }
+    }
+    if (primaryBypassed)
+    {
+        for (int ch = 0; ch < 2; ++ch)
+            std::memcpy(outChs[ch], inChs[ch], static_cast<size_t>(numSamples) * sizeof(double));
+        return;
+    }
     std::unique_lock<std::mutex> lock(localFxMutex_, std::try_to_lock);
     if (!lock.owns_lock() || !localFx_)
     {

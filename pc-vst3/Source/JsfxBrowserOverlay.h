@@ -2,6 +2,7 @@
 #include <JuceHeader.h>
 #include <vector>
 #include <unordered_map>
+#include <set>
 #include <unordered_set>
 #include <algorithm>
 #include <atomic>
@@ -14,7 +15,8 @@ struct JsfxLibraryEntry
 {
     juce::String path;
     juce::String name;       // desc: or filename
-    juce::String category;   // EQ, Comp, Reverb, Drive, Meter, Other
+    juce::String category;   // EQ, Comp, Strip, Reverb, Drive, Meter, Other
+    juce::String vendor;
     juce::String relFolder;
     int sliderCount = 0;
     int64_t modTimeMs = 0;
@@ -41,7 +43,8 @@ public:
 
     juce::File getThumbsDir() const
     {
-        auto dir = getConfigDir().getChildFile("thumbs");
+        // v8.39: Fresh thumbs_v2 cache to replace pre-v8.34 stretched/letterboxed thumbnails
+        auto dir = getConfigDir().getChildFile("thumbs_v2");
         if (!dir.exists()) dir.createDirectory();
         return dir;
     }
@@ -108,6 +111,10 @@ public:
                 e.name = v.getProperty("name", "").toString();
                 e.category = v.getProperty("category", "Other").toString();
                 e.relFolder = v.getProperty("relFolder", "").toString();
+                e.vendor = v.getProperty("vendor", "").toString();
+                if (e.vendor.isEmpty()) e.vendor = classifyVendor(e.name, e.relFolder);
+                if (e.category != "Strip" && classifyCategory(e.name, e.relFolder) == "Strip")
+                    e.category = "Strip";
                 e.sliderCount = static_cast<int>(v.getProperty("sliderCount", 0));
                 e.modTimeMs = static_cast<int64_t>(v.getProperty("modTimeMs", 0));
                 e.isFavorite = favorites_.count(e.path) > 0;
@@ -138,6 +145,7 @@ public:
                 eo->setProperty("path", e.path);
                 eo->setProperty("name", e.name);
                 eo->setProperty("category", e.category);
+                eo->setProperty("vendor", e.vendor);
                 eo->setProperty("relFolder", e.relFolder);
                 eo->setProperty("sliderCount", e.sliderCount);
                 eo->setProperty("modTimeMs", static_cast<double>(e.modTimeMs));
@@ -316,6 +324,7 @@ public:
             e.path = fullPath;
             e.name = desc.isNotEmpty() ? desc : f.getFileNameWithoutExtension();
             e.relFolder = f.getParentDirectory().getRelativePathFrom(rootDir);
+            e.vendor = classifyVendor(e.name, e.relFolder);
             e.category = classifyCategory(e.name, e.relFolder);
             e.sliderCount = sliderCnt;
             e.modTimeMs = mtime;
@@ -351,9 +360,30 @@ public:
         return lastNewCount_;
     }
 
+    static juce::String classifyVendor(const juce::String& name, const juce::String& folder)
+    {
+        const auto nf = folder.replaceCharacter('\\', '/').upToFirstOccurrenceOf("/", false, false).trim();
+        const auto sl = (name + " " + folder).toLowerCase();
+        if (sl.contains("tukan")) return "Tukan";
+        if (sl.contains("iron age") || sl.contains("lh95")) return "Iron Age";
+        if (sl.contains("bl la2a") || sl.contains("bl_la2a") || sl.contains("bl-")) return "BL";
+        if (sl.contains("geraint")) return "Geraint";
+        if (sl.contains("saike") || sl.contains("sai'ke")) return "Saike";
+        if (sl.contains("reeq")) return "ReEQ";
+        if (sl.contains("cockos") || sl.contains("loser")) return "Cockos";
+        if (sl.contains("stilwell") || sl.contains("schwa")) return "Stilwell";
+        if (sl.contains("airwindows")) return "Airwindows";
+        if (nf.isNotEmpty() && nf != ".") return nf;
+        return "Other";
+    }
+
     static juce::String classifyCategory(const juce::String& name, const juce::String& folder)
     {
         const auto s = (name + " " + folder).toLowerCase();
+        if (s.contains("channel strip") || s.contains("channelstrip") || s.contains("chan strip")
+            || s.contains("console strip") || s.contains("ssl") || s.contains("strip")
+            || s.contains("nv-1073") || s.contains("ch-strip"))
+            return "Strip";
         if (s.contains("eq") || s.contains("1073") || s.contains("pultec") || s.contains("filter")
             || s.contains("shelf") || s.contains("console") || s.contains("lh95"))
             return "EQ";
@@ -388,6 +418,7 @@ class JsfxBrowserOverlay : public juce::Component,
 public:
     std::function<void(const juce::File&)> onSelectLoad;
     std::function<void(const juce::File&)> onSelectAddToRack;
+    std::function<void()> onAddSandbox;
     std::function<void()> onClose;
 
     JsfxBrowserOverlay()
@@ -413,8 +444,8 @@ public:
         searchEditor_.addListener(this);
         addAndMakeVisible(searchEditor_);
 
-        static const char* kTabs[] = { "All", "Recent", "EQ", "Comp", "Reverb", "Drive", "Meter" };
-        for (int i = 0; i < 7; ++i)
+        static const char* kTabs[] = { "All", "Recent", "EQ", "Comp", "Strip", "Reverb", "Drive", "Meter" };
+        for (int i = 0; i < 8; ++i)
         {
             auto b = std::make_unique<juce::TextButton>(kTabs[i]);
             b->setClickingTogglesState(false);
@@ -426,6 +457,21 @@ public:
             tabBtns_.push_back(std::move(b));
         }
 
+        vendorCombo_.addItem("All Vendors", 1);
+        vendorCombo_.setSelectedId(1, juce::dontSendNotification);
+        vendorCombo_.onChange = [this] {
+            activeVendor_ = (vendorCombo_.getSelectedId() <= 1) ? juce::String("All") : vendorCombo_.getText();
+            refreshFiltered();
+        };
+        addAndMakeVisible(vendorCombo_);
+
+        addSandboxBtn_.setButtonText("+ Sandbox");
+        addSandboxBtn_.setTooltip("Add built-in Sandbox Reverb to Rack chain");
+        addSandboxBtn_.onClick = [this] {
+            if (onAddSandbox) onAddSandbox();
+        };
+        addAndMakeVisible(addSandboxBtn_);
+
         grid_.setOwner(this);
         viewport_.setViewedComponent(&grid_, false);
         viewport_.setScrollBarsShown(true, false);
@@ -433,6 +479,8 @@ public:
 
         refreshFiltered();
     }
+
+    void openFolderPicker() { setVisible(true); toFront(true); chooseLibraryFolder(); }
 
     void openAndRefresh()
     {
@@ -530,10 +578,14 @@ public:
 
         area.removeFromTop(8);
         auto tabRow = area.removeFromTop(26);
+        addSandboxBtn_.setBounds(tabRow.removeFromRight(84));
+        tabRow.removeFromRight(6);
+        vendorCombo_.setBounds(tabRow.removeFromRight(128));
+        tabRow.removeFromRight(6);
         for (auto& b : tabBtns_)
         {
-            b->setBounds(tabRow.removeFromLeft(62));
-            tabRow.removeFromLeft(4);
+            b->setBounds(tabRow.removeFromLeft(56));
+            tabRow.removeFromLeft(3);
         }
 
         area.removeFromTop(8);
@@ -549,12 +601,32 @@ private:
     {
         const auto query = searchEditor_.getText().trim().toLowerCase();
         const auto all = JsfxLibraryIndex::instance().getEntriesSnapshot();
+        std::set<juce::String> vendors;
+        for (const auto& e : all)
+            if (e.vendor.isNotEmpty()) vendors.insert(e.vendor);
+        vendorCombo_.clear(juce::dontSendNotification);
+        vendorCombo_.addItem("All Vendors", 1);
+        int vid = 2;
+        int selId = 1;
+        for (const auto& v : vendors)
+        {
+            vendorCombo_.addItem(v, vid);
+            if (v == activeVendor_) selId = vid;
+            ++vid;
+        }
+        if (selId == 1) activeVendor_ = "All";
+        vendorCombo_.setSelectedId(selId, juce::dontSendNotification);
+
         filtered_.clear();
         for (const auto& e : all)
         {
             if (activeTab_ == "Recent" && !JsfxLibraryIndex::instance().isRecent(e.path)) continue;
             if (activeTab_ != "All" && activeTab_ != "Recent" && e.category != activeTab_) continue;
-            if (query.isNotEmpty() && !e.name.toLowerCase().contains(query) && !e.relFolder.toLowerCase().contains(query))
+            if (activeVendor_ != "All" && e.vendor != activeVendor_) continue;
+            if (query.isNotEmpty()
+                && !e.name.toLowerCase().contains(query)
+                && !e.relFolder.toLowerCase().contains(query)
+                && !e.vendor.toLowerCase().contains(query))
                 continue;
             filtered_.push_back(e);
         }
@@ -610,7 +682,8 @@ private:
                     {
                         g.setColour(juce::Colour(0xff161b24));
                         g.fillRoundedRectangle(thumbRect.toFloat(), 4.0f);
-                        g.drawImage(img, thumbRect.toFloat().reduced(2.0f), juce::RectanglePlacement::centred);
+                        g.drawImage(img, thumbRect.toFloat().reduced(2.0f),
+                                    juce::RectanglePlacement::centred | juce::RectanglePlacement::onlyReduceInSize);
                     }
                     else
                         drawFallbackCard(g, thumbRect, e);
@@ -713,6 +786,7 @@ private:
         {
             if (cat == "EQ")     return juce::Colour(0xff45b8f0);
             if (cat == "Comp")   return juce::Colour(0xff52d1a0);
+            if (cat == "Strip")  return juce::Colour(0xfff0c050);
             if (cat == "Reverb") return juce::Colour(0xff9a8cff);
             if (cat == "Drive")  return juce::Colour(0xffff9f5a);
             if (cat == "Meter")  return juce::Colour(0xff38d9e8);
@@ -762,10 +836,12 @@ private:
         std::unordered_map<juce::String, juce::Image> imgCache_;
     };
 
-    juce::TextButton folderBtn_, rescanBtn_, closeBtn_;
+    juce::TextButton folderBtn_, rescanBtn_, closeBtn_, addSandboxBtn_;
+    juce::ComboBox vendorCombo_;
     juce::TextEditor searchEditor_;
     std::vector<std::unique_ptr<juce::TextButton>> tabBtns_;
     juce::String activeTab_{ "All" };
+    juce::String activeVendor_{ "All" };
     juce::Rectangle<int> folderPill_, footerBounds_;
     juce::Viewport viewport_;
     CardGrid grid_;

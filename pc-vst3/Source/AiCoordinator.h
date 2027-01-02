@@ -996,17 +996,24 @@ private:
 
                 if (!candidates.empty())
                 {
-                    // Value-density shedding: ALWAYS shed the LOWEST ROI track first (lightweight plugins leave first!)
+                    // v8.39: Culprit-first shedding — evict glitching / high-RTT offenders before healthy plugins
                     std::sort(candidates.begin(), candidates.end(), [](const TrackEntry* a, const TrackEntry* b) {
+                        const bool aBad = (a->recentGlitches > 0 || a->lastRttMs > a->blockBudgetMs * 2.5f);
+                        const bool bBad = (b->recentGlitches > 0 || b->lastRttMs > b->blockBudgetMs * 2.5f);
+                        if (aBad != bBad) return aBad > bBad;
+                        if (a->recentGlitches != b->recentGlitches) return a->recentGlitches > b->recentGlitches;
+                        if (aBad && bBad && std::abs(a->lastRttMs - b->lastRttMs) > 5.0f) return a->lastRttMs > b->lastRttMs;
                         return a->roiScore < b->roiScore;
                     });
                     auto* victim = candidates.front();
+                    const bool isQuarantine = (victim->recentGlitches >= 2 || (congDanger && victim->lastRttMs > victim->blockBudgetMs * 2.5f));
                     victim->preWarmUntilMs = (memDanger || dev.thermalHeadroom > 0.96f) ? 0 : (nowMs + 250);
                     if (victim->preWarmUntilMs == 0)
                         victim->targetAndroid = false;
                     static constexpr int kBackoffMs[] = { 3000, 5000, 10000, 18000, 30000, 30000 };
                     victim->consecutiveFallbacks = std::min(victim->consecutiveFallbacks + 1, 5);
-                    victim->cooldownUntilMs = nowMs + kBackoffMs[victim->consecutiveFallbacks];
+                    victim->cooldownUntilMs = nowMs + (isQuarantine ? 60000 : kBackoffMs[victim->consecutiveFallbacks]);
+                    if (isQuarantine) victim->recentGlitches = 0;
                     dev.tripStreak = std::min(dev.tripStreak + 1, 5);
                     static constexpr int kHoldMs[] = { 4000, 8000, 15000, 22000, 28000 };
                     dev.reclaimHoldUntilMs = nowMs + kHoldMs[std::min(dev.tripStreak - 1, 4)];

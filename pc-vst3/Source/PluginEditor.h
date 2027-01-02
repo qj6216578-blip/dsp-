@@ -17,6 +17,7 @@ public:
 
     void paint(juce::Graphics&) override;
     void resized() override;
+    void mouseDown(const juce::MouseEvent& e) override;
 
 private:
     class GfxCanvas : public juce::Component
@@ -84,7 +85,7 @@ private:
     static int32_t onShowMenu(void* userData, const char* menuSpec, int32_t xpos, int32_t ypos);
 
     RemoteJSFXProcessor& processor_;
-    juce::TextButton loadButton_{ "Load .jsfx" };
+    juce::TextButton loadButton_{ "Add Path" };
     juce::TextButton addSlotButton_{ "+" };
     RackChainBar rackChainBar_{ *this };
     uint32_t lastRackVersion_{ 0 };
