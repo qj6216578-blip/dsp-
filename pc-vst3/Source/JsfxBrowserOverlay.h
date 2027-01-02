@@ -485,8 +485,6 @@ public:
     void openAndRefresh(bool addToRackMode = false)
     {
         addToRackMode_ = addToRackMode;
-        if (addToRackMode_)
-            statusLabel_.setText("Add mode: click a plugin to append to chain", juce::dontSendNotification);
         setVisible(true);
         toFront(true);
         if (JsfxLibraryIndex::instance().getRootFolder().isEmpty())
