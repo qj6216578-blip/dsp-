@@ -6,8 +6,10 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <map>
+#include "BehaviorBrain.h"
 #include <unordered_map>
 #include <vector>
 
@@ -186,10 +188,43 @@ public:
         ai.littleHeadroomPct = p.little_headroom_pct;
         ai.safeCeilingPct    = p.safe_ceiling_pct;
         ai.heaviestTrackPct  = p.heaviest_track_pct;
+        ai.phoneBuildCode    = p.build_code;
+        ai.confidence        = static_cast<uint8_t>(p.flags2 & 0x03u);
+        ai.riskVeto          = (p.flags2 & 0x04u) != 0;
+        ai.warmResume        = (p.flags2 & 0x08u) != 0;
+        const bool mismatch  = (p.build_code != kAppBuildCode);
+        if (mismatch && !ai.versionMismatchLogged)
+        {
+            ai.versionMismatchLogged = true;
+            RJ_LOG("VERSION_MISMATCH", "pc=" + juce::String(kAppBuildCode) + " phone=" + juce::String(p.build_code));
+        }
+        ai.versionMismatch   = mismatch;
         const int64_t nowMs  = juce::Time::currentTimeMillis();
         ai.lastRxMs          = nowMs;
 
-        if (ai.advice != ai.lastLoggedAdvice || (nowMs - ai.lastLogMs >= 10000))
+        // v8.38: Dual-Brain Joint-Decision Negotiation + Shared Team Reward
+        const float pcFeat[BehaviorBrain::kFeat] = {
+            ai.bigLoadPct / 100.0f, ai.littleLoadPct / 100.0f,
+            std::clamp(dev.loadSlope / 50.0f, -1.0f, 1.0f), 0.0f,
+            dev.thermalHeadroom, 0.0f,
+            dev.memPressure / 2.0f,
+            std::clamp(dev.ewmaRttMs / 300.0f, 0.0f, 1.0f),
+            std::clamp(dev.jitterMs / 100.0f, 0.0f, 1.0f),
+            0.0f, 0.0f,
+            std::min(1.0f, static_cast<float>(ai.bigTracks + ai.littleTracks) / 24.0f),
+            ai.adpfActive ? 1.0f : 0.0f, ai.batteryExempt ? 1.0f : 0.0f,
+            ai.heaviestTrackPct / 100.0f,
+            ai.safeCeilingPct / 100.0f
+        };
+        const auto pcProp = brain_->observeAndPropose(pcFeat);
+        const auto joint  = BehaviorBrain::negotiateJointDecision(pcProp, ai.advice, ai.confidence, ai.riskVeto);
+        const float teamR = BehaviorBrain::computeTeamReward(ai.bigLoadPct, ai.littleLoadPct, dev.thermalHeadroom, dev.ewmaRttMs, 0, 0, false);
+        brain_->recordTeamFeedback(teamR, (ai.bigLoadPct < 30.0f && ai.littleLoadPct < 30.0f));
+        ai.jointAction = joint.action;
+        ai.riskVeto    = ai.riskVeto || joint.vetoed;
+        ai.lastReward  = teamR;
+
+        if (ai.advice != ai.lastLoggedAdvice || ai.warmResume || (nowMs - ai.lastLogMs >= 10000))
         {
             ai.lastLoggedAdvice = ai.advice;
             ai.lastLogMs = nowMs;
@@ -200,7 +235,12 @@ public:
                 + " lit=" + juce::String(ai.littleLoadPct, 1) + "%(n=" + juce::String(ai.littleTracks) + ",h=" + juce::String(ai.littleHeadroomPct, 1) + ")"
                 + " adpf=" + juce::String(ai.adpfActive ? 1 : 0)
                 + " batt=" + juce::String(ai.batteryExempt ? 1 : 0)
-                + " reb=" + juce::String(ai.rebalanceCount));
+                + " reb=" + juce::String(ai.rebalanceCount)
+                + " ver=" + juce::String(ai.phoneBuildCode)
+                + " veto=" + juce::String(ai.riskVeto ? 1 : 0)
+                + " warm=" + juce::String(ai.warmResume ? 1 : 0)
+                + " joint=" + juce::String(ai.jointAction)
+                + " rew=" + juce::String(ai.lastReward, 2));
         }
     }
 
@@ -210,6 +250,7 @@ public:
         AiHandshakePayload out{};
         out.role = 1; // PC -> Phone policy consensus
         out.flags = 4u; // mixing efficiency mode
+        out.build_code = kAppBuildCode;
         auto it = phones_.find(port);
         if (it != phones_.end())
             out.safe_ceiling_pct = it->second.safeLoadCeiling;
@@ -795,6 +836,14 @@ private:
             float   heaviestTrackPct = 0.0f;
             int64_t lastRxMs         = 0;
             int64_t lastLogMs        = 0;
+            uint8_t phoneBuildCode   = 0;
+            uint8_t confidence       = 0;
+            bool    riskVeto         = false;
+            bool    warmResume       = false;
+            bool    versionMismatch  = false;
+            bool    versionMismatchLogged = false;
+            uint8_t jointAction      = 1;
+            float   lastReward       = 0.0f;
             uint8_t lastLoggedAdvice = 255;
         } phoneAi;
     };
@@ -1007,7 +1056,7 @@ private:
                 const float cpuHeadroom = (dev.safeLoadCeiling - margin) - effLoad;
                 const float bwHeadroom  = (dev.safeBandwidthMBs - 2.0f) - dev.ewmaBandwidthMBs;
                 const bool allowLittleFastPath = phoneAiAlive && (phoneAdv == 3) && (dev.phoneAi.littleHeadroomPct >= 18.0f);
-                const bool phoneSaysShed = phoneAiAlive && (phoneAdv == 4);
+                const bool phoneSaysShed = phoneAiAlive && (phoneAdv == 4 || dev.phoneAi.riskVeto);
                 const float minRoi = (nowMs < dev.reclaimRampUntilMs || (dev.lastCongestionMs > 0 && nowMs - dev.lastCongestionMs < 15000)) ? 0.40f : 0.0f;
                 if (!phoneSaysShed && !rttSpiking && !riskHigh && (cpuHeadroom > 0.5f || allowLittleFastPath) && bwHeadroom > 0.4f)
                 {
@@ -1187,6 +1236,7 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<uint32_t, TrackEntry> tracks_;
     std::unordered_map<int, PhoneEntry> phones_;
+    std::unique_ptr<BehaviorBrain> brain_{std::make_unique<BehaviorBrain>()};
     struct PluginCostFp { float medianMs = 0.0f; float p95Ms = 0.0f; int samples = 0; };
     std::map<juce::String, PluginCostFp> pluginCostMap_;
     bool listenOnlyMode_ = false;

@@ -480,6 +480,7 @@ RemoteJSFXEditor::RemoteJSFXEditor(RemoteJSFXProcessor& p)
     addAndMakeVisible(applyHostButton_);
 
     addSlotButton_.setTooltip("Add a JSFX or Sandbox Reverb to this track's 1x-bandwidth Rack chain");
+    autoUpdater_.checkAsync("0.8.38");
     addSlotButton_.onClick = [this] {
         juce::PopupMenu m;
         m.addItem(1, "+ Add JSFX File...");
@@ -1346,7 +1347,24 @@ void RemoteJSFXEditor::paint(juce::Graphics& g)
         g.setColour(juce::Colour(0xff94a3b8));
         g.setFont(juce::Font(juce::FontOptions(11.5f)));
         g.drawText(leftTxt, footerRect_.reduced(16, 0), juce::Justification::centredLeft, true);
-        g.drawText("v8.36", footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
+        const auto uState = autoUpdater_.getState();
+        juce::String verTxt = "v8.38";
+        if (uState == remotejsfx::AutoUpdater::State::UpdateAvailable)
+        {
+            g.setColour(juce::Colour(0xff3fb950));
+            verTxt = "有新版 v" + autoUpdater_.getLatestVersion() + " · v8.38";
+        }
+        else if (uState == remotejsfx::AutoUpdater::State::Downloading)
+        {
+            g.setColour(juce::Colour(0xff58a6ff));
+            verTxt = "下载更新中... · v8.38";
+        }
+        else if (uState == remotejsfx::AutoUpdater::State::ReadyRestart)
+        {
+            g.setColour(juce::Colour(0xffd29922));
+            verTxt = "已就绪,重启REAPER生效 · v8.38";
+        }
+        g.drawText(verTxt, footerRect_.reduced(16, 0), juce::Justification::centredRight, true);
     }
 
     // Sleek centered Welcome Card when no JSFX is loaded and Reverb view is off

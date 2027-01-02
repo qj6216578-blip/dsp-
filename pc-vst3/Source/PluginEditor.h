@@ -1,6 +1,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
+#include "AutoUpdater.h"
 #include "ysfx.h"
 #include "SandboxReverbPanel.h"
 #include "JsfxBrowserOverlay.h"
@@ -107,6 +108,7 @@ private:
     juce::Rectangle<int> toolbarRect_;
     juce::Rectangle<int> contentRect_;
     juce::Rectangle<int> footerRect_;
+    remotejsfx::AutoUpdater autoUpdater_;
     juce::Viewport paramViewport_;
     juce::Component paramContainer_;
     std::vector<std::unique_ptr<ParamRow>> paramRows_;

@@ -5,6 +5,7 @@ namespace remotejsfx {
 
 constexpr uint32_t kMagic = 0x4A534658; // "JSFX"
 constexpr uint16_t kProtocolVersion = 6;
+constexpr uint8_t  kAppBuildCode = 50; // v8.38 (paired with Android versionCode)
 constexpr int kDefaultPort = 19876;
 
 // PacketHeader::flags bits
@@ -137,7 +138,8 @@ struct AiHandshakePayload {
     uint8_t  big_track_count;      // tracks currently assigned to big pool
     uint8_t  little_track_count;   // tracks currently assigned to little pool
     uint8_t  rebalance_count_lo;   // low 8 bits of local dynamic core migrations
-    uint8_t  reserved[2];
+    uint8_t  build_code;           // v8.37: app build code for paired version-mismatch detection
+    uint8_t  flags2;               // v8.37: bit0..1=conf(0..3), bit2=risk_veto, bit3=warm_resume, bit4..7=action
     float    big_load_pct;         // measured big-core pool DSP load %
     float    little_load_pct;      // measured little-core pool DSP load %
     float    big_headroom_pct;     // estimated safe headroom left on big pool %

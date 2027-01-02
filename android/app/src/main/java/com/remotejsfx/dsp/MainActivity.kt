@@ -285,7 +285,7 @@ class MainActivity : AppCompatActivity() {
 
                 statsDrawer.text = String.format(
                     Locale.US,
-                    "v8.36 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
+                    "v8.38 | %s  |  总 DSP %.1f%%  |  %s  |  大核 %d / 小核 %d  |  余量 %.1f%%  |  热量 %.2f  |  持续性能 %s  |  块数 %d",
                     when {
                         !running -> "未启动"
                         connected && aoaActive -> "USB AOA 直连"
@@ -533,6 +533,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        checkAppUpdateAsync(silent = true)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
         } else {
@@ -688,14 +689,14 @@ class MainActivity : AppCompatActivity() {
         stopBtnView = stopBtn
 
         statsDrawer = TextView(this).apply {
-            text = "RemoteJSFX v8.36 详情"
+            text = "RemoteJSFX v8.38 详情"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#8B949E"))
             setBackgroundColor(Color.parseColor("#11161D"))
             setPadding(24, 10, 24, 10)
             visibility = View.GONE
-            setOnClickListener { requestBatteryExemptionIfNeeded() }
+            setOnClickListener { requestBatteryExemptionIfNeeded(); checkAppUpdateAsync(silent = false) }
         }
 
         // 2. View switch tabs (Radar / PAZ)
@@ -1379,5 +1380,97 @@ class MainActivity : AppCompatActivity() {
         stopSandboxAuditionOnly()
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_CLEAN_EXIT, true).apply()
         super.onDestroy()
+    }
+
+    // v8.38: Silent manifest.json update check -> strict versionCode check -> SHA-256 -> FileProvider overwrite-install
+    private fun checkAppUpdateAsync(silent: Boolean) {
+        Thread {
+            try {
+                val url = java.net.URL("https://github.com/qj6216578-blip/dsp-/releases/download/latest/manifest.json")
+                val conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                if (conn.responseCode != 200) { conn.disconnect(); return@Thread }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+                val json = org.json.JSONObject(body)
+                val remoteCode = json.optInt("version_code", 0)
+                val remoteVer = json.optString("version", "")
+                val apkObj = json.optJSONObject("assets")?.optJSONObject("android") ?: return@Thread
+                val dlUrl = apkObj.optString("url", "")
+                val shaExpected = apkObj.optString("sha256", "").lowercase()
+                val localCode = packageManager.getPackageInfo(packageName, 0).let {
+                    if (android.os.Build.VERSION.SDK_INT >= 28) it.longVersionCode.toInt() else @Suppress("DEPRECATION") it.versionCode
+                }
+                if (remoteCode > localCode && dlUrl.isNotEmpty() && shaExpected.length == 64) {
+                    runOnUiThread {
+                        android.app.AlertDialog.Builder(this)
+                            .setTitle("发现新版本 v$remoteVer")
+                            .setMessage("当前版本 v0.8.38，检测到配对新版（SHA-256 已就绪）。是否后台下载并原位覆盖更新？")
+                            .setPositiveButton("更新") { _, _ -> downloadAndInstallApk(dlUrl, shaExpected, remoteVer) }
+                            .setNegativeButton("稍后", null)
+                            .show()
+                    }
+                } else if (!silent) {
+                    runOnUiThread {
+                        android.widget.Toast.makeText(this, "已是最新版 v0.8.38", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (_: Exception) {
+                if (!silent) {
+                    runOnUiThread {
+                        android.widget.Toast.makeText(this, "检查更新失败（离线或网络不可达）", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun downloadAndInstallApk(dlUrl: String, shaExpected: String, remoteVer: String) {
+        android.widget.Toast.makeText(this, "正在下载 v$remoteVer ...", android.widget.Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val dir = java.io.File(cacheDir, "updates").apply { mkdirs() }
+                val apkFile = java.io.File(dir, "RemoteJSFX-$remoteVer.apk")
+                val conn = (java.net.URL(dlUrl).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 10000
+                    readTimeout = 20000
+                }
+                conn.inputStream.use { input ->
+                    java.io.FileOutputStream(apkFile).use { output -> input.copyTo(output) }
+                }
+                conn.disconnect()
+
+                val md = java.security.MessageDigest.getInstance("SHA-256")
+                apkFile.inputStream().use { input ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        md.update(buf, 0, n)
+                    }
+                }
+                val shaActual = md.digest().joinToString("") { "%02x".format(it) }
+                if (shaActual != shaExpected) {
+                    apkFile.delete()
+                    runOnUiThread {
+                        android.widget.Toast.makeText(this, "安装包校验失败，已取消安装", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                    return@Thread
+                }
+
+                val uri = androidx.core.content.FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+                val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runOnUiThread { startActivity(intent) }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    android.widget.Toast.makeText(this, "下载更新失败，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
     }
 }

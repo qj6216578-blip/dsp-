@@ -1105,6 +1105,7 @@ void handleMuxConnection(int fd) {
         gActiveClientFd.store(-1);
         close(fd);
     }
+    gPhoneAi.onDisconnect();
     gActiveClients.fetch_sub(1);
 }
 
